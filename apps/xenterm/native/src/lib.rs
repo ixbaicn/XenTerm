@@ -700,6 +700,13 @@ pub extern "C" fn xenterm_session_version(handle: u64) -> u64 {
     session(handle).map(|s| s.version()).unwrap_or(0)
 }
 
+/// Cheap screen-change counter: advances on PTY output and resize only, so a
+/// frontend can tell interactive output from metadata-only version bumps.
+#[no_mangle]
+pub extern "C" fn xenterm_session_grid_version(handle: u64) -> u64 {
+    session(handle).map(|s| s.grid_version()).unwrap_or(0)
+}
+
 /// Compact JSON screen snapshot (rows/runs/cursor/modes/prompt), or null when
 /// the handle is unknown.
 #[no_mangle]

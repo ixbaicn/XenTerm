@@ -484,6 +484,149 @@ mod tests {
         );
         assert_eq!(engine.cell(0, 0).unwrap().contents(), "l");
     }
+    /// The bridge snapshot is JSON the Flutter painter parses; it has to stay
+    /// byte-compatible with what serde_json produced for the same grid, while
+    /// being written straight from the cells.
+    #[test]
+    fn snapshot_rows_json_matches_the_grid_contract() {
+        let mut engine = TerminalEngine::new(3, 12, 8);
+        // Quotes and a backslash must survive JSON escaping. (Control bytes
+        // never reach the grid: rio-vt consumes them as terminal controls; the
+        // escaping of control characters is covered by
+        // `json_string_escaping_covers_controls_for_the_painter` below.)
+        engine.process("\x1b[31mred\x1b[0m \"q\\\"\r\n中e\u{301}".as_bytes());
+
+        let raw = engine.snapshot_rows_json();
+        let rows: serde_json::Value = serde_json::from_str(&raw).expect("valid JSON");
+        let rows = rows.as_array().expect("row array");
+        assert_eq!(rows.len(), 3);
+
+        // Plain text: the styled part, then the untouched cells as blanks.
+        let first_text = format!("red \"q\\\"{}", " ".repeat(4));
+        assert_eq!(rows[0]["text"], first_text);
+
+        // Runs split on the style change; the leading red run keeps its fg and
+        // the trailing default run continues to the end of the line.
+        let runs = rows[0]["runs"].as_array().unwrap();
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0]["t"], "red");
+        assert_eq!(runs[0]["c"], 3);
+        assert!(!runs[0]["s"]["fg"].is_null(), "ANSI red must survive");
+        assert_eq!(runs[0]["s"]["b"], false);
+        assert_eq!(runs[0]["s"]["i"], false);
+        assert!(runs[1]["s"]["fg"].is_null(), "SGR reset returns to default");
+        assert_eq!(runs[1]["t"], format!(" \"q\\\"{}", " ".repeat(4)));
+        assert_eq!(runs[1]["c"], 9);
+
+        // A double-wide cell counts two columns but contributes one glyph; a
+        // combining mark stays inside its base cell, and the rest of the row is
+        // one default-style blank run.
+        let second_text = format!("中e\u{301}{}", " ".repeat(9));
+        assert_eq!(rows[1]["text"], second_text);
+        let runs = rows[1]["runs"].as_array().unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0]["t"], second_text);
+        assert_eq!(runs[0]["c"], 12);
+
+        // Untouched cells render as blanks, not as NUL.
+        assert_eq!(rows[2]["text"].as_str().unwrap(), "            ");
+        let runs = rows[2]["runs"].as_array().unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0]["c"], 12);
+    }
+
+    /// The writer escapes the same characters serde_json does; terminal text
+    /// can carry C0 controls (e.g. a BEL captured into a cell) that would make
+    /// the snapshot invalid JSON if copied verbatim.
+    #[test]
+    fn json_string_escaping_covers_controls_for_the_painter() {
+        let raw = "a\"b\\c\n\r\t\u{8}\u{c}\u{1}\u{1f}\u{7f}";
+        let mut encoded = String::new();
+        push_json_string(&mut encoded, raw);
+        assert_eq!(
+            encoded,
+            "\"a\\\"b\\\\c\\n\\r\\t\\b\\f\\u0001\\u001f\u{7f}\""
+        );
+        let decoded: String = serde_json::from_str(&encoded).expect("valid JSON");
+        assert_eq!(decoded, raw);
+    }
+
+    #[test]
+    fn snapshot_rows_json_is_identical_to_the_serde_value_encoding() {
+        // Reference: the old per-cell `serde_json::Value` encoding, kept to
+        // pin the wire contract. Both must produce the same text/runs when
+        // parsed back.
+        fn reference(engine: &TerminalEngine) -> serde_json::Value {
+            let (rows, cols) = engine.size();
+            let mut out = Vec::new();
+            for row in 0..rows {
+                let mut text = String::new();
+                let mut runs = Vec::new();
+                let mut run_text = String::new();
+                let mut run_cells = 0usize;
+                let mut run_style: Option<serde_json::Value> = None;
+                for col in 0..cols {
+                    let cell = engine.cell(row, col);
+                    if cell.as_ref().is_some_and(|c| c.is_wide_continuation()) {
+                        continue;
+                    }
+                    let style = cell.as_ref().map(|cell| {
+                        serde_json::json!({
+                            "fg": match cell.fgcolor() {
+                                TerminalColor::Default => serde_json::Value::Null,
+                                TerminalColor::Idx(i) => serde_json::json!({"idx": i}),
+                                TerminalColor::Rgb(r, g, b) => serde_json::json!({"rgb": [r, g, b]}),
+                            },
+                            "bg": match cell.bgcolor() {
+                                TerminalColor::Default => serde_json::Value::Null,
+                                TerminalColor::Idx(i) => serde_json::json!({"idx": i}),
+                                TerminalColor::Rgb(r, g, b) => serde_json::json!({"rgb": [r, g, b]}),
+                            },
+                            "b": cell.bold(),
+                            "i": cell.inverse(),
+                        })
+                    });
+                    let contents = cell
+                        .as_ref()
+                        .map(|c| c.contents())
+                        .unwrap_or_else(|| " ".into());
+                    let cells = if cell.as_ref().is_some_and(|c| c.is_wide()) {
+                        2
+                    } else {
+                        1
+                    };
+                    if run_style.as_ref() != style.as_ref() {
+                        if let Some(previous) = run_style.take() {
+                            runs.push(
+                                serde_json::json!({"t": run_text, "c": run_cells, "s": previous}),
+                            );
+                        }
+                        run_style = style;
+                        run_text = String::new();
+                        run_cells = 0;
+                    }
+                    run_cells += cells;
+                    run_text.push_str(&contents);
+                    text.push_str(&contents);
+                }
+                if let Some(previous) = run_style.take() {
+                    runs.push(serde_json::json!({"t": run_text, "c": run_cells, "s": previous}));
+                }
+                out.push(serde_json::json!({"text": text, "runs": runs}));
+            }
+            serde_json::Value::Array(out)
+        }
+
+        let mut engine = TerminalEngine::new(4, 20, 8);
+        engine.process(b"\x1b[1;34mbold blue\x1b[0m plain \x1b[7minverse\x1b[0m\r\n");
+        engine.process(b"\x1b[38;2;10;20;30mtruecolor\x1b[48;5;200m both\x1b[0m\r\n");
+        engine.process(b"tab\tend and trailing spaces   \r\n");
+        engine.process(b"\x1b[2J\x1b[1;1Hmoved");
+
+        let ours: serde_json::Value =
+            serde_json::from_str(&engine.snapshot_rows_json()).expect("valid JSON");
+        assert_eq!(ours, reference(&engine));
+    }
 }
 
 impl TerminalEngine {
@@ -521,5 +664,180 @@ impl TerminalEngine {
                 .last()
                 .is_some_and(|square| square.wrapline()),
         ))
+    }
+}
+
+/// Append `value` as a JSON string literal (quotes included).
+///
+/// The bridge's screen hot path writes its JSON straight into a `String`
+/// instead of building a `serde_json::Value` tree. Only the characters JSON
+/// requires are escaped, so ordinary terminal text (including UTF-8 and
+/// zero-width joiners) is copied through unchanged.
+pub(crate) fn push_json_string(out: &mut String, value: &str) {
+    const HEX: [char; 16] = [
+        '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+    ];
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            ch if (ch as u32) < 0x20 => {
+                let code = ch as u32;
+                out.push_str("\\u00");
+                out.push(HEX[((code >> 4) & 0xf) as usize]);
+                out.push(HEX[(code & 0xf) as usize]);
+            }
+            ch => out.push(ch),
+        }
+    }
+    out.push('"');
+}
+
+/// The style fields the renderer needs, as a cheap comparable value.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RunStyle {
+    fg: TerminalColor,
+    bg: TerminalColor,
+    bold: bool,
+    inverse: bool,
+}
+
+fn run_style(grid: &Grid<Square>, square: &Square) -> RunStyle {
+    let style = grid.style_of(square);
+    RunStyle {
+        fg: color(style.fg),
+        bg: color(style.bg),
+        bold: style.flags.contains(StyleFlags::BOLD),
+        inverse: style.flags.contains(StyleFlags::INVERSE),
+    }
+}
+
+fn push_run(out: &mut String, text: &str, cells: usize, style: RunStyle) {
+    use std::fmt::Write as _;
+    out.push_str("{\"t\":");
+    push_json_string(out, text);
+    let _ = write!(out, ",\"c\":{cells},\"s\":{{\"fg\":");
+    push_color(out, style.fg);
+    out.push_str(",\"bg\":");
+    push_color(out, style.bg);
+    out.push_str(",\"b\":");
+    out.push_str(if style.bold { "true" } else { "false" });
+    out.push_str(",\"i\":");
+    out.push_str(if style.inverse { "true" } else { "false" });
+    out.push_str("}}");
+}
+
+fn push_color(out: &mut String, color: TerminalColor) {
+    use std::fmt::Write as _;
+    match color {
+        TerminalColor::Default => out.push_str("null"),
+        TerminalColor::Idx(index) => {
+            let _ = write!(out, "{{\"idx\":{index}}}");
+        }
+        TerminalColor::Rgb(r, g, b) => {
+            let _ = write!(out, "{{\"rgb\":[{r},{g},{b}]}}");
+        }
+    }
+}
+
+impl TerminalEngine {
+    /// The visible screen as the painter's JSON row array: one object per row
+    /// carrying the plain `text` and the minimal list of styled `runs`.
+    ///
+    /// This is the terminal's per-frame payload, so it writes JSON directly
+    /// from the grid rather than materialising a `serde_json::Value` tree: the
+    /// obvious implementation allocates a style map and a cell `String` per
+    /// cell (a maximised 200x60 screen is 12,000 cells) and does that work
+    /// while the engine lock is held, which delays the pump thread feeding the
+    /// PTY — i.e. it shows up as input latency. Here each row only allocates
+    /// the JSON output itself; the row and run text buffers are reused.
+    pub(crate) fn snapshot_rows_json(&self) -> String {
+        let (rows, columns) = self.size();
+        let grid = &self.terminal.grid;
+        let mut out = String::with_capacity(
+            (rows as usize)
+                .saturating_mul(columns as usize)
+                .saturating_mul(3)
+                .saturating_add(256),
+        );
+        let mut row_text = String::with_capacity(columns as usize * 4);
+        let mut run_text = String::with_capacity(columns as usize * 4);
+        out.push('[');
+        for row in 0..rows {
+            if row > 0 {
+                out.push(',');
+            }
+            let line = Line(row as i32);
+            let squares = &grid[line].inner;
+
+            // The plain row text is what search, copy and the native tests read;
+            // the runs below repeat it with styling. Both passes share the grid
+            // walk, so each still only copies characters once.
+            row_text.clear();
+            for (column, square) in squares.iter().enumerate() {
+                if square.is_spacer() || square.is_leading_spacer() {
+                    continue;
+                }
+                row_text.extend(
+                    grid.cell_text(Pos::new(line, Column(column)))
+                        .map(plain_char),
+                );
+            }
+            out.push_str("{\"text\":");
+            push_json_string(&mut out, &row_text);
+            out.push_str(",\"runs\":[");
+
+            let mut run_cells = 0usize;
+            let mut run_index = 0usize;
+            let mut active_style: Option<RunStyle> = None;
+            for (column, square) in squares.iter().enumerate() {
+                if square.is_spacer() || square.is_leading_spacer() {
+                    continue;
+                }
+                let style = run_style(grid, square);
+                if active_style != Some(style) {
+                    if let Some(previous) = active_style.take() {
+                        if run_index > 0 {
+                            out.push(',');
+                        }
+                        push_run(&mut out, &run_text, run_cells, previous);
+                        run_index += 1;
+                    }
+                    run_text.clear();
+                    active_style = Some(style);
+                    run_cells = 0;
+                }
+                run_cells += if square.is_wide() { 2 } else { 1 };
+                run_text.extend(
+                    grid.cell_text(Pos::new(line, Column(column)))
+                        .map(plain_char),
+                );
+            }
+            if let Some(previous) = active_style {
+                if run_index > 0 {
+                    out.push(',');
+                }
+                push_run(&mut out, &run_text, run_cells, previous);
+            }
+            out.push_str("]}");
+        }
+        out.push(']');
+        out
+    }
+}
+
+/// Untouched grid cells hold NUL; the renderer shows them as blanks.
+#[inline]
+fn plain_char(ch: char) -> char {
+    if ch == '\0' {
+        ' '
+    } else {
+        ch
     }
 }

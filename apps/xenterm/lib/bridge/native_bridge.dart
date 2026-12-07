@@ -211,6 +211,8 @@ class NativeBridge {
   );
   late final _Version _terminalVersion = _lib
       .lookupFunction<_VersionC, _Version>('xenterm_session_version');
+  late final _Version _terminalGridVersion = _lib
+      .lookupFunction<_VersionC, _Version>('xenterm_session_grid_version');
   late final _Snap _snapshot = _lib.lookupFunction<_SnapC, _Snap>(
     'xenterm_session_snapshot',
   );
@@ -451,6 +453,10 @@ class NativeBridge {
   }
 
   int sessionVersion(int handle) => _terminalVersion(handle);
+
+  /// Screen-change counter (PTY output and resize only; metadata bumps are
+  /// excluded) so the pane can tell output from background state churn.
+  int sessionGridVersion(int handle) => _terminalGridVersion(handle);
 
   String? sessionSnapshot(int handle) {
     final pointer = _snapshot(handle);

@@ -1,3 +1,5 @@
+import 'dart:ui' as ui;
+
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart';
@@ -13,6 +15,7 @@ import 'package:xenterm_app/theme/app_theme.dart';
 /// A fake native session so polling can be counted without the FFI bridge.
 class _FakeTerminalSession implements TerminalSession {
   int versionValue = 1;
+  int gridVersionValue = 1;
   int versionReads = 0;
   int snapshots = 0;
   int resizes = 0;
@@ -24,6 +27,9 @@ class _FakeTerminalSession implements TerminalSession {
     versionReads++;
     return versionValue;
   }
+
+  @override
+  int get gridVersion => gridVersionValue;
 
   @override
   Map<String, dynamic>? snapshot() {
@@ -190,7 +196,11 @@ void main() {
     await tester.pump(const Duration(seconds: 2));
     expect(session.versionReads, 0, reason: 'hidden pane must not poll');
     expect(session.snapshots, 0);
-    expect(session.resizes, 1, reason: 'layout still reports its size once');
+    expect(
+      session.resizes,
+      0,
+      reason: 'a hidden tab must not reflow the PTY on every layout',
+    );
 
     active = true;
     await tester.pumpWidget(build());
@@ -198,6 +208,11 @@ void main() {
     await tester.pump(const Duration(milliseconds: 1));
     expect(session.versionReads, greaterThan(0));
     expect(session.snapshots, 1, reason: 'activation pulls immediately');
+    expect(
+      session.resizes,
+      1,
+      reason: 'activation applies the grid the hidden pane deferred',
+    );
 
     final reads = session.versionReads;
     await tester.pump(const Duration(seconds: 1));
@@ -295,6 +310,92 @@ void main() {
     await tester.pump(const Duration(milliseconds: 1));
   });
 
+  testWidgets('output is pulled on the next frame, not after a poll interval', (
+    tester,
+  ) async {
+    final session = _FakeTerminalSession();
+    final fonts = AppFonts();
+    addTearDown(fonts.dispose);
+    await tester.pumpWidget(
+      _host(
+        TerminalView(
+          host: _hostModel,
+          fonts: fonts,
+          sessionStarter: () => session,
+        ),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 1));
+    final before = session.snapshots;
+
+    session.versionValue = 2;
+    // One vsync is enough: the pump reads the version counter before the frame
+    // builds, so output that arrived since the last frame is painted in this
+    // frame instead of waiting for a free-running 60 ms timer.
+    await tester.pump(const Duration(milliseconds: 16));
+    expect(session.snapshots, greaterThan(before));
+
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(milliseconds: 1));
+  });
+
+  testWidgets('metadata-only updates do not keep the pump at 60 fps', (
+    tester,
+  ) async {
+    final session = _FakeTerminalSession();
+    final fonts = AppFonts();
+    addTearDown(fonts.dispose);
+    await tester.pumpWidget(
+      _host(
+        TerminalView(
+          host: _hostModel,
+          fonts: fonts,
+          sessionStarter: () => session,
+        ),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 1));
+
+    // Let the pump go quiet: no grid change for more than one second of frames.
+    for (var i = 0; i < 70; i++) {
+      await tester.pump(const Duration(milliseconds: 16));
+    }
+    final idleReads = session.versionReads;
+
+    // A resource/status sample advances the session version but not the grid
+    // version. It is picked up by the slow timer, not by restarting the pump.
+    session.versionValue += 1;
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(
+      session.versionReads,
+      greaterThan(idleReads),
+      reason: 'the slow timer still refreshes the panel',
+    );
+
+    final pulled = session.versionReads;
+    await tester.pump(const Duration(milliseconds: 16));
+    expect(
+      session.versionReads,
+      pulled,
+      reason: 'metadata must not hold the pane at 60 fps',
+    );
+
+    // Real output (grid version advances) restarts the frame pump.
+    session.versionValue += 1;
+    session.gridVersionValue += 1;
+    await tester.pump(const Duration(milliseconds: 250));
+    final afterOutput = session.versionReads;
+    await tester.pump(const Duration(milliseconds: 16));
+    expect(
+      session.versionReads,
+      greaterThan(afterOutput),
+      reason: 'interactive output returns to vsync polling',
+    );
+
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(milliseconds: 1));
+  });
+
   testWidgets('glyph painters are reused and the cache stays bounded', (
     tester,
   ) async {
@@ -341,6 +442,7 @@ void main() {
 
   test('shouldRepaint compares the snapshot identity and the paint config', () {
     final cache = TerminalTextCache();
+    final pictures = TerminalPictureCache();
     Map<String, dynamic> screen() => {
       'rows': [
         {
@@ -371,6 +473,7 @@ void main() {
       cellWidth: 9,
       lineHeight: 18,
       textCache: cache,
+      pictureCache: pictures,
     );
 
     expect(
@@ -394,6 +497,60 @@ void main() {
       isTrue,
     );
     cache.dispose();
+    pictures.dispose();
+  });
+
+  test('the painted frame is recorded once and replayed when only the size changes', () {
+    final text = TerminalTextCache();
+    final pictures = TerminalPictureCache();
+    Map<String, dynamic> frame() => {
+      'rows': [
+        {
+          'runs': [
+            {
+              'c': 4,
+              't': 'test',
+              's': {
+                'fg': {'idx': 7},
+              },
+            },
+          ],
+          'text': 'test',
+        },
+      ],
+      'cursor': [0, 1],
+    };
+    TerminalPainter painter(Map<String, dynamic> snapshot) => TerminalPainter(
+      screen: snapshot,
+      search: '',
+      bold: false,
+      cursorStyle: 'block',
+      fontFamily: 'Consolas',
+      fontSize: 15,
+      cellWidth: 9,
+      lineHeight: 18,
+      textCache: text,
+      pictureCache: pictures,
+    );
+    final recorder = ui.PictureRecorder();
+    final canvas = ui.Canvas(recorder);
+    final snapshot = frame();
+
+    painter(snapshot).paint(canvas, const ui.Size(120, 60));
+    expect(pictures.recordings, 1);
+
+    // A window resize repaints the same snapshot at a new size. That must
+    // replay the recorded picture instead of re-laying-out the grid.
+    painter(snapshot).paint(canvas, const ui.Size(300, 150));
+    expect(pictures.recordings, 1);
+
+    // New output records a new picture.
+    painter(frame()).paint(canvas, const ui.Size(300, 150));
+    expect(pictures.recordings, 2);
+
+    recorder.endRecording().dispose();
+    pictures.dispose();
+    text.dispose();
   });
 
   testWidgets('a hidden SFTP view never polls and resumes when shown', (

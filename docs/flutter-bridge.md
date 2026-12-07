@@ -41,9 +41,14 @@ crates/xenterm/
 
 1. `xenterm_session_start(id, cols, rows)` 或 `xenterm_session_start_adhoc(json)`
    （本地 Shell、串口临时会话，不写会话库）启动连接，返回句柄。
-2. Dart 侧每 50 ms 读取一次 `xenterm_session_version(handle)`；版本号变化时才调用
+2. Dart 侧在终端可见、应用前台、窗口动画结束且会话仍打开时，用与 vsync 对齐的帧泵每帧读取
+   一次 `xenterm_session_version(handle)`；版本号变化时才调用
    `xenterm_session_snapshot(handle)` 取紧凑快照（`rows[].runs[{t,c,s}]`、光标、模式位、
-   状态、提示），避免把整屏数据每帧搬运一次。
+   状态、提示），避免把整屏数据每帧搬运一次。空闲约 1 秒后帧泵停止，改为 240 ms 的慢速兜底；
+   `xenterm_session_grid_version(handle)` 只统计屏幕变化（PTY 输出与 resize），
+   资源采样、状态文本等元数据更新不会把终端重新拉回 60 fps。快照的网格部分由核心直接写入
+   预分配缓冲区（不再为每个单元格构造 `serde_json::Value`），并在拼接元数据之前释放引擎锁，
+   避免阻塞喂 PTY 的泵线程。
 3. 键盘输入按 xterm 约定编码后经 `xenterm_session_input` 送入 PTY；缩放同时调整
    rio-vt 屏幕和传输端（`xenterm_session_resize`）。
 4. 主机密钥、账号密码、MFA 等连接期提示通过快照回传，界面作答后调用
@@ -59,7 +64,7 @@ download/upload/mkdir/delete/toggle_tree/close/answer_prompt`，目录树与传�
 - `ConfigStore::load` 会触达系统钥匙串和 SQLite，所有会话库、设置、导入导出、已知主机、
   密钥、日志等读写都在 `Isolate.run` 中执行，不阻塞 UI 线程。
 - 会话的传输与泵线程运行在 bridge 持有的 tokio runtime 上（与核心使用同一 tokio 版本）。
-- 轮询只读取版本计数器，界面刷新不产生跨线程回调风暴。
+- 轮询只读取版本计数器（整屏与网格两个原子计数），界面刷新不产生跨线程回调风暴。
 
 ## 配置与数据目录
 
