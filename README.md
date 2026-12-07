@@ -242,6 +242,10 @@ if a key later changes.
   correctly full-screen, over a 100,000-line scrollback.
 - **Command bar** — an optional bottom bar for sending whole commands, with a
   persisted history (↑/↓ to recall, clear on demand) and a Settings → Terminal toggle.
+- **Desktop interactions** — right-click menus on hosts, files, tabs, logs and
+  credentials; double-click to open; Ctrl+Shift+C/V copy/paste in the terminal;
+  responsive layouts that keep the terminal, SFTP panes and side panels usable as
+  the window gets narrow.
 - **Mouse tracking** — when an application asks for mouse reports (xterm
   1000/1002/1003), clicks, drags and wheel scrolls are forwarded to TUI programs
   such as `htop` and `mc`; forwarding can be switched off in Settings → Terminal.

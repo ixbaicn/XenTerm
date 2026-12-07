@@ -99,6 +99,9 @@ abstract interface class TerminalSession {
 
   bool send(List<int> bytes);
 
+  /// Pastes clipboard text; the core applies bracketed-paste mode.
+  bool paste(String text);
+
   /// The persisted command-bar history, oldest first.
   List<String> commandHistory();
 
@@ -161,6 +164,9 @@ class _NativeTerminalSession implements TerminalSession {
   @override
   bool send(List<int> bytes) =>
       _bridge.sendInput(_handle, Uint8List.fromList(bytes));
+
+  @override
+  bool paste(String text) => _bridge.sessionPaste(_handle, text);
 
   @override
   List<String> commandHistory() => _bridge.commandHistory();
@@ -293,6 +299,9 @@ class _TerminalViewState extends State<TerminalView>
   final ValueNotifier<TerminalPanelData> _tools = ValueNotifier(
     const TerminalPanelData(),
   );
+
+  /// Narrow-window overlay state for the tools panel.
+  bool _toolsOpen = false;
   String? _error;
   bool _closed = false;
   bool _starting = true;
@@ -389,7 +398,9 @@ class _TerminalViewState extends State<TerminalView>
 
   TerminalSession _startNative() {
     final bridge = NativeBridge.tryLoad();
-    if (bridge == null) throw NativeBridgeError(NativeBridge.unavailableMessage());
+    if (bridge == null) {
+      throw NativeBridgeError(NativeBridge.unavailableMessage());
+    }
     final handle = widget.host.ephemeral
         ? bridge.startAdhocSession({
             ...widget.host.toAdhocPayload(),
@@ -731,8 +742,7 @@ class _TerminalViewState extends State<TerminalView>
   }
 
   ({int col, int row}) _mouseCell(Offset position) {
-    final column =
-        ((position.dx - _pointerInset) / _pointerCellWidth).floor();
+    final column = ((position.dx - _pointerInset) / _pointerCellWidth).floor();
     final row = ((position.dy - _pointerInset) / _pointerLineHeight).floor();
     return (
       col: _clampCell(column, _cols > 0 ? _cols : 1),
@@ -754,7 +764,10 @@ class _TerminalViewState extends State<TerminalView>
     _focus.requestFocus();
     if (!_mouseForwarding) return;
     final button = _mouseButton(event.buttons);
-    if (button < 0) return;
+    // Secondary click belongs to the desktop context menu, not to the remote
+    // application: forwarding it would open the app's menu and press a TUI
+    // button at the same time.
+    if (button < 0 || button == 2) return;
     _mousePressedButton = button;
     _forwardMouse('press', button: button, position: event.localPosition);
   }
@@ -812,6 +825,18 @@ class _TerminalViewState extends State<TerminalView>
     _requestFastPoll();
   }
 
+  Future<void> _pasteClipboard() async {
+    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    final text = data?.text;
+    if (text == null || text.isEmpty) return;
+    _session?.paste(text);
+    _requestFastPoll();
+  }
+
+  Future<void> _copyVisibleScreen() async {
+    await copyScreenText(_screen);
+  }
+
   void _reconnect() {
     _stopPump();
     _session?.close();
@@ -843,6 +868,18 @@ class _TerminalViewState extends State<TerminalView>
         HardwareKeyboard.instance.isShiftPressed &&
         event.logicalKey == LogicalKeyboardKey.keyF) {
       _searchFocus.requestFocus();
+      return true;
+    }
+    if (HardwareKeyboard.instance.isControlPressed &&
+        HardwareKeyboard.instance.isShiftPressed &&
+        event.logicalKey == LogicalKeyboardKey.keyC) {
+      _copyVisibleScreen();
+      return true;
+    }
+    if (HardwareKeyboard.instance.isControlPressed &&
+        HardwareKeyboard.instance.isShiftPressed &&
+        event.logicalKey == LogicalKeyboardKey.keyV) {
+      _pasteClipboard();
       return true;
     }
     final bytes = _encodeKey(event, _screen?['applicationCursor'] == true);
@@ -958,24 +995,48 @@ class _TerminalViewState extends State<TerminalView>
               onPointerUp: _onPointerUp,
               onPointerCancel: _onPointerCancel,
               onPointerSignal: _onPointerSignal,
-              child: GestureDetector(
-                behavior: HitTestBehavior.opaque,
-                onTap: _focus.requestFocus,
-                child: _TerminalCanvas(
-                  frame: _frame,
-                  search: _search,
-                  starting: _starting,
-                  error: _error,
-                  bold: core.bold,
-                  cursorStyle: core.cursorStyle,
-                  fontFamily: fontFamily,
-                  fontSize: fontSize,
-                  cellWidth: cellWidth,
-                  lineHeight: lineHeight,
-                  inset: inset,
-                  onReconnect: _reconnect,
-                  onAnswerPrompt: _answerPrompt,
-                  onAnswerFiles: _answerTransferFiles,
+              child: XtContextMenu(
+                items: [
+                  XtMenuItem(
+                    label: 'Copy visible screen',
+                    icon: LucideIcons.copy,
+                    shortcut: const SingleActivator(
+                      LogicalKeyboardKey.keyC,
+                      control: true,
+                      shift: true,
+                    ),
+                    onSelected: _copyVisibleScreen,
+                  ),
+                  XtMenuItem(
+                    label: 'Paste',
+                    icon: LucideIcons.clipboardPaste,
+                    shortcut: const SingleActivator(
+                      LogicalKeyboardKey.keyV,
+                      control: true,
+                      shift: true,
+                    ),
+                    onSelected: _pasteClipboard,
+                  ),
+                ],
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: _focus.requestFocus,
+                  child: _TerminalCanvas(
+                    frame: _frame,
+                    search: _search,
+                    starting: _starting,
+                    error: _error,
+                    bold: core.bold,
+                    cursorStyle: core.cursorStyle,
+                    fontFamily: fontFamily,
+                    fontSize: fontSize,
+                    cellWidth: cellWidth,
+                    lineHeight: lineHeight,
+                    inset: inset,
+                    onReconnect: _reconnect,
+                    onAnswerPrompt: _answerPrompt,
+                    onAnswerFiles: _answerTransferFiles,
+                  ),
                 ),
               ),
             ),
@@ -984,33 +1045,78 @@ class _TerminalViewState extends State<TerminalView>
       ),
     );
 
-    return Row(
+    final column = Column(
       children: [
-        Expanded(
-          child: Column(
-            children: [
-              Expanded(child: terminal),
-              // The old desktop UI's command bar. It sits below the canvas (not
-              // over it), so it never covers the grid or intercepts its
-              // pointer/key handling; Settings decides whether it shows.
-              if (!core.hideCmdBar)
-                CommandBar(session: _session, onSent: _onCommandBarSent),
-            ],
-          ),
-        ),
-        SizedBox(
-          width: 300,
-          // The panel updates on its own 4 Hz throttle; its own layer keeps
-          // those rebuilds from repainting the terminal surface (and vice
-          // versa).
-          child: RepaintBoundary(
-            child: ValueListenableBuilder<TerminalPanelData>(
-              valueListenable: _tools,
-              builder: (context, data, _) => _panelWidget(data),
-            ),
-          ),
-        ),
+        Expanded(child: terminal),
+        // The old desktop UI's command bar. It sits below the canvas (not
+        // over it), so it never covers the grid or intercepts its
+        // pointer/key handling; Settings decides whether it shows.
+        if (!core.hideCmdBar)
+          CommandBar(session: _session, onSent: _onCommandBarSent),
       ],
+    );
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final wide = constraints.maxWidth >= XtBreakpoints.medium;
+        final panel = RepaintBoundary(
+          child: ValueListenableBuilder<TerminalPanelData>(
+            valueListenable: _tools,
+            builder: (context, data, _) => _panelWidget(data),
+          ),
+        );
+        if (wide) {
+          return Row(
+            children: [
+              Expanded(child: column),
+              SizedBox(width: 300, child: panel),
+            ],
+          );
+        }
+        // Narrow windows keep the whole canvas usable: the tools panel floats
+        // over the terminal instead of squeezing it to a sliver.
+        return Stack(
+          children: [
+            Positioned.fill(child: column),
+            Positioned(
+              right: 10,
+              top: 10,
+              child: XtIconButton(
+                key: const ValueKey('terminal-tools-toggle'),
+                icon: _toolsOpen
+                    ? LucideIcons.panelRightClose
+                    : LucideIcons.panelRightOpen,
+                tooltip: AppLanguage.tr(context, 'Terminal tools'),
+                size: 28,
+                onPressed: () => setState(() => _toolsOpen = !_toolsOpen),
+              ),
+            ),
+            if (_toolsOpen)
+              Positioned(
+                right: 8,
+                top: 48,
+                bottom: 8,
+                width: constraints.maxWidth.clamp(220.0, 320.0),
+                child: XtCard(
+                  padding: EdgeInsets.zero,
+                  child: Column(
+                    children: [
+                      Align(
+                        alignment: Alignment.centerRight,
+                        child: XtIconButton(
+                          icon: LucideIcons.x,
+                          tooltip: AppLanguage.tr(context, 'Close'),
+                          size: 26,
+                          onPressed: () => setState(() => _toolsOpen = false),
+                        ),
+                      ),
+                      Expanded(child: panel),
+                    ],
+                  ),
+                ),
+              ),
+          ],
+        );
+      },
     );
   }
 }
@@ -1196,10 +1302,8 @@ class _TerminalCanvasState extends State<_TerminalCanvas> {
                       text: text,
                     );
                   },
-                  onAnswerFiles: (files) => widget.onAnswerFiles(
-                    promptIdOf(screen!),
-                    files,
-                  ),
+                  onAnswerFiles: (files) =>
+                      widget.onAnswerFiles(promptIdOf(screen!), files),
                 ),
               ),
           ],
@@ -1210,7 +1314,9 @@ class _TerminalCanvasState extends State<_TerminalCanvas> {
 }
 
 String _displayError(BuildContext context, String error) =>
-    error == NativeBridge.unavailableMessage() ? AppLanguage.tr(context, error) : error;
+    error == NativeBridge.unavailableMessage()
+    ? AppLanguage.tr(context, error)
+    : error;
 
 int promptIdOf(Map<String, dynamic> screen) {
   final prompt = screen['prompt'] as Map<String, dynamic>?;

@@ -5,15 +5,26 @@
 /// folder creation and deletion. It is not a mock: every action is a command to
 /// the Rust worker and every row comes from a live listing.
 ///
+/// The layout follows the shared [XtBreakpoints]: from `medium` up the folder
+/// tree and the file list sit side by side; between `compact` and `medium` the
+/// tree becomes an overlay drawer and the file list takes the whole width;
+/// below `compact` the toolbar turns into a path bar plus icon actions and rows
+/// collapse to a name with a size subtitle. Column width is derived from the
+/// space the file list actually gets, so a narrow window never overflows.
+///
 /// Polling pauses while the view is hidden, the app is suspended, or the native
 /// window is mid resize/zoom/minimize ([windowActivity]) so the OS window
-/// animation keeps the whole frame budget.
+/// animation keeps the whole frame budget. A tick rebuilds the tree/list only
+/// when the listing actually changed; transfer-only updates travel through a
+/// dedicated [ValueNotifier] so progress bars never repaint the list.
 library;
 
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math' as math;
 
 import 'package:file_selector/file_selector.dart';
+import 'package:flutter/services.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart';
 
 import '../../bridge/native_bridge.dart';
@@ -25,6 +36,110 @@ import '../../theme/app_field.dart';
 import '../../theme/app_theme.dart';
 import '../../widgets/primitives.dart';
 import 'connection_prompt.dart';
+
+/// Fixed file-row height: a constant extent keeps the list's layout pass cheap
+/// and its scroll offsets stable across polls.
+const double _entryExtent = 34;
+
+/// Two-line rows (name + size subtitle) below [XtBreakpoints.compact].
+const double _compactEntryExtent = 46;
+
+/// Fixed folder-tree row height.
+const double _treeExtent = 28;
+
+/// Side-by-side folder tree width (the brief allows a fixed 220–260 px pane).
+const double _treePaneWidth = 240;
+
+/// Overlay folder drawer width below [XtBreakpoints.medium].
+const double _treeDrawerMaxWidth = 280;
+
+/// File list column widths. Only shown when the file area is wide enough.
+const double _sizeColumnWidth = 84;
+const double _modifiedColumnWidth = 140;
+const double _modeColumnWidth = 78;
+
+TextStyle _monoStyle(
+  BuildContext context, {
+  double size = 12.5,
+  Color? color,
+}) => TextStyle(
+  fontFamily: 'Consolas',
+  fontFamilyFallback: const ['Menlo', 'Courier New'],
+  fontSize: size,
+  color: color ?? XtColors.textPrimary(context),
+);
+
+String _formatSize(int bytes) {
+  if (bytes < 1024) return '$bytes B';
+  if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
+  if (bytes < 1024 * 1024 * 1024) {
+    return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+  }
+  return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(1)} GB';
+}
+
+String _formatDate(int seconds) {
+  if (seconds <= 0) return '—';
+  final value = DateTime.fromMillisecondsSinceEpoch(
+    seconds * 1000,
+    isUtc: true,
+  ).toLocal();
+  String two(int n) => n.toString().padLeft(2, '0');
+  return '${value.year}-${two(value.month)}-${two(value.day)} '
+      '${two(value.hour)}:${two(value.minute)}';
+}
+
+/// A pre-formatted row. Formatting happens once per snapshot instead of once
+/// per build/scroll frame, keeping the list's build methods free of string work.
+class _EntryView {
+  final SftpEntry entry;
+  final String size;
+  final String modified;
+
+  const _EntryView({
+    required this.entry,
+    required this.size,
+    required this.modified,
+  });
+}
+
+/// Which optional columns the file list can afford for a given width.
+class _FileColumns {
+  final bool size;
+  final bool modified;
+  final bool mode;
+
+  const _FileColumns({
+    required this.size,
+    required this.modified,
+    required this.mode,
+  });
+
+  const _FileColumns.none() : size = false, modified = false, mode = false;
+
+  /// Resolves the columns from the window band and the width the file list
+  /// actually gets:
+  /// * wide ([XtBreakpoints.wide]): Size, Modified and Mode;
+  /// * medium: Size and Modified;
+  /// * compact/medium band: Size only;
+  /// * below [XtBreakpoints.compact]: no columns (two-line compact rows).
+  ///
+  /// The pane-width guards keep a narrow split pane from squeezing the name
+  /// column even when the window band would allow the extra column.
+  factory _FileColumns.forLayout({
+    required double windowWidth,
+    required double paneWidth,
+    required bool compact,
+  }) {
+    if (compact) return const _FileColumns.none();
+    final wide = windowWidth >= XtBreakpoints.wide;
+    final medium = windowWidth >= XtBreakpoints.medium;
+    final showSize = paneWidth >= 400;
+    final showModified = showSize && (wide || (medium && paneWidth >= 620));
+    final showMode = showSize && wide;
+    return _FileColumns(size: showSize, modified: showModified, mode: showMode);
+  }
+}
 
 /// The live SFTP worker the view drives.
 ///
@@ -162,10 +277,22 @@ class _SftpViewState extends State<SftpView> with WidgetsBindingObserver {
   SftpSession? _session;
   Timer? _poll;
   SftpSnapshot _snapshot = const SftpSnapshot();
+
+  /// Transfer progress is split out of [setState]: a transfer-only tick updates
+  /// this notifier and repaints only the transfer strip, never the file list.
+  final ValueNotifier<List<SftpTransfer>> _transfers = ValueNotifier(const []);
+
   String? _error;
   bool _starting = true;
   int _lastVersion = 0;
   bool _foreground = true;
+
+  /// From `medium` up: is the side-by-side folder pane visible?
+  bool _treeVisible = true;
+
+  /// Below `medium`: is the overlay folder drawer open? Hidden by default so
+  /// the file list gets the full window on narrow screens.
+  bool _treeOpen = false;
 
   /// The core seeds the root open, but its first listing can race that
   /// command; expand `/` once here so the tree never opens bare.
@@ -237,6 +364,7 @@ class _SftpViewState extends State<SftpView> with WidgetsBindingObserver {
     windowActivity.idle.removeListener(_onWindowActivity);
     _poll?.cancel();
     _session?.close();
+    _transfers.dispose();
     super.dispose();
   }
 
@@ -268,7 +396,9 @@ class _SftpViewState extends State<SftpView> with WidgetsBindingObserver {
 
   SftpSession _startNative() {
     final bridge = NativeBridge.tryLoad();
-    if (bridge == null) throw NativeBridgeError(NativeBridge.unavailableMessage());
+    if (bridge == null) {
+      throw NativeBridgeError(NativeBridge.unavailableMessage());
+    }
     return _NativeSftpSession(bridge, bridge.startSftp(widget.host.id));
   }
 
@@ -276,11 +406,26 @@ class _SftpViewState extends State<SftpView> with WidgetsBindingObserver {
     final session = _session;
     if (session == null) return;
     final version = session.version;
+    // The version gate is what keeps idle polling from rebuilding at 10 Hz.
     if (version == _lastVersion) return;
     _lastVersion = version;
     final snapshot = session.snapshot();
     if (snapshot == null || !mounted) return;
-    setState(() => _snapshot = snapshot);
+
+    final previous = _snapshot;
+    final transfersChanged = !_sameTransfers(
+      previous.transfers,
+      snapshot.transfers,
+    );
+    if (_sameListing(previous, snapshot)) {
+      // Transfer progress moved but the listing did not: keep the tree/list
+      // widget tree untouched and let the strip's notifier repaint itself.
+      _snapshot = snapshot;
+    } else {
+      setState(() => _snapshot = snapshot);
+    }
+    if (transfersChanged) _transfers.value = snapshot.transfers;
+
     if (!_autoExpandedRoot && snapshot.tree.isNotEmpty) {
       _autoExpandedRoot = true;
       final root = snapshot.tree.firstWhere(
@@ -293,10 +438,88 @@ class _SftpViewState extends State<SftpView> with WidgetsBindingObserver {
     }
   }
 
+  /// Cheap structural comparison: a snapshot whose only difference is transfer
+  /// progress must not rebuild the folder tree or the file list.
+  bool _sameListing(SftpSnapshot a, SftpSnapshot b) {
+    return a.path == b.path &&
+        a.loading == b.loading &&
+        a.error == b.error &&
+        a.status == b.status &&
+        a.closed == b.closed &&
+        _samePrompt(a.prompt, b.prompt) &&
+        _sameEntries(a.entries, b.entries) &&
+        _sameTree(a.tree, b.tree);
+  }
+
+  static bool _sameEntries(List<SftpEntry> a, List<SftpEntry> b) {
+    if (identical(a, b)) return true;
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      final x = a[i];
+      final y = b[i];
+      if (x.path != y.path ||
+          x.name != y.name ||
+          x.isDir != y.isDir ||
+          x.size != y.size ||
+          x.modified != y.modified ||
+          x.mode != y.mode) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  static bool _sameTree(List<SftpTreeNode> a, List<SftpTreeNode> b) {
+    if (identical(a, b)) return true;
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      final x = a[i];
+      final y = b[i];
+      if (x.path != y.path ||
+          x.name != y.name ||
+          x.depth != y.depth ||
+          x.expanded != y.expanded ||
+          x.hasChildren != y.hasChildren) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  static bool _sameTransfers(List<SftpTransfer> a, List<SftpTransfer> b) {
+    if (identical(a, b)) return true;
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      final x = a[i];
+      final y = b[i];
+      if (x.id != y.id ||
+          x.name != y.name ||
+          x.upload != y.upload ||
+          x.transferred != y.transferred ||
+          x.total != y.total ||
+          x.state != y.state ||
+          x.message != y.message) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  static bool _samePrompt(Map<String, dynamic>? a, Map<String, dynamic>? b) {
+    if (identical(a, b)) return true;
+    if (a == null || b == null) return false;
+    if (a.length != b.length) return false;
+    for (final key in a.keys) {
+      if (!b.containsKey(key) || '${a[key]}' != '${b[key]}') return false;
+    }
+    return true;
+  }
+
   void _retry() {
     _poll?.cancel();
     _poll = null;
     _session?.close();
+    _transfers.value = const [];
     setState(() {
       _session = null;
       _snapshot = const SftpSnapshot();
@@ -336,7 +559,8 @@ class _SftpViewState extends State<SftpView> with WidgetsBindingObserver {
   /// Static bridge errors are translated; core-supplied detail text is shown
   /// verbatim because it names the technical cause.
   String _errorText(BuildContext context, String error) {
-    if (error == NativeBridge.unavailableMessage() || error == 'SFTP needs an SSH host.') {
+    if (error == NativeBridge.unavailableMessage() ||
+        error == 'SFTP needs an SSH host.') {
       return AppLanguage.tr(context, error);
     }
     return error;
@@ -345,7 +569,7 @@ class _SftpViewState extends State<SftpView> with WidgetsBindingObserver {
   @override
   Widget build(BuildContext context) {
     return Container(
-      color: XtColors.terminal(context),
+      color: XtColors.page(context),
       child: Column(
         children: [
           XtPanelHeader(
@@ -362,73 +586,213 @@ class _SftpViewState extends State<SftpView> with WidgetsBindingObserver {
             ],
           ),
           Expanded(
-            child: Row(
-              children: [
-                SizedBox(
-                  width: 220,
-                  child: SftpTree(
-                    nodes: _snapshot.tree,
-                    onOpen: (path) => _session?.list(path),
-                    onToggle: (path) => _session?.toggleTree(path),
+            child: LayoutBuilder(
+              builder: (context, constraints) =>
+                  _buildWorkspace(context, constraints.maxWidth),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// One responsive workspace: split tree + list when wide enough, otherwise
+  /// the list with an optional overlay drawer.
+  Widget _buildWorkspace(BuildContext context, double width) {
+    final sideBySide = width >= XtBreakpoints.medium;
+    final tree = SftpTree(
+      nodes: _snapshot.tree,
+      currentPath: _snapshot.path,
+      onOpen: (path) {
+        _session?.list(path);
+        // Navigating from the wide pane keeps it open; on a narrow window the
+        // drawer is a navigation overlay, so it closes behind the choice.
+        if (!sideBySide) setState(() => _treeOpen = false);
+      },
+      onToggle: (path) => _session?.toggleTree(path),
+      onRefresh: () => _session?.refresh(),
+    );
+    final fileArea = _buildFileArea(context, width);
+
+    if (sideBySide) {
+      return Row(
+        children: [
+          if (_treeVisible) ...[
+            SizedBox(width: _treePaneWidth, child: tree),
+            Container(width: 1, color: XtColors.hairline(context)),
+          ],
+          Expanded(child: fileArea),
+        ],
+      );
+    }
+
+    return Stack(
+      children: [
+        Positioned.fill(child: fileArea),
+        if (_treeOpen) ...[
+          Positioned.fill(
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: () => setState(() => _treeOpen = false),
+              child: const ColoredBox(color: Color(0x66000000)),
+            ),
+          ),
+          Positioned(
+            top: 0,
+            bottom: 0,
+            left: 0,
+            width: math.min(_treeDrawerMaxWidth, width * 0.82),
+            child: _TreeDrawer(
+              onClose: () => setState(() => _treeOpen = false),
+              child: tree,
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _buildFileArea(BuildContext context, double width) {
+    final sideBySide = width >= XtBreakpoints.medium;
+    final browser = _error != null
+        ? XtEmptyState(
+            icon: LucideIcons.triangleAlert,
+            danger: true,
+            title: AppLanguage.tr(context, 'SFTP unavailable'),
+            message: _errorText(context, _error!),
+            action: XtActionButton(
+              label: AppLanguage.tr(context, 'Retry'),
+              variant: XtActionVariant.secondary,
+              onPressed: _retry,
+            ),
+          )
+        : SftpBrowser(
+            snapshot: _snapshot,
+            active: widget.active,
+            windowWidth: width,
+            treeOpen: sideBySide ? _treeVisible : _treeOpen,
+            onToggleTree: () {
+              setState(() {
+                if (sideBySide) {
+                  _treeVisible = !_treeVisible;
+                } else {
+                  _treeOpen = !_treeOpen;
+                }
+              });
+            },
+            onOpenDirectory: (path) => _session?.list(path),
+            onRefresh: () => _session?.refresh(),
+            onDownload: _download,
+            onUpload: _upload,
+            onCreateFolder: (name) => _session?.createFolder(name),
+            onDelete: (entry) => _session?.delete(entry.path),
+          );
+
+    return Column(
+      children: [
+        Expanded(
+          child: Stack(
+            children: [
+              Positioned.fill(child: browser),
+              if (_snapshot.prompt != null && _error == null)
+                Positioned(
+                  left: 12,
+                  right: 12,
+                  top: 12,
+                  child: ConnectionPromptBanner(
+                    prompt: _snapshot.prompt!,
+                    onAnswer: (accept, {username, password, text}) {
+                      final session = _session;
+                      if (session == null) return;
+                      final promptId =
+                          (_snapshot.prompt?['id'] as num?)?.toInt() ?? 0;
+                      session.answerPrompt(
+                        promptId,
+                        accept: accept,
+                        username: username,
+                        password: password,
+                        text: text,
+                      );
+                    },
                   ),
                 ),
-                Container(width: 1, color: XtColors.hairline(context)),
+            ],
+          ),
+        ),
+        // The transfer strip owns its own repaint boundary and only rebuilds
+        // when the coalesced transfer list changes.
+        ValueListenableBuilder<List<SftpTransfer>>(
+          valueListenable: _transfers,
+          builder: (context, transfers, _) {
+            if (transfers.isEmpty) return const SizedBox.shrink();
+            return _TransferStrip(
+              transfers: transfers,
+              compact: width < XtBreakpoints.compact,
+            );
+          },
+        ),
+      ],
+    );
+  }
+}
+
+/// The overlay folder drawer used below [XtBreakpoints.medium].
+class _TreeDrawer extends StatelessWidget {
+  final Widget child;
+  final VoidCallback onClose;
+
+  const _TreeDrawer({required this.child, required this.onClose});
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      key: const ValueKey('sftp-tree-drawer'),
+      decoration: BoxDecoration(
+        color: XtColors.sunken(context),
+        border: Border(right: BorderSide(color: XtColors.hairline(context))),
+        boxShadow: [
+          BoxShadow(
+            color: XtColors.shadow(context),
+            blurRadius: 18,
+            offset: const Offset(4, 0),
+          ),
+        ],
+      ),
+      child: Column(
+        children: [
+          Container(
+            height: 40,
+            padding: const EdgeInsets.only(left: 12, right: 4),
+            decoration: BoxDecoration(
+              border: Border(
+                bottom: BorderSide(color: XtColors.hairline(context)),
+              ),
+            ),
+            child: Row(
+              children: [
                 Expanded(
-                  child: Stack(
-                    children: [
-                      Positioned.fill(
-                        child: _error != null
-                            ? XtEmptyState(
-                                icon: LucideIcons.triangleAlert,
-                                danger: true,
-                                title: AppLanguage.tr(context, 'SFTP unavailable'),
-                                message: _errorText(context, _error!),
-                                action: XtActionButton(
-                                  label: AppLanguage.tr(context, 'Retry'),
-                                  variant: XtActionVariant.secondary,
-                                  onPressed: _retry,
-                                ),
-                              )
-                            : SftpBrowser(
-                                snapshot: _snapshot,
-                                onOpenDirectory: (path) => _session?.list(path),
-                                onRefresh: () => _session?.refresh(),
-                                onDownload: _download,
-                                onUpload: _upload,
-                                onCreateFolder: (name) =>
-                                    _session?.createFolder(name),
-                                onDelete: (entry) => _session?.delete(entry.path),
-                              ),
-                      ),
-                      if (_snapshot.prompt != null && _error == null)
-                        Positioned(
-                          left: 12,
-                          right: 12,
-                          top: 12,
-                          child: ConnectionPromptBanner(
-                            prompt: _snapshot.prompt!,
-                            onAnswer: (accept, {username, password, text}) {
-                              final session = _session;
-                              if (session == null) return;
-                              final promptId =
-                                  (_snapshot.prompt?['id'] as num?)?.toInt() ??
-                                  0;
-                              session.answerPrompt(
-                                promptId,
-                                accept: accept,
-                                username: username,
-                                password: password,
-                                text: text,
-                              );
-                            },
-                          ),
-                        ),
-                    ],
+                  child: Text(
+                    AppLanguage.tr(context, 'Folders'),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: XtColors.textSecondary(context),
+                    ),
                   ),
+                ),
+                XtIconButton(
+                  key: const ValueKey('sftp-tree-close'),
+                  icon: LucideIcons.x,
+                  tooltip: AppLanguage.tr(context, 'Close'),
+                  size: 28,
+                  iconSize: 14,
+                  onPressed: onClose,
                 ),
               ],
             ),
           ),
+          Expanded(child: child),
         ],
       ),
     );
@@ -440,50 +804,71 @@ class SftpTree extends StatelessWidget {
   final List<SftpTreeNode> nodes;
   final ValueChanged<String>? onOpen;
   final ValueChanged<String>? onToggle;
+  final VoidCallback? onRefresh;
+  final String? currentPath;
 
-  const SftpTree({super.key, required this.nodes, this.onOpen, this.onToggle});
+  const SftpTree({
+    super.key,
+    required this.nodes,
+    this.onOpen,
+    this.onToggle,
+    this.onRefresh,
+    this.currentPath,
+  });
 
   @override
   Widget build(BuildContext context) {
-    return ColoredBox(
-      color: XtColors.sunken(context),
-      child: nodes.isEmpty
-          ? Center(
-              child: Text(
-                AppLanguage.tr(context, 'Folders'),
-                style: TextStyle(
-                  fontSize: 11,
-                  color: XtColors.textDisabled(context),
+    return RepaintBoundary(
+      child: ColoredBox(
+        color: XtColors.sunken(context),
+        child: nodes.isEmpty
+            ? Center(
+                child: Text(
+                  AppLanguage.tr(context, 'Folders'),
+                  style: TextStyle(
+                    fontSize: 11,
+                    color: XtColors.textDisabled(context),
+                  ),
                 ),
+              )
+            : ListView.builder(
+                padding: const EdgeInsets.symmetric(vertical: 4),
+                itemExtent: _treeExtent,
+                itemCount: nodes.length,
+                itemBuilder: (context, index) {
+                  final node = nodes[index];
+                  return _TreeRow(
+                    key: ValueKey('sftp-tree-${node.path}'),
+                    node: node,
+                    selected:
+                        currentPath != null &&
+                        (node.path == currentPath ||
+                            (currentPath == '.' && node.path == '/')),
+                    onOpen: () => onOpen?.call(node.path),
+                    onToggle: () => onToggle?.call(node.path),
+                    onRefresh: onRefresh,
+                  );
+                },
               ),
-            )
-          : ListView.builder(
-              padding: const EdgeInsets.symmetric(vertical: 4),
-              itemCount: nodes.length,
-              itemBuilder: (context, index) {
-                final node = nodes[index];
-                return _TreeRow(
-                  key: ValueKey('sftp-tree-${node.path}'),
-                  node: node,
-                  onOpen: () => onOpen?.call(node.path),
-                  onToggle: () => onToggle?.call(node.path),
-                );
-              },
-            ),
+      ),
     );
   }
 }
 
 class _TreeRow extends StatefulWidget {
   final SftpTreeNode node;
+  final bool selected;
   final VoidCallback onOpen;
   final VoidCallback onToggle;
+  final VoidCallback? onRefresh;
 
   const _TreeRow({
     super.key,
     required this.node,
+    required this.selected,
     required this.onOpen,
     required this.onToggle,
+    required this.onRefresh,
   });
 
   @override
@@ -496,51 +881,78 @@ class _TreeRowState extends State<_TreeRow> {
   @override
   Widget build(BuildContext context) {
     final node = widget.node;
-    return MouseRegion(
-      onEnter: (_) => setState(() => _hover = true),
-      onExit: (_) => setState(() => _hover = false),
-      cursor: SystemMouseCursors.click,
-      child: GestureDetector(
-        onTap: widget.onOpen,
-        child: Container(
-          height: 28,
-          color: _hover ? XtColors.hover(context) : Colors.transparent,
-          padding: EdgeInsets.only(left: 6.0 + node.depth * 14),
-          child: Row(
-            children: [
-              GestureDetector(
-                onTap: node.hasChildren ? widget.onToggle : null,
-                child: SizedBox(
-                  width: 18,
-                  height: 18,
-                  child: node.hasChildren
-                      ? Icon(
-                          node.expanded
-                              ? LucideIcons.chevronDown
-                              : LucideIcons.chevronRight,
-                          size: 13,
-                          color: XtColors.textSecondary(context),
-                        )
-                      : null,
-                ),
-              ),
-              Icon(
-                LucideIcons.folder,
-                size: 14,
-                color: XtColors.textPrimary(context),
-              ),
-              const SizedBox(width: 6),
-              Expanded(
-                child: Text(
-                  node.name,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 12.5,
-                    color: XtColors.textPrimary(context),
+    final background = widget.selected
+        ? XtColors.selected(context)
+        : _hover
+        ? XtColors.hover(context)
+        : Colors.transparent;
+    return XtContextMenu(
+      items: [
+        XtMenuItem(
+          label: 'Open',
+          icon: LucideIcons.folderOpen,
+          onSelected: widget.onOpen,
+        ),
+        const XtMenuSeparator(),
+        XtMenuItem(
+          label: 'Refresh',
+          icon: LucideIcons.refreshCw,
+          enabled: widget.onRefresh != null,
+          onSelected: widget.onRefresh,
+        ),
+      ],
+      child: MouseRegion(
+        // Hover state is local to the row: the tree (and the page) never rebuilds
+        // just because the pointer moved.
+        onEnter: (_) => setState(() => _hover = true),
+        onExit: (_) => setState(() => _hover = false),
+        cursor: SystemMouseCursors.click,
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: widget.onOpen,
+          child: Container(
+            color: background,
+            padding: EdgeInsets.only(left: 6 + node.depth * 14),
+            child: Row(
+              children: [
+                GestureDetector(
+                  onTap: node.hasChildren ? widget.onToggle : null,
+                  child: SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: node.hasChildren
+                        ? Icon(
+                            node.expanded
+                                ? LucideIcons.chevronDown
+                                : LucideIcons.chevronRight,
+                            size: 13,
+                            color: XtColors.textSecondary(context),
+                          )
+                        : null,
                   ),
                 ),
-              ),
-            ],
+                Icon(
+                  LucideIcons.folder,
+                  size: 14,
+                  color: XtColors.textPrimary(context),
+                ),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    node.name,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      color: XtColors.textPrimary(context),
+                      fontWeight: widget.selected
+                          ? FontWeight.w600
+                          : FontWeight.w400,
+                    ),
+                  ),
+                ),
+              ],
+            ),
           ),
         ),
       ),
@@ -559,6 +971,21 @@ class SftpBrowser extends StatefulWidget {
   final ValueChanged<String>? onCreateFolder;
   final ValueChanged<SftpEntry>? onDelete;
 
+  /// Whether the workspace is visible; only then does the file area take focus
+  /// for keyboard shortcuts. It never requests focus while hidden/offstage.
+  final bool active;
+
+  /// Whether the folder tree/drawer is currently shown (toolbar toggle state).
+  final bool treeOpen;
+
+  /// Shows the folder-pane toggle when non-null.
+  final VoidCallback? onToggleTree;
+
+  /// Width of the whole workspace, used for the responsive column bands. Tests
+  /// and standalone embeds can omit it; the browser then treats its own width
+  /// as the window width.
+  final double? windowWidth;
+
   const SftpBrowser({
     super.key,
     required this.snapshot,
@@ -568,6 +995,10 @@ class SftpBrowser extends StatefulWidget {
     this.onUpload,
     this.onCreateFolder,
     this.onDelete,
+    this.active = true,
+    this.treeOpen = false,
+    this.onToggleTree,
+    this.windowWidth,
   });
 
   @override
@@ -575,25 +1006,101 @@ class SftpBrowser extends StatefulWidget {
 }
 
 class _SftpBrowserState extends State<SftpBrowser> {
-  SftpEntry? _selected;
+  final TextEditingController _folderName = TextEditingController();
+  final FocusNode _listFocus = FocusNode(debugLabel: 'sftp-file-list');
+
+  /// Selected path (not the entry object) so a poll that replaces the snapshot
+  /// keeps the selection without touching the whole list.
+  String? _selectedPath;
+  SftpEntry? _selectedEntry;
+  List<_EntryView> _views = const [];
+
+  String _path = '.';
+  String _pathLabel = '~';
+  String _parentPath = '.';
+
   bool _creating = false;
   SftpEntry? _pendingDelete;
-  final TextEditingController _folderName = TextEditingController();
+
+  @override
+  void initState() {
+    super.initState();
+    _syncDerived(force: true);
+    if (widget.active) _requestListFocus();
+  }
+
+  @override
+  void didUpdateWidget(SftpBrowser oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.snapshot, widget.snapshot) ||
+        oldWidget.snapshot.path != widget.snapshot.path) {
+      _syncDerived();
+    }
+    if (oldWidget.active != widget.active) {
+      if (widget.active) {
+        _requestListFocus();
+      } else {
+        _listFocus.unfocus();
+      }
+    }
+  }
 
   @override
   void dispose() {
     _folderName.dispose();
+    _listFocus.dispose();
     super.dispose();
   }
 
-  String get _path {
-    final path = widget.snapshot.path;
-    return path == '.' ? '~' : path;
+  void _requestListFocus() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && widget.active && _listFocus.context != null) {
+        _listFocus.requestFocus();
+      }
+    });
   }
 
-  String get _parent {
-    final path = widget.snapshot.path;
-    if (path == '.' || path == '/' || path.isEmpty) return '.';
+  /// Recomputes everything derived from the snapshot: path labels, formatted
+  /// rows and the selection entry. Runs once per listing change, not per frame.
+  void _syncDerived({bool force = false}) {
+    final snapshot = widget.snapshot;
+    final path = snapshot.path;
+    final pathChanged = force || path != _path;
+    if (pathChanged) {
+      _path = path;
+      _selectedPath = null;
+      _selectedEntry = null;
+      _pendingDelete = null;
+      if (!force) _creating = false;
+    }
+    _pathLabel = path.isEmpty || path == '.' ? '~' : path;
+    _parentPath = _parentOf(path);
+
+    SftpEntry? selected;
+    final selectedPath = _selectedPath;
+    SftpEntry? pending;
+    final pendingPath = _pendingDelete?.path;
+    for (final entry in snapshot.entries) {
+      if (selectedPath != null && entry.path == selectedPath) selected = entry;
+      if (pendingPath != null && entry.path == pendingPath) pending = entry;
+    }
+    _selectedEntry = selected;
+    if (selected == null) _selectedPath = null;
+    _pendingDelete = pending;
+
+    _views = [
+      for (final entry in snapshot.entries)
+        _EntryView(
+          entry: entry,
+          size: entry.isDir ? '—' : _formatSize(entry.size),
+          modified: _formatDate(entry.modified),
+        ),
+    ];
+  }
+
+  /// Parent of a remote path; the root stays put.
+  static String _parentOf(String path) {
+    if (path.isEmpty || path == '.' || path == '/') return '.';
     final trimmed = path.endsWith('/')
         ? path.substring(0, path.length - 1)
         : path;
@@ -601,6 +1108,18 @@ class _SftpBrowserState extends State<SftpBrowser> {
     return cut <= 0 ? '/' : trimmed.substring(0, cut);
   }
 
+  void _select(SftpEntry? entry) {
+    final path = entry?.path;
+    if (path != _selectedPath) {
+      setState(() {
+        _selectedPath = path;
+        _selectedEntry = entry;
+      });
+    }
+    _listFocus.requestFocus();
+  }
+
+  /// Double click / Enter: folders navigate, files download (existing callback).
   void _open(SftpEntry entry) {
     if (entry.isDir) {
       widget.onOpenDirectory?.call(entry.path);
@@ -609,240 +1128,611 @@ class _SftpBrowserState extends State<SftpBrowser> {
     }
   }
 
+  void _requestDelete([SftpEntry? entry]) {
+    final target = entry ?? _selectedEntry;
+    if (target == null || widget.onDelete == null) return;
+    setState(() {
+      _selectedPath = target.path;
+      _selectedEntry = target;
+      _pendingDelete = target;
+    });
+  }
+
+  void _cancelDelete() {
+    setState(() => _pendingDelete = null);
+  }
+
+  void _confirmDelete() {
+    final target = _pendingDelete;
+    if (target == null) return;
+    widget.onDelete?.call(target);
+    setState(() {
+      _pendingDelete = null;
+      if (_selectedPath == target.path) {
+        _selectedPath = null;
+        _selectedEntry = null;
+      }
+    });
+  }
+
+  void _startCreate() {
+    setState(() {
+      _creating = true;
+      _folderName.clear();
+    });
+  }
+
+  void _cancelCreate() {
+    setState(() => _creating = false);
+    _listFocus.requestFocus();
+  }
+
+  void _submitCreate() {
+    final name = _folderName.text.trim();
+    if (name.isEmpty) return;
+    widget.onCreateFolder?.call(name);
+    setState(() => _creating = false);
+    _listFocus.requestFocus();
+  }
+
+  Future<void> _copyPath(String path) async {
+    try {
+      await Clipboard.setData(ClipboardData(text: path));
+    } catch (_) {
+      // Clipboard access can be unavailable in a headless test/host; copying
+      // is a convenience, never a reason to break the view.
+    }
+  }
+
+  void _moveSelection(int delta) {
+    final entries = widget.snapshot.entries;
+    if (entries.isEmpty) return;
+    final index = _selectedEntry == null
+        ? -1
+        : entries.indexWhere((entry) => entry.path == _selectedEntry!.path);
+    final next = index < 0
+        ? (delta > 0 ? 0 : entries.length - 1)
+        : (index + delta).clamp(0, entries.length - 1);
+    _select(entries[next]);
+  }
+
+  /// Desktop shortcuts on the focused file area. Modifier chords are ignored so
+  /// nothing shadows text editing (the new-folder field lives outside this
+  /// focus subtree).
+  KeyEventResult _onKey(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
+      return KeyEventResult.ignored;
+    }
+    final keyboard = HardwareKeyboard.instance;
+    if (keyboard.isControlPressed ||
+        keyboard.isAltPressed ||
+        keyboard.isMetaPressed) {
+      return KeyEventResult.ignored;
+    }
+    final key = event.logicalKey;
+    if (key == LogicalKeyboardKey.enter ||
+        key == LogicalKeyboardKey.numpadEnter) {
+      final entry = _selectedEntry;
+      if (entry == null) return KeyEventResult.ignored;
+      _open(entry);
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.backspace) {
+      final open = widget.onOpenDirectory;
+      if (open == null) return KeyEventResult.ignored;
+      open(_parentPath);
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.f5) {
+      final refresh = widget.onRefresh;
+      if (refresh == null) return KeyEventResult.ignored;
+      refresh();
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.delete) {
+      if (_selectedEntry == null) return KeyEventResult.ignored;
+      _requestDelete();
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.escape) {
+      if (_pendingDelete != null || _creating) {
+        setState(() {
+          _pendingDelete = null;
+          _creating = false;
+        });
+        return KeyEventResult.handled;
+      }
+      return KeyEventResult.ignored;
+    }
+    if (key == LogicalKeyboardKey.arrowDown) {
+      _moveSelection(1);
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.arrowUp) {
+      _moveSelection(-1);
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
+
   @override
   Widget build(BuildContext context) {
-    final snapshot = widget.snapshot;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Container(
-          height: 44,
-          padding: const EdgeInsets.symmetric(horizontal: 10),
-          child: Row(
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final width = constraints.maxWidth;
+        final compact = width < XtBreakpoints.compact;
+        final columns = _FileColumns.forLayout(
+          windowWidth: widget.windowWidth ?? width,
+          paneWidth: width,
+          compact: compact,
+        );
+        return ColoredBox(
+          color: XtColors.surface(context),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              XtIconButton(
-                icon: LucideIcons.arrowUp,
-                tooltip: AppLanguage.tr(context, 'Parent folder'),
-                size: 30,
-                onPressed: () => widget.onOpenDirectory?.call(_parent),
-              ),
-              XtIconButton(
-                icon: LucideIcons.refreshCw,
-                tooltip: AppLanguage.tr(context, 'Refresh'),
-                size: 30,
-                onPressed: widget.onRefresh,
-              ),
-              const SizedBox(width: 8),
+              compact ? _buildCompactToolbar(context) : _buildToolbar(context),
+              if (_creating) _buildNewFolderBar(context),
+              if (_pendingDelete != null) _buildDeleteBar(context),
+              if (widget.snapshot.error != null)
+                _buildErrorBar(context, widget.snapshot.error!),
+              if (!compact) _buildHeaderRow(context, columns),
               Expanded(
-                child: Text(
-                  _path,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontFamily: 'Consolas',
-                    fontFamilyFallback: const ['Menlo', 'Courier New'],
-                    fontSize: 12.5,
-                    color: XtColors.textPrimary(context),
-                  ),
+                child: Focus(
+                  focusNode: _listFocus,
+                  onKeyEvent: _onKey,
+                  child: _buildList(context, compact, columns),
                 ),
-              ),
-              if (_selected != null && !_selected!.isDir) ...[
-                XtIconButton(
-                  icon: LucideIcons.download,
-                  tooltip: AppLanguage.tr(
-                    context,
-                    'Download {name}',
-                    {'name': _selected!.name},
-                  ),
-                  size: 30,
-                  onPressed: () => widget.onDownload?.call(_selected!),
-                ),
-                const SizedBox(width: 2),
-              ],
-              if (_selected != null)
-                XtIconButton(
-                  icon: LucideIcons.trash2,
-                  tooltip: AppLanguage.tr(
-                    context,
-                    'Delete {name}',
-                    {'name': _selected!.name},
-                  ),
-                  size: 30,
-                  onPressed: () => setState(() => _pendingDelete = _selected),
-                ),
-              XtIconButton(
-                icon: LucideIcons.upload,
-                tooltip: AppLanguage.tr(context, 'Upload a file here'),
-                size: 30,
-                onPressed: widget.onUpload,
-              ),
-              XtIconButton(
-                icon: LucideIcons.folderPlus,
-                tooltip: AppLanguage.tr(context, 'New folder'),
-                size: 30,
-                onPressed: () => setState(() {
-                  _creating = true;
-                  _folderName.clear();
-                }),
               ),
             ],
           ),
-        ),
-        if (_creating)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(10, 0, 10, 8),
-            child: Row(
-              children: [
-                Expanded(
-                  child: XtField(
-                    key: const ValueKey('sftp-new-folder-name'),
-                    controller: _folderName,
-                    autofocus: true,
-                    placeholder: AppLanguage.tr(context, 'Folder name'),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                XtActionButton(
-                  label: AppLanguage.tr(context, 'Create'),
-                  variant: XtActionVariant.primary,
-                  onPressed: () {
-                    final name = _folderName.text.trim();
-                    if (name.isEmpty) return;
-                    widget.onCreateFolder?.call(name);
-                    setState(() => _creating = false);
-                  },
-                ),
-                const SizedBox(width: 6),
-                XtActionButton(
-                  label: AppLanguage.tr(context, 'Cancel'),
-                  variant: XtActionVariant.secondary,
-                  onPressed: () => setState(() => _creating = false),
-                ),
-              ],
-            ),
+        );
+      },
+    );
+  }
+
+  Widget _treeToggle(BuildContext context, double size) => XtIconButton(
+    key: const ValueKey('sftp-tree-toggle'),
+    icon: LucideIcons.panelLeft,
+    tooltip: AppLanguage.tr(context, 'Folders'),
+    size: size,
+    iconSize: 15,
+    selected: widget.treeOpen,
+    onPressed: widget.onToggleTree,
+  );
+
+  Widget _toolbarIcon(
+    BuildContext context, {
+    required String name,
+    required IconData icon,
+    required String tooltip,
+    VoidCallback? onPressed,
+  }) => XtIconButton(
+    key: ValueKey(name),
+    icon: icon,
+    tooltip: tooltip,
+    size: 30,
+    iconSize: 15,
+    onPressed: onPressed,
+  );
+
+  Widget _buildToolbar(BuildContext context) {
+    final selected = _selectedEntry;
+    final canDownload =
+        selected != null && !selected.isDir && widget.onDownload != null;
+    final canDelete = selected != null && widget.onDelete != null;
+    return Container(
+      height: 44,
+      padding: const EdgeInsets.symmetric(horizontal: 10),
+      decoration: BoxDecoration(
+        border: Border(bottom: BorderSide(color: XtColors.hairline(context))),
+      ),
+      child: Row(
+        children: [
+          if (widget.onToggleTree != null) _treeToggle(context, 30),
+          _toolbarIcon(
+            context,
+            name: 'sftp-parent',
+            icon: LucideIcons.arrowUp,
+            tooltip: AppLanguage.tr(context, 'Parent folder'),
+            onPressed: widget.onOpenDirectory == null
+                ? null
+                : () => widget.onOpenDirectory!(_parentPath),
           ),
-        if (_pendingDelete != null)
-          Container(
-            margin: const EdgeInsets.fromLTRB(10, 0, 10, 8),
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-            decoration: BoxDecoration(
-              color: XtColors.dangerTint(context),
-              borderRadius: BorderRadius.circular(XtRadius.field),
-            ),
-            child: Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    AppLanguage.tr(
-                      context,
-                      'Delete “{name}”? This cannot be undone.',
-                      {'name': _pendingDelete!.name},
-                    ),
-                    style: TextStyle(
-                      fontSize: 12.5,
-                      color: XtColors.dangerText(context),
-                    ),
-                  ),
-                ),
-                XtActionButton(
-                  label: AppLanguage.tr(context, 'Cancel'),
-                  onPressed: () => setState(() => _pendingDelete = null),
-                ),
-                const SizedBox(width: 6),
-                XtActionButton(
-                  label: AppLanguage.tr(context, 'Delete'),
-                  variant: XtActionVariant.danger,
-                  onPressed: () {
-                    widget.onDelete?.call(_pendingDelete!);
-                    setState(() {
-                      _pendingDelete = null;
-                      _selected = null;
-                    });
-                  },
-                ),
-              ],
-            ),
+          _toolbarIcon(
+            context,
+            name: 'sftp-refresh',
+            icon: LucideIcons.refreshCw,
+            tooltip: AppLanguage.tr(context, 'Refresh'),
+            onPressed: widget.onRefresh,
           ),
-        if (snapshot.error != null)
-          Container(
-            margin: const EdgeInsets.fromLTRB(10, 0, 10, 8),
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-            decoration: BoxDecoration(
-              color: XtColors.dangerTint(context),
-              borderRadius: BorderRadius.circular(XtRadius.field),
-            ),
+          const SizedBox(width: 8),
+          Expanded(
             child: Text(
-              snapshot.error!,
+              _pathLabel,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: _monoStyle(context),
+            ),
+          ),
+          // The action slots are always present (disabled when unavailable), so
+          // hovering/selecting never reflows the toolbar.
+          _toolbarIcon(
+            context,
+            name: 'sftp-download',
+            icon: LucideIcons.download,
+            tooltip: selected != null && !selected.isDir
+                ? AppLanguage.tr(context, 'Download {name}', {
+                    'name': selected.name,
+                  })
+                : AppLanguage.tr(context, 'Download'),
+            onPressed: canDownload ? () => widget.onDownload!(selected) : null,
+          ),
+          _toolbarIcon(
+            context,
+            name: 'sftp-delete',
+            icon: LucideIcons.trash2,
+            tooltip: selected != null
+                ? AppLanguage.tr(context, 'Delete {name}', {
+                    'name': selected.name,
+                  })
+                : AppLanguage.tr(context, 'Delete'),
+            onPressed: canDelete ? () => _requestDelete() : null,
+          ),
+          _toolbarIcon(
+            context,
+            name: 'sftp-upload',
+            icon: LucideIcons.upload,
+            tooltip: AppLanguage.tr(context, 'Upload a file here'),
+            onPressed: widget.onUpload,
+          ),
+          _toolbarIcon(
+            context,
+            name: 'sftp-new-folder',
+            icon: LucideIcons.folderPlus,
+            tooltip: AppLanguage.tr(context, 'New folder'),
+            onPressed: widget.onCreateFolder == null ? null : _startCreate,
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Below [XtBreakpoints.compact]: a path bar on top and iconified actions
+  /// underneath; the action row scrolls instead of overflowing on tiny widths.
+  Widget _buildCompactToolbar(BuildContext context) {
+    final selected = _selectedEntry;
+    final canDownload =
+        selected != null && !selected.isDir && widget.onDownload != null;
+    final canDelete = selected != null && widget.onDelete != null;
+    return Container(
+      padding: const EdgeInsets.fromLTRB(8, 4, 8, 4),
+      decoration: BoxDecoration(
+        border: Border(bottom: BorderSide(color: XtColors.hairline(context))),
+      ),
+      child: Column(
+        children: [
+          Row(
+            children: [
+              if (widget.onToggleTree != null) _treeToggle(context, 30),
+              _toolbarIcon(
+                context,
+                name: 'sftp-parent',
+                icon: LucideIcons.arrowUp,
+                tooltip: AppLanguage.tr(context, 'Parent folder'),
+                onPressed: widget.onOpenDirectory == null
+                    ? null
+                    : () => widget.onOpenDirectory!(_parentPath),
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Container(
+                  height: 30,
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  alignment: Alignment.centerLeft,
+                  decoration: BoxDecoration(
+                    color: XtColors.sunken(context),
+                    borderRadius: BorderRadius.circular(XtRadius.menu),
+                  ),
+                  child: Text(
+                    _pathLabel,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: _monoStyle(context),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 6),
+              _toolbarIcon(
+                context,
+                name: 'sftp-refresh',
+                icon: LucideIcons.refreshCw,
+                tooltip: AppLanguage.tr(context, 'Refresh'),
+                onPressed: widget.onRefresh,
+              ),
+            ],
+          ),
+          SizedBox(
+            height: 32,
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: [
+                  _toolbarIcon(
+                    context,
+                    name: 'sftp-download',
+                    icon: LucideIcons.download,
+                    tooltip: AppLanguage.tr(context, 'Download'),
+                    onPressed: canDownload
+                        ? () => widget.onDownload!(selected)
+                        : null,
+                  ),
+                  _toolbarIcon(
+                    context,
+                    name: 'sftp-delete',
+                    icon: LucideIcons.trash2,
+                    tooltip: AppLanguage.tr(context, 'Delete'),
+                    onPressed: canDelete ? () => _requestDelete() : null,
+                  ),
+                  const SizedBox(width: 4),
+                  _toolbarIcon(
+                    context,
+                    name: 'sftp-upload',
+                    icon: LucideIcons.upload,
+                    tooltip: AppLanguage.tr(context, 'Upload a file here'),
+                    onPressed: widget.onUpload,
+                  ),
+                  _toolbarIcon(
+                    context,
+                    name: 'sftp-new-folder',
+                    icon: LucideIcons.folderPlus,
+                    tooltip: AppLanguage.tr(context, 'New folder'),
+                    onPressed: widget.onCreateFolder == null
+                        ? null
+                        : _startCreate,
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildNewFolderBar(BuildContext context) {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final field = XtField(
+          key: const ValueKey('sftp-new-folder-name'),
+          controller: _folderName,
+          autofocus: true,
+          height: 32,
+          fontSize: 13,
+          placeholder: AppLanguage.tr(context, 'Folder name'),
+          onSubmitted: (_) => _submitCreate(),
+        );
+        final buttons = Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            XtActionButton(
+              label: AppLanguage.tr(context, 'Create'),
+              variant: XtActionVariant.primary,
+              height: 30,
+              onPressed: _submitCreate,
+            ),
+            const SizedBox(width: 6),
+            XtActionButton(
+              label: AppLanguage.tr(context, 'Cancel'),
+              variant: XtActionVariant.secondary,
+              height: 30,
+              onPressed: _cancelCreate,
+            ),
+          ],
+        );
+        return Padding(
+          padding: const EdgeInsets.fromLTRB(10, 0, 10, 8),
+          child: constraints.maxWidth < 380
+              ? Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    field,
+                    const SizedBox(height: 6),
+                    Align(alignment: Alignment.centerRight, child: buttons),
+                  ],
+                )
+              : Row(
+                  children: [
+                    Expanded(child: field),
+                    const SizedBox(width: 8),
+                    buttons,
+                  ],
+                ),
+        );
+      },
+    );
+  }
+
+  Widget _buildDeleteBar(BuildContext context) {
+    final target = _pendingDelete!;
+    return Container(
+      key: const ValueKey('sftp-delete-confirm'),
+      margin: const EdgeInsets.fromLTRB(10, 0, 10, 8),
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+      decoration: BoxDecoration(
+        color: XtColors.dangerTint(context),
+        borderRadius: BorderRadius.circular(XtRadius.field),
+      ),
+      child: Row(
+        children: [
+          Icon(
+            LucideIcons.triangleAlert,
+            size: 14,
+            color: XtColors.dangerText(context),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              AppLanguage.tr(
+                context,
+                'Delete “{name}”? This cannot be undone.',
+                {'name': target.name},
+              ),
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
               style: TextStyle(
                 fontSize: 12.5,
                 color: XtColors.dangerText(context),
               ),
             ),
           ),
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 12),
-          child: Row(
-            children: [
-              Expanded(child: _Header(AppLanguage.tr(context, 'Name'))),
-              SizedBox(
-                width: 90,
-                child: _Header(AppLanguage.tr(context, 'Size')),
-              ),
-              SizedBox(
-                width: 140,
-                child: _Header(AppLanguage.tr(context, 'Modified')),
-              ),
-              SizedBox(
-                width: 90,
-                child: _Header(AppLanguage.tr(context, 'Mode')),
-              ),
-            ],
+          const SizedBox(width: 8),
+          XtActionButton(
+            label: AppLanguage.tr(context, 'Cancel'),
+            variant: XtActionVariant.secondary,
+            height: 28,
+            onPressed: _cancelDelete,
           ),
+          const SizedBox(width: 6),
+          XtActionButton(
+            label: AppLanguage.tr(context, 'Delete'),
+            variant: XtActionVariant.danger,
+            height: 28,
+            onPressed: _confirmDelete,
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildErrorBar(BuildContext context, String error) {
+    return Container(
+      margin: const EdgeInsets.fromLTRB(10, 0, 10, 8),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      decoration: BoxDecoration(
+        color: XtColors.dangerTint(context),
+        borderRadius: BorderRadius.circular(XtRadius.field),
+      ),
+      child: Text(
+        error,
+        maxLines: 3,
+        overflow: TextOverflow.ellipsis,
+        style: TextStyle(fontSize: 12.5, color: XtColors.dangerText(context)),
+      ),
+    );
+  }
+
+  Widget _buildHeaderRow(BuildContext context, _FileColumns columns) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 6, 12, 4),
+      child: Row(
+        children: [
+          // Matches the icon + gap slot in every data row.
+          const SizedBox(width: 23),
+          Expanded(child: _Header(AppLanguage.tr(context, 'Name'))),
+          if (columns.size)
+            SizedBox(
+              width: _sizeColumnWidth,
+              child: _Header(AppLanguage.tr(context, 'Size')),
+            ),
+          if (columns.modified)
+            SizedBox(
+              width: _modifiedColumnWidth,
+              child: _Header(AppLanguage.tr(context, 'Modified')),
+            ),
+          if (columns.mode)
+            SizedBox(
+              width: _modeColumnWidth,
+              child: _Header(AppLanguage.tr(context, 'Mode')),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildList(BuildContext context, bool compact, _FileColumns columns) {
+    final snapshot = widget.snapshot;
+    // Right-clicking the empty background (or any non-row pixel) offers the
+    // folder-level actions; rows install their own menu on top.
+    final backgroundMenu = <XtMenuItem>[
+      XtMenuItem(
+        label: 'New folder',
+        icon: LucideIcons.folderPlus,
+        enabled: widget.onCreateFolder != null,
+        onSelected: widget.onCreateFolder == null ? null : _startCreate,
+      ),
+      XtMenuItem(
+        label: 'Upload',
+        icon: LucideIcons.upload,
+        enabled: widget.onUpload != null,
+        onSelected: widget.onUpload,
+      ),
+      const XtMenuSeparator(),
+      XtMenuItem(
+        label: 'Refresh',
+        icon: LucideIcons.refreshCw,
+        enabled: widget.onRefresh != null,
+        onSelected: widget.onRefresh,
+      ),
+    ];
+
+    Widget body;
+    if (snapshot.loading && snapshot.entries.isEmpty) {
+      body = Center(
+        child: Text(
+          AppLanguage.tr(context, 'Loading folder…'),
+          style: TextStyle(color: XtColors.textTertiary(context)),
         ),
-        const SizedBox(height: 4),
-        Expanded(
-          child: snapshot.loading && snapshot.entries.isEmpty
-              ? Center(
-                  child: Text(
-                    AppLanguage.tr(context, 'Loading folder…'),
-                    style: TextStyle(
-                      color: XtColors.textTertiary(context),
-                    ),
-                  ),
-                )
-              : snapshot.entries.isEmpty && snapshot.error != null
-              ? const SizedBox.shrink()
-              : snapshot.entries.isEmpty
-              ? Center(
-                  child: Text(
-                    AppLanguage.tr(context, 'This folder is empty'),
-                    style: TextStyle(
-                      color: XtColors.textTertiary(context),
-                    ),
-                  ),
-                )
-              : ListView.builder(
-                  padding: const EdgeInsets.only(bottom: 8),
-                  itemCount: snapshot.entries.length,
-                  itemBuilder: (context, index) {
-                    final entry = snapshot.entries[index];
-                    return _EntryRow(
-                      key: ValueKey('sftp-${entry.path}'),
-                      entry: entry,
-                      selected: _selected?.path == entry.path,
-                      onTap: () {
-                        setState(() => _selected = entry);
-                        // Folders navigate on a single click; files select and
-                        // download on double click.
-                        if (entry.isDir) _open(entry);
-                      },
-                      onOpen: () => _open(entry),
-                    );
-                  },
-                ),
+      );
+    } else if (snapshot.entries.isEmpty && snapshot.error != null) {
+      body = const SizedBox.expand();
+    } else if (snapshot.entries.isEmpty) {
+      body = Center(
+        child: Text(
+          AppLanguage.tr(context, 'This folder is empty'),
+          style: TextStyle(color: XtColors.textTertiary(context)),
         ),
-        if (snapshot.transfers.isNotEmpty)
-          _TransferStrip(transfers: snapshot.transfers),
-      ],
+      );
+    } else {
+      final views = _views;
+      body = ListView.builder(
+        key: const ValueKey('sftp-file-list'),
+        padding: const EdgeInsets.only(bottom: 8),
+        itemExtent: compact ? _compactEntryExtent : _entryExtent,
+        itemCount: views.length,
+        itemBuilder: (context, index) {
+          final view = views[index];
+          final entry = view.entry;
+          return _EntryRow(
+            key: ValueKey('sftp-${entry.path}'),
+            view: view,
+            compact: compact,
+            columns: columns,
+            selected: entry.path == _selectedPath,
+            onSelect: () => _select(entry),
+            onOpen: () => _open(entry),
+            onDownload: entry.isDir
+                ? null
+                : () => widget.onDownload?.call(entry),
+            onDelete: entry.isDir ? null : () => _requestDelete(entry),
+            onCopyPath: () => _copyPath(entry.path),
+            onRefresh: widget.onRefresh,
+          );
+        },
+      );
+    }
+
+    return XtContextMenu(
+      items: backgroundMenu,
+      child: RepaintBoundary(
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          // A click on the empty area clears the selection; rows win the arena
+          // for clicks on themselves.
+          onTap: () => _select(null),
+          child: body,
+        ),
+      ),
     );
   }
 }
@@ -856,26 +1746,39 @@ class _Header extends StatelessWidget {
   Widget build(BuildContext context) {
     return Text(
       text,
-      style: TextStyle(
-        fontSize: 11,
-        color: XtColors.textTertiary(context),
-      ),
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: TextStyle(fontSize: 11, color: XtColors.textTertiary(context)),
     );
   }
 }
 
+/// One file/folder row. Hover state is local to this widget so pointer movement
+/// only rebuilds the row under the cursor.
 class _EntryRow extends StatefulWidget {
-  final SftpEntry entry;
+  final _EntryView view;
+  final bool compact;
+  final _FileColumns columns;
   final bool selected;
-  final VoidCallback onTap;
+  final VoidCallback onSelect;
   final VoidCallback onOpen;
+  final VoidCallback? onDownload;
+  final VoidCallback? onDelete;
+  final VoidCallback onCopyPath;
+  final VoidCallback? onRefresh;
 
   const _EntryRow({
     super.key,
-    required this.entry,
+    required this.view,
+    required this.compact,
+    required this.columns,
     required this.selected,
-    required this.onTap,
+    required this.onSelect,
     required this.onOpen,
+    required this.onDownload,
+    required this.onDelete,
+    required this.onCopyPath,
+    required this.onRefresh,
   });
 
   @override
@@ -885,210 +1788,284 @@ class _EntryRow extends StatefulWidget {
 class _EntryRowState extends State<_EntryRow> {
   bool _hover = false;
 
+  List<XtMenuItem> _menu() {
+    final entry = widget.view.entry;
+    return [
+      XtMenuItem(
+        label: 'Open',
+        icon: entry.isDir ? LucideIcons.folderOpen : LucideIcons.file,
+        onSelected: widget.onOpen,
+      ),
+      if (!entry.isDir)
+        XtMenuItem(
+          label: 'Download',
+          icon: LucideIcons.download,
+          enabled: widget.onDownload != null,
+          onSelected: widget.onDownload,
+        ),
+      const XtMenuSeparator(),
+      XtMenuItem(
+        label: 'Copy path',
+        icon: LucideIcons.copy,
+        onSelected: widget.onCopyPath,
+      ),
+      XtMenuItem(
+        label: 'Refresh',
+        icon: LucideIcons.refreshCw,
+        enabled: widget.onRefresh != null,
+        onSelected: widget.onRefresh,
+      ),
+      // Directory rows keep Delete out of the menu; the toolbar/Delete key
+      // still covers folders (the brief keeps the folder menu navigation-only).
+      if (!entry.isDir) ...[
+        const XtMenuSeparator(),
+        XtMenuItem(
+          label: 'Delete',
+          icon: LucideIcons.trash2,
+          destructive: true,
+          enabled: widget.onDelete != null,
+          onSelected: widget.onDelete,
+        ),
+      ],
+    ];
+  }
+
   @override
   Widget build(BuildContext context) {
-    final entry = widget.entry;
+    final entry = widget.view.entry;
     final background = widget.selected
         ? XtColors.selected(context)
         : _hover
         ? XtColors.hover(context)
         : Colors.transparent;
-    return MouseRegion(
-      onEnter: (_) => setState(() => _hover = true),
-      onExit: (_) => setState(() => _hover = false),
-      cursor: SystemMouseCursors.click,
-      child: GestureDetector(
-        onTap: widget.onTap,
-        onDoubleTap: widget.onOpen,
-        child: Container(
-          height: 38,
-          color: background,
-          padding: const EdgeInsets.symmetric(horizontal: 12),
-          child: Row(
-            children: [
-              Expanded(
-                child: Row(
-                  children: [
-                    Icon(
-                      entry.isDir ? LucideIcons.folder : LucideIcons.file,
-                      size: 15,
-                      color: entry.isDir
-                          ? XtColors.textPrimary(context)
-                          : XtColors.textSecondary(context),
+    return XtContextMenu(
+      items: _menu(),
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        onEnter: (_) => setState(() => _hover = true),
+        onExit: (_) => setState(() => _hover = false),
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          // Single click selects immediately (tap-down, no double-click delay);
+          // double click opens/downloads, matching desktop file managers.
+          onTapDown: (_) => widget.onSelect(),
+          onDoubleTap: widget.onOpen,
+          child: Container(
+            color: background,
+            padding: const EdgeInsets.symmetric(horizontal: 12),
+            child: Row(
+              children: [
+                Icon(
+                  entry.isDir ? LucideIcons.folder : LucideIcons.file,
+                  size: 15,
+                  color: entry.isDir
+                      ? XtColors.textSecondary(context)
+                      : XtColors.textTertiary(context),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: widget.compact
+                      ? Column(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              entry.name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                color: XtColors.textPrimary(context),
+                                fontWeight: widget.selected
+                                    ? FontWeight.w600
+                                    : FontWeight.w400,
+                              ),
+                            ),
+                            Text(
+                              widget.view.size,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 11,
+                                color: XtColors.textTertiary(context),
+                              ),
+                            ),
+                          ],
+                        )
+                      : Text(
+                          entry.name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            color: XtColors.textPrimary(context),
+                            fontWeight: widget.selected
+                                ? FontWeight.w600
+                                : FontWeight.w400,
+                          ),
+                        ),
+                ),
+                if (!widget.compact) ...[
+                  if (widget.columns.size)
+                    SizedBox(
+                      width: _sizeColumnWidth,
+                      child: _cell(context, widget.view.size),
                     ),
-                    const SizedBox(width: 8),
-                    Expanded(
+                  if (widget.columns.modified)
+                    SizedBox(
+                      width: _modifiedColumnWidth,
+                      child: _cell(context, widget.view.modified),
+                    ),
+                  if (widget.columns.mode)
+                    SizedBox(
+                      width: _modeColumnWidth,
                       child: Text(
-                        entry.name,
+                        entry.permissions,
+                        maxLines: 1,
                         overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 12.5,
-                          color: XtColors.textPrimary(context),
+                        style: _monoStyle(
+                          context,
+                          size: 11.5,
+                          color: XtColors.textSecondary(context),
                         ),
                       ),
                     ),
-                  ],
-                ),
-              ),
-              SizedBox(
-                width: 90,
-                child: Text(
-                  entry.isDir ? '—' : _formatSize(entry.size),
-                  style: TextStyle(
-                    fontSize: 12,
-                    color: XtColors.textSecondary(context),
-                  ),
-                ),
-              ),
-              SizedBox(
-                width: 140,
-                child: Text(
-                  _formatDate(entry.modified),
-                  style: TextStyle(
-                    fontSize: 12,
-                    color: XtColors.textSecondary(context),
-                  ),
-                ),
-              ),
-              SizedBox(
-                width: 90,
-                child: Text(
-                  entry.permissions,
-                  style: TextStyle(
-                    fontFamily: 'Consolas',
-                    fontFamilyFallback: const ['Menlo', 'Courier New'],
-                    fontSize: 11.5,
-                    color: XtColors.textSecondary(context),
-                  ),
-                ),
-              ),
-            ],
+                ],
+              ],
+            ),
           ),
         ),
       ),
     );
   }
 
-  static String _formatSize(int bytes) {
-    if (bytes < 1024) return '$bytes B';
-    if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
-    if (bytes < 1024 * 1024 * 1024) {
-      return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
-    }
-    return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(1)} GB';
-  }
-
-  static String _formatDate(int seconds) {
-    if (seconds <= 0) return '—';
-    final value = DateTime.fromMillisecondsSinceEpoch(
-      seconds * 1000,
-      isUtc: true,
-    ).toLocal();
-    String two(int n) => n.toString().padLeft(2, '0');
-    return '${value.year}-${two(value.month)}-${two(value.day)} '
-        '${two(value.hour)}:${two(value.minute)}';
-  }
+  Widget _cell(BuildContext context, String text) => Text(
+    text,
+    maxLines: 1,
+    overflow: TextOverflow.ellipsis,
+    style: TextStyle(fontSize: 12, color: XtColors.textSecondary(context)),
+  );
 }
 
-class _TransferStrip extends StatelessWidget {
+/// Coalesced transfer progress. Collapsible on narrow windows, and wrapped in a
+/// repaint boundary so a 10 Hz progress update never dirties the file list.
+class _TransferStrip extends StatefulWidget {
   final List<SftpTransfer> transfers;
-  const _TransferStrip({required this.transfers});
+  final bool compact;
+
+  const _TransferStrip({required this.transfers, this.compact = false});
+
+  @override
+  State<_TransferStrip> createState() => _TransferStripState();
+}
+
+class _TransferStripState extends State<_TransferStrip> {
+  late bool _collapsed = widget.compact;
 
   @override
   Widget build(BuildContext context) {
-    final active = transfers.where((t) => t.state == 0).length;
-    final failed = transfers.where((t) => t.state == 2).length;
+    final transfers = widget.transfers;
+    if (transfers.isEmpty) return const SizedBox.shrink();
     final latest = transfers.last;
+    var active = 0;
+    var failed = 0;
+    for (final transfer in transfers) {
+      if (transfer.state == 0) active++;
+      if (transfer.state == 2) failed++;
+    }
     final fraction = latest.total == 0
         ? 0.0
         : (latest.transferred / latest.total).clamp(0.0, 1.0);
     final failedColor = XtColors.danger(context);
     final activeColor = XtColors.accent(context);
-    return Container(
-      padding: const EdgeInsets.fromLTRB(12, 8, 12, 10),
-      decoration: BoxDecoration(
-        border: Border(top: BorderSide(color: XtColors.hairline(context))),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Row(
-            children: [
-              Icon(
-                latest.upload ? LucideIcons.upload : LucideIcons.download,
-                size: 14,
-                color: latest.state == 2 ? failedColor : activeColor,
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  latest.state == 2
-                      ? AppLanguage.tr(
-                          context,
-                          '{name}: {message}',
-                          {'name': latest.name, 'message': latest.message},
-                        )
-                      : latest.state == 1
-                      ? AppLanguage.tr(
-                          context,
-                          latest.upload
-                              ? '{name} uploaded'
-                              : '{name} downloaded',
-                          {'name': latest.name},
-                        )
-                      : AppLanguage.tr(
-                          context,
-                          '{name} · {percent}%',
-                          {
-                            'name': latest.name,
-                            'percent': (fraction * 100).round(),
-                          },
-                        ),
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 12,
-                    color: latest.state == 2
-                        ? failedColor
-                        : XtColors.textPrimary(context),
-                  ),
+    final summary = <String>[
+      if (latest.state == 2)
+        AppLanguage.tr(context, '{name}: {message}', {
+          'name': latest.name,
+          'message': latest.message,
+        })
+      else if (latest.state == 1)
+        AppLanguage.tr(
+          context,
+          latest.upload ? '{name} uploaded' : '{name} downloaded',
+          {'name': latest.name},
+        )
+      else
+        AppLanguage.tr(context, '{name} · {percent}%', {
+          'name': latest.name,
+          'percent': (fraction * 100).round(),
+        }),
+      if (active > 0)
+        AppLanguage.tr(context, '{count} active', {'count': active}),
+      if (failed > 0)
+        AppLanguage.tr(context, '{count} failed', {'count': failed}),
+    ].join(' · ');
+
+    return RepaintBoundary(
+      child: Container(
+        key: const ValueKey('sftp-transfer-strip'),
+        padding: EdgeInsets.fromLTRB(
+          12,
+          _collapsed ? 3 : 8,
+          12,
+          _collapsed ? 3 : 10,
+        ),
+        decoration: BoxDecoration(
+          border: Border(top: BorderSide(color: XtColors.hairline(context))),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                Icon(
+                  latest.upload ? LucideIcons.upload : LucideIcons.download,
+                  size: 14,
+                  color: latest.state == 2 ? failedColor : activeColor,
                 ),
-              ),
-              if (active > 0)
-                Text(
-                  AppLanguage.tr(
-                    context,
-                    '{count} active',
-                    {'count': active},
-                  ),
-                  style: TextStyle(
-                    fontSize: 11,
-                    color: XtColors.textTertiary(context),
-                  ),
-                ),
-              if (failed > 0) ...[
                 const SizedBox(width: 8),
-                Text(
-                  AppLanguage.tr(
-                    context,
-                    '{count} failed',
-                    {'count': failed},
+                Expanded(
+                  child: Text(
+                    summary,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: latest.state == 2
+                          ? failedColor
+                          : XtColors.textPrimary(context),
+                    ),
                   ),
-                  style: TextStyle(fontSize: 11, color: failedColor),
+                ),
+                XtIconButton(
+                  key: const ValueKey('sftp-transfer-toggle'),
+                  icon: _collapsed
+                      ? LucideIcons.chevronUp
+                      : LucideIcons.chevronDown,
+                  tooltip: AppLanguage.tr(
+                    context,
+                    _collapsed ? 'Show transfers' : 'Hide transfers',
+                  ),
+                  size: 24,
+                  iconSize: 13,
+                  onPressed: () => setState(() => _collapsed = !_collapsed),
                 ),
               ],
-            ],
-          ),
-          const SizedBox(height: 6),
-          ClipRRect(
-            borderRadius: BorderRadius.circular(2),
-            child: LinearProgressIndicator(
-              value: latest.state == 0 ? fraction : 1,
-              minHeight: 3,
-              color: latest.state == 2 ? failedColor : activeColor,
-              backgroundColor: XtColors.sunken(context),
             ),
-          ),
-        ],
+            if (!_collapsed) ...[
+              const SizedBox(height: 6),
+              ClipRRect(
+                borderRadius: BorderRadius.circular(2),
+                child: LinearProgressIndicator(
+                  value: latest.state == 0 ? fraction : 1,
+                  minHeight: 3,
+                  color: latest.state == 2 ? failedColor : activeColor,
+                  backgroundColor: XtColors.sunken(context),
+                ),
+              ),
+            ],
+          ],
+        ),
       ),
     );
   }

@@ -21,6 +21,7 @@ use crate::session::protocol::{
     CredentialReply, CredentialResponder, HostKeyResponder, MfaResponder, ResourceMonitorState,
     RuntimeTunnelInfo, SessionEvent, SessionHandle, ZmodemFilesResponder,
 };
+use crate::terminal::encode_pasted_text;
 use crate::terminal::{
     encode_mouse_event, mouse_report, push_json_string, MouseEventKind, MouseProtocolMode,
     TerminalEngine,
@@ -667,6 +668,22 @@ impl TerminalSession {
 
     pub fn send_input(&self, bytes: &[u8]) {
         self.handle.send_raw(bytes.to_vec());
+    }
+
+    /// Sends a clipboard paste with the session's bracketed-paste mode
+    /// honoured and newlines normalised the way the terminal expects.
+    pub fn paste(&self, text: &str) {
+        let bracketed = {
+            let engine = match self.engine.lock() {
+                Ok(engine) => engine,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            engine.bracketed_paste()
+        };
+        let bytes = encode_pasted_text(text, bracketed);
+        if !bytes.is_empty() {
+            self.handle.send_raw(bytes);
+        }
     }
 
     /// Forward one pointer gesture to the remote application.

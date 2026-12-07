@@ -54,6 +54,9 @@ class _FakeCommandSession implements TerminalSession {
   }
 
   @override
+  bool paste(String text) => true;
+
+  @override
   int get version => 1;
 
   @override

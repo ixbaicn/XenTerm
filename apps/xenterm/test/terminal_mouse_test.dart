@@ -45,6 +45,9 @@ class _FakeMouseSession implements TerminalSession {
   bool send(List<int> bytes) => true;
 
   @override
+  bool paste(String text) => true;
+
+  @override
   List<String> commandHistory() => const [];
 
   @override

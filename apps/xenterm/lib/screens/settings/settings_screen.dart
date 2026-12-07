@@ -326,7 +326,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
           _updateError = true;
           _updateStatus =
               (result['error'] as String?) ??
-              AppLanguage.tr(context, 'The update check could not be completed');
+              AppLanguage.tr(
+                context,
+                'The update check could not be completed',
+              );
         });
         return;
       }
@@ -448,14 +451,71 @@ class _SettingsScreenState extends State<SettingsScreen> {
           Expanded(
             child: LayoutBuilder(
               builder: (context, constraints) {
-                // The tab rail shrinks a step on small windows so the 700px
-                // card column keeps its breathing room at the 940px minimum.
-                final sidebarWidth = constraints.maxWidth < 1000 ? 176.0 : 220.0;
+                final content = RepaintBoundary(
+                  child: ColoredBox(
+                    color: XtColors.page(context),
+                    // The content column is capped at 700 and centred; the
+                    // surrounding ListView scrolls so a short window never
+                    // clips the last card, and the horizontal padding keeps the
+                    // card off the window edge at narrow widths.
+                    child: ListView(
+                      padding: const EdgeInsets.fromLTRB(16, 0, 16, 60),
+                      children: [
+                        if (_saveError != null)
+                          _SectionCard(
+                            children: [
+                              _SettingsText(
+                                _saveError!,
+                                color: XtColors.danger(context),
+                              ),
+                            ],
+                          ),
+                        ..._contentFor(_tab),
+                      ],
+                    ),
+                  ),
+                );
+                // Very narrow windows cannot afford a 176px vertical rail next
+                // to a 700px card column: switch to a horizontal, scrollable
+                // tab strip above the content.
+                if (constraints.maxWidth < XtBreakpoints.compact) {
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      RepaintBoundary(
+                        child: SizedBox(
+                          height: 52,
+                          child: ListView.separated(
+                            scrollDirection: Axis.horizontal,
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 8,
+                            ),
+                            itemCount: _tabs.length,
+                            separatorBuilder: (_, _) =>
+                                const SizedBox(width: 6),
+                            itemBuilder: (context, index) => XtActionButton(
+                              label: AppLanguage.tr(context, _tabs[index]),
+                              variant: index == _tab
+                                  ? XtActionVariant.primary
+                                  : XtActionVariant.secondary,
+                              onPressed: () => setState(() => _tab = index),
+                            ),
+                          ),
+                        ),
+                      ),
+                      Expanded(child: content),
+                    ],
+                  );
+                }
+                // Sidebar and content are separate layers: hovering a tab
+                // never repaints the 700px card column and vice versa.
+                final sidebarWidth = constraints.maxWidth < 1000
+                    ? 176.0
+                    : 220.0;
                 return Row(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    // Sidebar and content are separate layers: hovering a tab
-                    // never repaints the 700px card column and vice versa.
                     RepaintBoundary(
                       child: _TabSidebar(
                         width: sidebarWidth,
@@ -464,33 +524,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         onSelect: (i) => setState(() => _tab = i),
                       ),
                     ),
-                    Expanded(
-                      child: RepaintBoundary(
-                        child: ColoredBox(
-                          color: XtColors.page(context),
-                          // The content column is capped at 700 and centred;
-                          // the surrounding ListView scrolls so a short window
-                          // never clips the last card, and the horizontal
-                          // padding keeps the card off the window edge at
-                          // narrow widths.
-                          child: ListView(
-                            padding: const EdgeInsets.fromLTRB(16, 0, 16, 60),
-                            children: [
-                              if (_saveError != null)
-                                _SectionCard(
-                                  children: [
-                                    _SettingsText(
-                                      _saveError!,
-                                      color: XtColors.danger(context),
-                                    ),
-                                  ],
-                                ),
-                              ..._contentFor(_tab),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ),
+                    Expanded(child: content),
                   ],
                 );
               },
@@ -500,7 +534,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
       ),
     );
   }
-
 
   /// About tab: the real application icon, the canonical build version exactly
   /// as the Rust core reports it, a compact feature summary and the project
@@ -714,7 +747,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
             // Aligned with the link labels below.
             padding: const EdgeInsets.fromLTRB(8, 6, 8, 6),
             child: Text(
-              AppLanguage.tr(context, 'Tap a link to copy it to the clipboard.'),
+              AppLanguage.tr(
+                context,
+                'Tap a link to copy it to the clipboard.',
+              ),
               style: theme.typography.normal.copyWith(
                 fontSize: 12,
                 color: XtColors.textTertiary(context),
@@ -773,7 +809,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
               'underline' => 'Underline',
               _ => 'Block',
             },
-            options: const {'Block': 'Block', 'Bar': 'Bar', 'Underline': 'Underline'},
+            options: const {
+              'Block': 'Block',
+              'Bar': 'Bar',
+              'Underline': 'Underline',
+            },
             onChanged: (value) => _save({
               'cursor_style': switch (value) {
                 'Bar' => 'bar',
@@ -900,10 +940,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
             },
           ),
           if (fonts.error != null)
-            _SettingsText(
-              fonts.error!,
-              color: XtColors.danger(context),
-            )
+            _SettingsText(fonts.error!, color: XtColors.danger(context))
           else
             const _SettingsText(
               'Imported fonts are stored in this device\'s app data.',
@@ -920,8 +957,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         XtSwitchRow(
           key: const ValueKey('setting-sftp-follow'),
           label: 'Follow the terminal directory',
-          description:
-              'Open the file browser at the shell\'s current folder when supported',
+          description: 'Open the file browser at the shell\'s current folder when supported',
           value: _core.sftpFollowCd,
           onChanged: (value) => _save({'sftp_follow_cd': value}),
         ),
@@ -1046,17 +1082,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 'enabling history never grants access, and command output is '
                 'not stored.',
             value: core.mcpExecutionLogEnabled,
-            onChanged: (value) =>
-                _save({'mcp_execution_log_enabled': value}),
+            onChanged: (value) => _save({'mcp_execution_log_enabled': value}),
           ),
           if (core.mcpExecutionLogEnabled)
             _StepperRow(
               label: 'Retention (days)',
               keyPrefix: 'mcp-retention',
               value: core.mcpExecutionLogRetentionDays.toDouble(),
-              onChanged: (value) => _save({
-                'mcp_execution_log_retention_days': value.round(),
-              }),
+              onChanged: (value) =>
+                  _save({'mcp_execution_log_retention_days': value.round()}),
               min: 1,
               max: 365,
             ),
@@ -1121,8 +1155,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
             label: 'Remote file',
             hint: _defaultRemotePath,
             controller: _webdavRemotePath,
-            onCommit: (value) =>
-                _saveWebdavField('webdav_remote_path', value),
+            onCommit: (value) => _saveWebdavField('webdav_remote_path', value),
           ),
           XtSwitchRow(
             key: const ValueKey('setting-webdav-invalid-certs'),
@@ -1131,8 +1164,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 'Skip TLS verification for this server. Only use it with a '
                 'self-signed certificate you control.',
             value: core.webdavAcceptInvalidCerts,
-            onChanged: (value) =>
-                _save({'webdav_accept_invalid_certs': value}),
+            onChanged: (value) => _save({'webdav_accept_invalid_certs': value}),
           ),
           Padding(
             padding: const EdgeInsets.only(top: 20),
@@ -1593,7 +1625,6 @@ class _DestinationRow extends StatelessWidget {
     );
   }
 }
-
 
 /// One feature summary on the About page: a real icon, a title and a short
 /// detail line. Two of these form a row in the 700px settings column.

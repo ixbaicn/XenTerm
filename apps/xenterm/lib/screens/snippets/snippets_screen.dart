@@ -4,6 +4,7 @@
 /// to `sessions.db`.
 library;
 
+import 'package:flutter/services.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart';
 
 import '../../bridge/native_bridge.dart';
@@ -163,116 +164,148 @@ class _SnippetsScreenState extends State<SnippetsScreen> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final narrow = constraints.maxWidth < XtBreakpoints.compact;
+        final list = Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 16, 16, 4),
+              child: Row(
+                children: [
+                  SplitButton(
+                    key: const ValueKey('snippet-new'),
+                    label: AppLanguage.tr(context, 'New snippet'),
+                    icon: LucideIcons.plus,
+                    onPressed: _openNew,
+                  ),
+                  const Spacer(),
+                  Row(
+                    children: [
+                      IconToggleButton(
+                        key: const ValueKey('snippet-search-toggle'),
+                        icon: LucideIcons.search,
+                        onPressed: () => setState(() {
+                          _searching = !_searching;
+                          if (!_searching) {
+                            _search.clear();
+                            _query = '';
+                          }
+                        }),
+                      ),
+                      const SizedBox(width: 6),
+                      IconToggleButton(
+                        key: const ValueKey('snippet-refresh'),
+                        icon: LucideIcons.refreshCw,
+                        onPressed: () => _reload(),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+            if (_searching)
               Padding(
-                padding: const EdgeInsets.fromLTRB(16, 16, 16, 4),
-                child: Row(
-                  children: [
-                    SplitButton(
-                      label: AppLanguage.tr(context, 'New snippet'),
-                      icon: LucideIcons.plus,
-                      onPressed: _openNew,
-                    ),
-                    const Spacer(),
-                    Row(
-                      children: [
-                        IconToggleButton(
-                          icon: LucideIcons.search,
-                          onPressed: () => setState(() {
-                            _searching = !_searching;
-                            if (!_searching) {
-                              _search.clear();
-                              _query = '';
-                            }
-                          }),
-                        ),
-                        const SizedBox(width: 6),
-                        IconToggleButton(
-                          icon: LucideIcons.refreshCw,
-                          onPressed: () => _reload(),
-                        ),
-                      ],
-                    ),
-                  ],
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+                child: XtField(
+                  key: const ValueKey('snippet-search'),
+                  controller: _search,
+                  autofocus: true,
+                  onChanged: (value) => setState(() => _query = value),
+                  placeholder: AppLanguage.tr(context, 'Search snippets'),
                 ),
               ),
-              if (_searching)
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
-                  child: XtField(
-                    key: const ValueKey('snippet-search'),
-                    controller: _search,
-                    autofocus: true,
-                    onChanged: (value) => setState(() => _query = value),
-                    placeholder: AppLanguage.tr(context, 'Search snippets'),
+            if (_notice != null)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 8,
+                  ),
+                  decoration: BoxDecoration(
+                    color: XtColors.selected(context),
+                    borderRadius: BorderRadius.circular(XtRadius.field),
+                  ),
+                  child: Text(
+                    AppLanguage.tr(context, _notice!),
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: XtColors.textPrimary(context),
+                    ),
                   ),
                 ),
-              if (_notice != null)
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 10,
-                      vertical: 8,
-                    ),
-                    decoration: BoxDecoration(
-                      color: XtColors.selected(context),
-                      borderRadius: BorderRadius.circular(XtRadius.field),
-                    ),
-                    child: Text(
-                      AppLanguage.tr(context, _notice!),
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: XtColors.textPrimary(context),
+              ),
+            SectionTitle(text: AppLanguage.tr(context, 'Snippets')),
+            Expanded(
+              // Blank space right-click: refresh or start a new snippet.
+              child: XtContextMenu(
+                items: [
+                  XtMenuItem(
+                    label: 'New snippet',
+                    icon: LucideIcons.plus,
+                    onSelected: _openNew,
+                  ),
+                  XtMenuItem(
+                    label: 'Refresh',
+                    icon: LucideIcons.refreshCw,
+                    onSelected: () => _reload(),
+                  ),
+                ],
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  child: SingleChildScrollView(
+                    padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+                    child: Center(
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 1120),
+                        child: _body(theme, narrow: narrow),
                       ),
                     ),
                   ),
                 ),
-              SectionTitle(text: AppLanguage.tr(context, 'Snippets')),
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-                child: Center(
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 760),
-                    child: _body(theme),
-                  ),
-                ),
               ),
-            ],
-          ),
-        ),
-        ClipRect(
-          child: AnimatedContainer(
-            duration: XtMotion.micro,
-            curve: XtMotion.easeOut,
-            width: _drawerOpen ? 340 : 0,
-            child: _drawerOpen
-                ? OverflowBox(
-                    alignment: Alignment.centerRight,
-                    minWidth: 340,
-                    maxWidth: 340,
-                    child: SnippetEditor(
-                      key: ValueKey(_editing?.index ?? -1),
-                      snippet: _editing,
-                      onSave: _save,
-                      onDelete: _editing == null ? null : _delete,
-                      onClose: _closeDrawer,
-                    ),
-                  )
-                : const SizedBox.shrink(),
-          ),
-        ),
-      ],
+            ),
+          ],
+        );
+        if (!_drawerOpen) return list;
+        final editor = SnippetEditor(
+          key: ValueKey(_editing?.index ?? -1),
+          snippet: _editing,
+          onSave: _save,
+          onDelete: _editing == null ? null : _delete,
+          onClose: _closeDrawer,
+        );
+        // Narrow windows show the editor as a full-page panel: a 340px drawer
+        // beside a 260px list would leave neither pane usable.
+        if (narrow) return editor;
+        return Row(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Expanded(child: list),
+            ClipRect(
+              child: AnimatedContainer(
+                duration: XtMotion.micro,
+                curve: XtMotion.easeOut,
+                width: _drawerOpen ? 340 : 0,
+                child: _drawerOpen
+                    ? OverflowBox(
+                        alignment: Alignment.centerRight,
+                        minWidth: 340,
+                        maxWidth: 340,
+                        child: editor,
+                      )
+                    : const SizedBox.shrink(),
+              ),
+            ),
+          ],
+        );
+      },
     );
   }
 
-  Widget _body(ThemeData theme) {
+  Widget _body(ThemeData theme, {required bool narrow}) {
     if (_loading) {
       return Padding(
         padding: const EdgeInsets.all(32),
@@ -320,18 +353,38 @@ class _SnippetsScreenState extends State<SnippetsScreen> {
         ),
       );
     }
-    return Column(
-      children: [
-        for (final snippet in snippets)
-          Padding(
-            padding: const EdgeInsets.only(bottom: 8),
-            child: _SnippetCard(
-              snippet: snippet,
-              onEdit: () => _openEdit(snippet),
-              onDelete: () => _delete(snippet),
-            ),
-          ),
-      ],
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final width = constraints.maxWidth.isFinite
+            ? constraints.maxWidth
+            : 760.0;
+        // One column below ~760px of content, two or three on wide desktop
+        // windows: the card count follows the available width instead of a
+        // hard-coded single column.
+        final columns = narrow ? 1 : (width / 380).floor().clamp(1, 3);
+        const gap = 8.0;
+        final cardWidth = columns == 1
+            ? width
+            : (width - gap * (columns - 1)) / columns;
+        return Wrap(
+          spacing: gap,
+          runSpacing: gap,
+          children: [
+            for (final snippet in snippets)
+              SizedBox(
+                width: cardWidth,
+                child: RepaintBoundary(
+                  child: _SnippetCard(
+                    snippet: snippet,
+                    compact: narrow,
+                    onEdit: () => _openEdit(snippet),
+                    onDelete: () => _delete(snippet),
+                  ),
+                ),
+              ),
+          ],
+        );
+      },
     );
   }
 }
@@ -340,11 +393,13 @@ class _SnippetCard extends StatefulWidget {
   final QuickCommand snippet;
   final VoidCallback onEdit;
   final VoidCallback onDelete;
+  final bool compact;
 
   const _SnippetCard({
     required this.snippet,
     required this.onEdit,
     required this.onDelete,
+    this.compact = false,
   });
 
   @override
@@ -357,7 +412,7 @@ class _SnippetCardState extends State<_SnippetCard> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    return MouseRegion(
+    final card = MouseRegion(
       onEnter: (_) => setState(() => _hover = true),
       onExit: (_) => setState(() => _hover = false),
       child: SizedBox(
@@ -401,7 +456,8 @@ class _SnippetCardState extends State<_SnippetCard> {
                             ),
                           ),
                         ),
-                        if (widget.snippet.group.isNotEmpty) ...[
+                        if (widget.snippet.group.isNotEmpty &&
+                            !widget.compact) ...[
                           const SizedBox(width: 8),
                           XtBadge(label: widget.snippet.group),
                         ],
@@ -423,15 +479,21 @@ class _SnippetCardState extends State<_SnippetCard> {
                 ),
               ),
               if (_hover) ...[
+                if (!widget.compact) ...[
+                  // There is no run callback on this screen (the terminal
+                  // sidebar runs snippets); narrow cards skip the decorative
+                  // chip so edit/delete keep their room.
+                  XtActionButton(
+                    icon: LucideIcons.play,
+                    tooltip: AppLanguage.tr(context, 'Run'),
+                    height: 30,
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    onPressed: widget.onEdit,
+                  ),
+                  const SizedBox(width: 4),
+                ],
                 XtActionButton(
-                  icon: LucideIcons.play,
-                  tooltip: AppLanguage.tr(context, 'Run'),
-                  height: 30,
-                  padding: const EdgeInsets.symmetric(horizontal: 8),
-                  onPressed: widget.onEdit,
-                ),
-                const SizedBox(width: 4),
-                XtActionButton(
+                  key: ValueKey('snippet-edit-${widget.snippet.index}'),
                   icon: LucideIcons.pencil,
                   tooltip: AppLanguage.tr(context, 'Edit'),
                   height: 30,
@@ -440,6 +502,7 @@ class _SnippetCardState extends State<_SnippetCard> {
                 ),
                 const SizedBox(width: 4),
                 XtActionButton(
+                  key: ValueKey('snippet-row-delete-${widget.snippet.index}'),
                   icon: LucideIcons.trash2,
                   variant: XtActionVariant.danger,
                   tooltip: AppLanguage.tr(context, 'Delete'),
@@ -452,6 +515,29 @@ class _SnippetCardState extends State<_SnippetCard> {
           ),
         ),
       ),
+    );
+    return XtContextMenu(
+      items: [
+        XtMenuItem(
+          label: 'Edit',
+          icon: LucideIcons.pencil,
+          onSelected: widget.onEdit,
+        ),
+        XtMenuItem(
+          label: 'Copy command',
+          icon: LucideIcons.copy,
+          onSelected: () =>
+              Clipboard.setData(ClipboardData(text: widget.snippet.command)),
+        ),
+        const XtMenuSeparator(),
+        XtMenuItem(
+          label: 'Delete',
+          icon: LucideIcons.trash2,
+          destructive: true,
+          onSelected: widget.onDelete,
+        ),
+      ],
+      child: card,
     );
   }
 }

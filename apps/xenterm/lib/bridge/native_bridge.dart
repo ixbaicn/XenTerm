@@ -127,7 +127,8 @@ class NativeBridge {
       }
     }
     _instance = null;
-    loadError = 'xenterm_bridge library not found '
+    loadError =
+        'xenterm_bridge library not found '
         '(tried ${errors.join('; ')})';
     return _instance;
   }
@@ -164,7 +165,9 @@ class NativeBridge {
     final beside = dir.uri.resolve(name).toFilePath();
     if (isMacOS ?? Platform.isMacOS) {
       // xenterm_app.app/Contents/MacOS/<exe> -> Contents/Frameworks/<lib>
-      final frameworks = dir.parent.uri.resolve('Frameworks/$name').toFilePath();
+      final frameworks = dir.parent.uri
+          .resolve('Frameworks/$name')
+          .toFilePath();
       return [frameworks, beside];
     }
     if (isLinux ?? Platform.isLinux) {
@@ -234,6 +237,8 @@ class NativeBridge {
   );
   late final _HandleJson _sessionMouse = _lib
       .lookupFunction<_HandleJsonC, _HandleJson>('xenterm_session_mouse');
+  late final _HandleJson _sessionPaste = _lib
+      .lookupFunction<_HandleJsonC, _HandleJson>('xenterm_session_paste');
   late final _Close _close = _lib.lookupFunction<_CloseC, _Close>(
     'xenterm_session_close',
   );
@@ -241,7 +246,9 @@ class NativeBridge {
     'xenterm_session_answer_prompt',
   );
   late final _AnswerFiles _answerFiles = _lib
-      .lookupFunction<_AnswerFilesC, _AnswerFiles>('xenterm_session_answer_files');
+      .lookupFunction<_AnswerFilesC, _AnswerFiles>(
+        'xenterm_session_answer_files',
+      );
   late final _PtrFn _commandHistory = _lib.lookupFunction<_PtrFnC, _PtrFn>(
     'xenterm_command_history_json',
   );
@@ -451,14 +458,9 @@ class NativeBridge {
 
   /// Imports a portable profile. `dryRun` validates without touching the
   /// store; applying is append-only (existing sessions are never rewritten).
-  Map<String, dynamic> profileImport(String json, bool dryRun) =>
-      jsonDecode(
-        _callWith(
-          _profileImport,
-          jsonEncode({'json': json, 'dry_run': dryRun}),
-        ),
-      )
-          as Map<String, dynamic>;
+  Map<String, dynamic> profileImport(String json, bool dryRun) => jsonDecode(
+    _callWith(_profileImport, jsonEncode({'json': json, 'dry_run': dryRun})),
+  ) as Map<String, dynamic>;
 
   // ── Terminal sessions ──────────────────────────────────────────────────
 
@@ -535,6 +537,17 @@ class NativeBridge {
     final pointer = jsonEncode(files).toNativeUtf8();
     try {
       return _answerFiles(handle, promptId, pointer) == 1;
+    } finally {
+      malloc.free(pointer);
+    }
+  }
+
+  /// Pastes clipboard text into the session (core applies bracketed-paste
+  /// mode and newline normalisation).
+  bool sessionPaste(int handle, String text) {
+    final pointer = jsonEncode({'text': text}).toNativeUtf8();
+    try {
+      return _sessionPaste(handle, pointer) == 1;
     } finally {
       malloc.free(pointer);
     }
@@ -1228,13 +1241,10 @@ class CoreSettings {
     downloadAlwaysAsk: json['download_always_ask'] as bool? ?? false,
     mcpEnabled: json['mcp_enabled'] as bool? ?? false,
     mcpAccessMode: (json['mcp_access_mode'] as String?) ?? 'restricted',
-    mcpUseSavedCredentials:
-        json['mcp_use_saved_credentials'] as bool? ?? false,
+    mcpUseSavedCredentials: json['mcp_use_saved_credentials'] as bool? ?? false,
     mcpAllowCommands: json['mcp_allow_commands'] as bool? ?? false,
-    mcpAllowFileTransfers:
-        json['mcp_allow_file_transfers'] as bool? ?? false,
-    mcpExecutionLogEnabled:
-        json['mcp_execution_log_enabled'] as bool? ?? false,
+    mcpAllowFileTransfers: json['mcp_allow_file_transfers'] as bool? ?? false,
+    mcpExecutionLogEnabled: json['mcp_execution_log_enabled'] as bool? ?? false,
     mcpExecutionLogRetentionDays:
         (json['mcp_execution_log_retention_days'] as num?)?.toInt() ?? 7,
     hideCmdBar: json['hide_cmd_bar'] as bool? ?? false,

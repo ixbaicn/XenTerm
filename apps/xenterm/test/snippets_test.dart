@@ -1,3 +1,5 @@
+import 'package:flutter/gestures.dart' show kSecondaryButton;
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart';
 import 'package:xenterm_app/bridge/native_bridge.dart';
@@ -6,26 +8,66 @@ import 'package:xenterm_app/theme/app_theme.dart';
 
 Widget _app(Widget child) => ShadcnApp(
   theme: ThemeData(colorScheme: xtDarkScheme()),
-  home: Scaffold(child: SizedBox(width: 1100, height: 760, child: child)),
+  home: Scaffold(child: child),
+);
+
+Future<void> _pumpAt(WidgetTester tester, Widget screen, Size size) async {
+  tester.view.physicalSize = size;
+  tester.view.devicePixelRatio = 1.0;
+  addTearDown(tester.view.resetPhysicalSize);
+  addTearDown(tester.view.resetDevicePixelRatio);
+  await tester.pumpWidget(_app(screen));
+  await tester.pumpAndSettle();
+}
+
+List<String?> _captureClipboard(WidgetTester tester) {
+  final writes = <String?>[];
+  tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+    SystemChannels.platform,
+    (call) async {
+      if (call.method == 'Clipboard.setData') {
+        writes.add(((call.arguments as Map)['text']) as String?);
+      }
+      return null;
+    },
+  );
+  addTearDown(
+    () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      SystemChannels.platform,
+      null,
+    ),
+  );
+  return writes;
+}
+
+Future<void> _rightClick(WidgetTester tester, Finder finder) async {
+  await tester.tap(finder, buttons: kSecondaryButton);
+  await tester.pumpAndSettle();
+}
+
+const _nginx = QuickCommand(
+  index: 0,
+  name: 'Reload nginx',
+  command: 'sudo nginx -s reload',
+  group: 'ops',
+);
+
+const _deploy = QuickCommand(
+  index: 1,
+  name: 'Deploy',
+  command: 'git pull && deploy',
+  group: 'release',
 );
 
 void main() {
-  const nginx = QuickCommand(
-    index: 0,
-    name: 'Reload nginx',
-    command: 'sudo nginx -s reload',
-    group: 'ops',
-  );
-
   testWidgets('snippets load from the injected store and open on tap', (
     tester,
   ) async {
-    await tester.pumpWidget(
-      _app(
-        SnippetsScreen(loadSnippets: () async => [nginx]),
-      ),
+    await _pumpAt(
+      tester,
+      SnippetsScreen(loadSnippets: () async => [_nginx]),
+      const Size(1400, 900),
     );
-    await tester.pumpAndSettle();
     expect(find.text('Reload nginx'), findsOneWidget);
     expect(find.text('sudo nginx -s reload'), findsOneWidget);
 
@@ -41,40 +83,39 @@ void main() {
   ) async {
     final saved = <Map<String, Object?>>[];
     var current = <QuickCommand>[];
-    await tester.pumpWidget(
-      _app(
-        SnippetsScreen(
-          loadSnippets: () async => current,
-          saveSnippet:
-              ({
-                required index,
-                required name,
-                required command,
-                required group,
-                required sendEnter,
-              }) async {
-                saved.add({
-                  'index': index,
-                  'name': name,
-                  'command': command,
-                  'group': group,
-                  'sendEnter': sendEnter,
-                });
-                current = [
-                  QuickCommand(
-                    index: 0,
-                    name: name,
-                    command: command,
-                    group: group,
-                    sendEnter: sendEnter,
-                  ),
-                ];
-                return const CoreWriteResult(ok: true, id: '0');
-              },
-        ),
+    await _pumpAt(
+      tester,
+      SnippetsScreen(
+        loadSnippets: () async => current,
+        saveSnippet:
+            ({
+              required index,
+              required name,
+              required command,
+              required group,
+              required sendEnter,
+            }) async {
+              saved.add({
+                'index': index,
+                'name': name,
+                'command': command,
+                'group': group,
+                'sendEnter': sendEnter,
+              });
+              current = [
+                QuickCommand(
+                  index: 0,
+                  name: name,
+                  command: command,
+                  group: group,
+                  sendEnter: sendEnter,
+                ),
+              ];
+              return const CoreWriteResult(ok: true, id: '0');
+            },
       ),
+      const Size(1400, 900),
     );
-    await tester.pumpAndSettle();
     await tester.tap(find.text('New snippet'));
     await tester.pumpAndSettle();
     await tester.enterText(
@@ -112,28 +153,150 @@ void main() {
     tester,
   ) async {
     var deleted = 0;
-    await tester.pumpWidget(
-      _app(
-        SnippetEditor(
-          snippet: nginx,
-          onSave: ({
-            required index,
-            required name,
-            required command,
-            required group,
-            required sendEnter,
-          }) async => null,
-          onDelete: (snippet) async {
-            deleted = snippet.index;
-            return null;
-          },
-          onClose: () {},
-        ),
+    await _pumpAt(
+      tester,
+      SnippetEditor(
+        snippet: _nginx,
+        onSave: ({
+          required index,
+          required name,
+          required command,
+          required group,
+          required sendEnter,
+        }) async => null,
+        onDelete: (snippet) async {
+          deleted = snippet.index;
+          return null;
+        },
+        onClose: () {},
       ),
+      const Size(900, 800),
     );
-    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const ValueKey('snippet-delete')));
     await tester.pumpAndSettle();
     expect(deleted, 0);
+  });
+
+  testWidgets('wide windows reflow snippet cards into two columns', (
+    tester,
+  ) async {
+    await _pumpAt(
+      tester,
+      SnippetsScreen(loadSnippets: () async => const [_nginx, _deploy]),
+      const Size(1600, 1000),
+    );
+    expect(tester.takeException(), isNull);
+    final first = find.byKey(const ValueKey('snippet-0'));
+    final second = find.byKey(const ValueKey('snippet-1'));
+    // Same run => side by side, and neither card is the full window width.
+    expect(tester.getTopLeft(first).dy, tester.getTopLeft(second).dy);
+    expect(
+      tester.getTopLeft(second).dx,
+      greaterThan(tester.getTopLeft(first).dx),
+    );
+    expect(tester.getSize(first).width, lessThan(800));
+  });
+
+  testWidgets('narrow windows use one column and a full-width editor', (
+    tester,
+  ) async {
+    await _pumpAt(
+      tester,
+      SnippetsScreen(loadSnippets: () async => const [_nginx, _deploy]),
+      const Size(600, 800),
+    );
+    expect(tester.takeException(), isNull);
+    final first = find.byKey(const ValueKey('snippet-0'));
+    final second = find.byKey(const ValueKey('snippet-1'));
+    expect(tester.getTopLeft(first).dx, tester.getTopLeft(second).dx);
+    expect(
+      tester.getTopLeft(second).dy,
+      greaterThan(tester.getTopLeft(first).dy),
+    );
+
+    await tester.tap(first);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('snippet-command')), findsOneWidget);
+    // The editor owns the page instead of sitting in a 340px drawer.
+    expect(tester.getSize(find.byType(SnippetEditor)).width, greaterThan(500));
+    expect(tester.takeException(), isNull);
+
+    await tester.tap(find.byIcon(LucideIcons.x));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('snippet-0')), findsOneWidget);
+  });
+
+  testWidgets('right click edits, copies and deletes a snippet', (
+    tester,
+  ) async {
+    final clipboard = _captureClipboard(tester);
+    var current = const [_nginx, _deploy];
+    var deleted = -1;
+    await _pumpAt(
+      tester,
+      SnippetsScreen(
+        loadSnippets: () async => current,
+        deleteSnippet: (index) async {
+          deleted = index;
+          current = const [_deploy];
+          return const CoreWriteResult(ok: true);
+        },
+      ),
+      const Size(1400, 900),
+    );
+
+    await _rightClick(tester, find.byKey(const ValueKey('snippet-0')));
+    expect(find.text('Edit'), findsOneWidget);
+    expect(find.text('Copy command'), findsOneWidget);
+    expect(find.text('Delete'), findsOneWidget);
+
+    await tester.tap(find.text('Copy command'));
+    await tester.pumpAndSettle();
+    expect(clipboard, ['sudo nginx -s reload']);
+
+    await _rightClick(tester, find.byKey(const ValueKey('snippet-0')));
+    await tester.tap(find.text('Delete'));
+    await tester.pumpAndSettle();
+    expect(deleted, 0);
+    expect(find.text('Reload nginx'), findsNothing);
+    expect(find.text('Deploy'), findsOneWidget);
+  });
+
+  testWidgets('right clicking blank space refreshes the snippet list', (
+    tester,
+  ) async {
+    var loads = 0;
+    await _pumpAt(
+      tester,
+      SnippetsScreen(
+        loadSnippets: () async {
+          loads++;
+          return const [_nginx];
+        },
+      ),
+      const Size(1400, 900),
+    );
+    await tester.tapAt(const Offset(400, 700), buttons: kSecondaryButton);
+    await tester.pumpAndSettle();
+    expect(find.text('Refresh'), findsOneWidget);
+    expect(find.text('Copy command'), findsNothing);
+    await tester.tap(find.text('Refresh'));
+    await tester.pumpAndSettle();
+    expect(loads, 2);
+  });
+
+  testWidgets('a 900x700 window keeps the cards and the drawer usable', (
+    tester,
+  ) async {
+    await _pumpAt(
+      tester,
+      SnippetsScreen(loadSnippets: () async => const [_nginx, _deploy]),
+      const Size(900, 700),
+    );
+    expect(tester.takeException(), isNull);
+    await tester.tap(find.byKey(const ValueKey('snippet-0')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('snippet-command')), findsOneWidget);
+    expect(tester.takeException(), isNull);
   });
 }

@@ -861,6 +861,26 @@ pub extern "C" fn xenterm_session_answer_files(
     }
 }
 
+/// Pastes clipboard text into the session, honouring bracketed-paste mode.
+/// `json` is `{"text": "..."}`; empty text is a no-op that still returns 1.
+#[no_mangle]
+pub extern "C" fn xenterm_session_paste(handle: u64, json: *const c_char) -> i32 {
+    let raw = unsafe { take_c(json) };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return 0;
+    };
+    let Some(text) = value.get("text").and_then(|v| v.as_str()) else {
+        return 0;
+    };
+    match session(handle) {
+        Some(session) => {
+            session.paste(text);
+            1
+        }
+        None => 0,
+    }
+}
+
 /// Import hosts from OpenSSH config text (`{"text": "..."}`); an empty text
 /// imports `~/.ssh/config`. Returns `{"ok", "added", "skipped", "message"}`.
 #[no_mangle]

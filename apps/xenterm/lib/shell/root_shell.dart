@@ -65,7 +65,11 @@ class _RootShellState extends State<RootShell> {
   final List<Host> _openHosts = <Host>[];
   String? _activeHostId;
   bool _terminalSftp = false;
-  bool _railOpen = true;
+
+  /// Rail visibility: null = follow the window width (collapsed below the
+  /// medium breakpoint), true/false = the user's explicit choice for this
+  /// session. Nothing is persisted.
+  bool? _railUserChoice;
   final TerminalCommandBus _commands = TerminalCommandBus();
   final ValueNotifier<int> _newHostRequest = ValueNotifier<int>(0);
 
@@ -112,8 +116,17 @@ class _RootShellState extends State<RootShell> {
       if (!_openHosts.any((h) => h.id == host.id)) _openHosts.add(host);
       _activeHostId = host.id;
       // The terminal gets the full width; the hamburger brings the rail back.
-      _railOpen = false;
+      _railUserChoice = false;
     });
+  }
+
+  bool _railOpen(BuildContext context) =>
+      _railUserChoice ??
+      MediaQuery.sizeOf(context).width >= XtBreakpoints.medium;
+
+  void _toggleRail(BuildContext context) {
+    final open = _railOpen(context);
+    setState(() => _railUserChoice = !open);
   }
 
   /// The title bar's + opens a fresh editor on the Hosts screen.
@@ -137,14 +150,14 @@ class _RootShellState extends State<RootShell> {
     super.dispose();
   }
 
-
   void _closeHost(String id) {
     setState(() {
       _openHosts.removeWhere((h) => h.id == id);
       if (_activeHostId == id) {
         _activeHostId = null;
         _terminalSftp = false;
-        if (_openHosts.isEmpty) _railOpen = true;
+        // Back to the automatic rail state (hidden in a narrow window).
+        if (_openHosts.isEmpty) _railUserChoice = null;
       }
     });
   }
@@ -160,6 +173,7 @@ class _RootShellState extends State<RootShell> {
 
   @override
   Widget build(BuildContext context) {
+    final railOpen = _railOpen(context);
     return Scaffold(
       backgroundColor: XtColors.page(context),
       child: Column(
@@ -178,8 +192,9 @@ class _RootShellState extends State<RootShell> {
               onCloseHost: _closeHost,
               onNewTab: _requestNewHost,
               showSftp: _terminalSftp,
-              onToggleSftp: () => setState(() => _terminalSftp = !_terminalSftp),
-              onToggleSidebar: () => setState(() => _railOpen = !_railOpen),
+              onToggleSftp: () =>
+                  setState(() => _terminalSftp = !_terminalSftp),
+              onToggleSidebar: () => _toggleRail(context),
             ),
           ),
           if (_updateReport != null && !_updateDismissed)
@@ -188,7 +203,11 @@ class _RootShellState extends State<RootShell> {
               padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
               child: Row(
                 children: [
-                  Icon(LucideIcons.download, size: 16, color: XtColors.accent(context)),
+                  Icon(
+                    LucideIcons.download,
+                    size: 16,
+                    color: XtColors.accent(context),
+                  ),
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(
@@ -208,7 +227,7 @@ class _RootShellState extends State<RootShell> {
                 ],
               ),
             ),
-                    Expanded(
+          Expanded(
             child: Row(
               children: [
                 // Collapsible rail: fixed-width content clipped by an
@@ -218,9 +237,10 @@ class _RootShellState extends State<RootShell> {
                 RepaintBoundary(
                   child: ClipRect(
                     child: AnimatedContainer(
+                      key: const ValueKey('nav-rail'),
                       duration: XtMotion.micro,
                       curve: XtMotion.easeOut,
-                      width: _railOpen ? XtMetrics.navRailWidth : 0,
+                      width: railOpen ? XtMetrics.navRailWidth : 0,
                       child: OverflowBox(
                         alignment: Alignment.centerLeft,
                         minWidth: XtMetrics.navRailWidth,

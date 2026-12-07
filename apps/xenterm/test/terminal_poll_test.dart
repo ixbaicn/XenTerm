@@ -55,6 +55,9 @@ class _FakeTerminalSession implements TerminalSession {
   bool send(List<int> bytes) => true;
 
   @override
+  bool paste(String text) => true;
+
+  @override
   List<String> commandHistory() => const [];
 
   @override
@@ -172,7 +175,7 @@ class _FakeSftpSession implements SftpSession {
 
 Widget _host(TerminalView view) => ShadcnApp(
   theme: ThemeData(colorScheme: xtDarkScheme()),
-  home: Scaffold(child: SizedBox(width: 900, height: 600, child: view)),
+  home: Scaffold(child: SizedBox(width: 1280, height: 720, child: view)),
 );
 
 const _hostModel = Host(id: 'perf-test', label: 'Perf', address: 'localhost');
@@ -230,6 +233,37 @@ void main() {
   // [windowActivity] is process-wide; each test ends with polling enabled so a
   // simulated window transition cannot silence the next test.
   tearDown(windowActivity.wake);
+
+  testWidgets('narrow panes keep the terminal and open tools as an overlay', (
+    tester,
+  ) async {
+    final session = _FakeTerminalSession();
+    final fonts = AppFonts();
+    addTearDown(fonts.dispose);
+    tester.view.physicalSize = const Size(600, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(
+      ShadcnApp(
+        theme: ThemeData(colorScheme: xtDarkScheme()),
+        home: Scaffold(
+          child: TerminalView(
+            host: _hostModel,
+            fonts: fonts,
+            sessionStarter: () => session,
+          ),
+        ),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(find.byKey(const ValueKey('terminal-tools-toggle')), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.tap(find.byKey(const ValueKey('terminal-tools-toggle')));
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(find.byKey(const ValueKey('terminal-tools-toggle')), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
 
   testWidgets('an inactive pane never polls and activating it pulls at once', (
     tester,
@@ -331,6 +365,10 @@ void main() {
     final session = _FakeTerminalSession();
     final fonts = AppFonts();
     addTearDown(fonts.dispose);
+    tester.view.physicalSize = const Size(1400, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
 
     await tester.pumpWidget(
       _host(
@@ -458,6 +496,10 @@ void main() {
     final session = _FakeTerminalSession();
     final fonts = AppFonts();
     addTearDown(fonts.dispose);
+    tester.view.physicalSize = const Size(1400, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
     await tester.pumpWidget(_FontsHost(fonts: fonts, session: session));
     await tester.pump(const Duration(milliseconds: 1));
     expect(find.text('${fonts.terminalSize.round()}'), findsOneWidget);

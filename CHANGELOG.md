@@ -31,6 +31,9 @@ rewrite and are kept for reference only.
 - **WebDAV 手动同步** / Manual WebDAV sync of connections in Settings → Sync: upload the encrypted configuration or download and import it, with URL/account/remote-path settings.
 - **命令栏与历史** / An optional terminal command bar with a persisted history (↑/↓ recall, clear), saved through the same profile as the CLI and MCP.
 - **更新检查** / An update check against GitHub Releases: Settings → About can check on demand, and with automatic checks enabled a newer build is announced at startup with a link.
+- **桌面右键菜单与响应式布局** / Desktop context menus across hosts, SFTP files, tabs, logs, credentials, snippets and forwards; double-click opens, terminal Ctrl+Shift+C/V copy/paste, and every screen now adapts down to a 600px window (SFTP tree/browser, panels, tab strips and tool panels collapse instead of overflowing).
+- **SFTP 桌面化** / The SFTP view was rebuilt around desktop semantics: single-click selects, double-click opens, keyboard navigation (Enter/Backspace/Delete/F5), right-click actions, transfer progress isolated from the file list, and a responsive tree/list/preview layout.
+
 - **桌面端鼠标追踪** / Mouse tracking in the desktop terminal: clicks, drags and wheel scrolls are encoded by the Rust core (X10 / SGR / UTF-8) and forwarded to applications that request mouse reporting, with a Settings → Terminal switch to keep pointer events local.
 - **设置 → MCP** / A Settings → MCP page for the MCP service: enable it, choose restricted/full access, gate saved credentials, commands and file transfers independently, and opt into execution history with a retention period.
 - **下载询问设置** / An "Always ask where to save downloads" switch in Settings → SFTP; when off, the configured download folder is used directly.

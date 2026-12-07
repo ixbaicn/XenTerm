@@ -6,6 +6,7 @@ library;
 import 'dart:async';
 
 import 'package:flutter/foundation.dart' show ValueListenable, ValueNotifier;
+import 'package:flutter/services.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart';
 
 import '../../bridge/native_bridge.dart';
@@ -128,8 +129,7 @@ class _HostsScreenState extends State<HostsScreen> {
   List<String> get _knownGroups => {
     for (final host in _hosts)
       if (!host.ephemeral && host.group.trim().isNotEmpty) host.group.trim(),
-  }.toList()
-    ..sort();
+  }.toList()..sort();
   List<HostGroup> _groups = const [];
   bool _loading = true;
   String? _loadError;
@@ -718,9 +718,7 @@ class _HostsScreenState extends State<HostsScreen> {
           ? AppLanguage.tr(context, 'No new hosts to import')
           : added == 1
           ? AppLanguage.tr(context, 'Imported 1 host')
-          : AppLanguage.tr(context, 'Imported {count} hosts', {
-              'count': added,
-            });
+          : AppLanguage.tr(context, 'Imported {count} hosts', {'count': added});
       setState(() {
         _importing = false;
         _importError = !result.ok;
@@ -763,250 +761,447 @@ class _HostsScreenState extends State<HostsScreen> {
     });
   }
 
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
+  // ── Desktop context menus ──────────────────────────────────────────────
+  //
+  // Every item calls an existing state method: the menus are a second entry
+  // point for the same behaviour (connect, edit, delete, group actions), never
+  // a new backend path.
 
-    final hostsColumn = Row(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
+  /// A host card/row's right-click actions. There is no duplicate-host flow in
+  /// the screen, so no "Duplicate" item is offered.
+  List<XtMenuItem> _hostMenuItems(Host host) => [
+    XtMenuItem(
+      label: 'Connect',
+      icon: LucideIcons.play,
+      onSelected: () => _connect(host),
+    ),
+    XtMenuItem(
+      label: 'Edit',
+      icon: LucideIcons.pencil,
+      onSelected: () => _onEditHost(host),
+    ),
+    XtMenuItem(
+      label: 'Copy address',
+      icon: LucideIcons.copy,
+      onSelected: () => _copyAddress(host),
+    ),
+    const XtMenuSeparator(),
+    XtMenuItem(
+      label: 'Delete',
+      icon: LucideIcons.trash2,
+      destructive: true,
+      onSelected: () => _deleteHostToCore(host),
+    ),
+  ];
+
+  /// A group header's right-click actions: the same callbacks its hover
+  /// buttons use ("Delete group" still goes through the confirmation bar).
+  List<XtMenuItem> _groupMenuItems(String name) => [
+    XtMenuItem(
+      label: 'New host in group',
+      icon: LucideIcons.plus,
+      onSelected: () => _newHostInGroup(name),
+    ),
+    XtMenuItem(
+      label: 'Rename group',
+      icon: LucideIcons.pencil,
+      onSelected: () => _openGroupEditor(rename: name),
+    ),
+    const XtMenuSeparator(),
+    XtMenuItem(
+      label: 'Delete group',
+      icon: LucideIcons.trash2,
+      destructive: true,
+      onSelected: () => setState(() => _deletingGroup = name),
+    ),
+  ];
+
+  /// Empty space in the results area: refresh, create or import.
+  List<XtMenuItem> _blankAreaMenuItems() => [
+    XtMenuItem(
+      label: 'Refresh',
+      icon: LucideIcons.refreshCw,
+      onSelected: () => _reload(),
+    ),
+    XtMenuItem(
+      label: 'New host',
+      icon: LucideIcons.plus,
+      onSelected: _createSession,
+    ),
+    XtMenuItem(
+      label: 'Import hosts',
+      icon: LucideIcons.import,
+      onSelected: _importHosts,
+    ),
+  ];
+
+  void _copyAddress(Host host) {
+    final address = host.address.trim();
+    if (address.isEmpty) return;
+    Clipboard.setData(ClipboardData(text: address));
+  }
+
+  void _toggleLayout() => setState(() {
+    _layout = _layout == HostsLayout.cards
+        ? HostsLayout.rows
+        : HostsLayout.cards;
+  });
+
+  /// The toolbar row. Below the compact breakpoint the secondary actions
+  /// (local terminal, serial, layout) collapse into one overflow menu so the
+  /// New host action and the search field stay usable at any width.
+  Widget _toolbar({required bool compact}) {
+    return Row(
       children: [
-        // The hosts content: search row, toolbar, section title, grid. It
-        // reflows to sit beside the details split instead of under it.
-        Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              // ── Header band: search row + toolbar ──────────────────────
-              // The hosts header sits on the raised surface (the navigation
-              // rail shares it) instead of on the page background.
-              Container(
-                color: XtColors.surface(context),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    // Search + Connect (inside the field).
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(18, 8, 18, 0),
-                      child: XtField(
-                        key: const ValueKey('host-search'),
-                        controller: _search,
-                        placeholder: AppLanguage.tr(
-                          context,
-                          'Find a host or ssh user@hostname...',
-                        ),
-                        onChanged: _onSearchChanged,
-                        // Connect lives INSIDE the field and stays quiet; the
-                        // drawer's Connect is the screen's primary action.
-                        trailing: ValueListenableBuilder<String>(
-                          valueListenable: _filterQuery,
-                          builder: (context, query, _) => XtActionButton(
-                            key: const ValueKey('quick-connect'),
-                            label: AppLanguage.tr(context, 'Connect'),
-                            height: 28,
-                            onPressed: query.trim().isEmpty
-                                ? null
-                                : _quickConnect,
-                          ),
-                        ),
-                      ),
-                    ),
-                    // Toolbar row.
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(18, 10, 18, 10),
-                      child: Row(
-                        children: [
-                          SplitButton(
-                            label: AppLanguage.tr(context, 'New host'),
-                            icon: LucideIcons.plus,
-                            onPressed: _createSession,
-                            menuItems: [
-                              SplitMenuEntry(
-                                icon: LucideIcons.folderPlus,
-                                label: AppLanguage.tr(context, 'New group'),
-                                onTap: _openGroupEditor,
-                              ),
-                              SplitMenuEntry(
-                                icon: LucideIcons.import,
-                                label: AppLanguage.tr(context, 'Import hosts'),
-                                onTap: _importHosts,
-                              ),
-                            ],
-                          ),
-                          const SizedBox(width: 20),
-                          GhostAction(
-                            icon: LucideIcons.terminal,
-                            label: AppLanguage.tr(context, 'Terminal'),
-                            onPressed: _quickLocal,
-                          ),
-                          const SizedBox(width: 20),
-                          GhostAction(
-                            icon: LucideIcons.ethernetPort,
-                            label: AppLanguage.tr(context, 'Serial'),
-                            onPressed: _quickSerial,
-                          ),
-                          const Spacer(),
-                          IconToggleButton(
-                            icon: _layout == HostsLayout.cards
-                                ? LucideIcons.layoutGrid
-                                : LucideIcons.list,
-                            onPressed: () => setState(
-                              () => _layout = _layout == HostsLayout.cards
-                                  ? HostsLayout.rows
-                                  : HostsLayout.cards,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
+        SplitButton(
+          key: const ValueKey('new-host'),
+          label: AppLanguage.tr(context, 'New host'),
+          icon: LucideIcons.plus,
+          onPressed: _createSession,
+          menuItems: [
+            SplitMenuEntry(
+              icon: LucideIcons.folderPlus,
+              label: AppLanguage.tr(context, 'New group'),
+              onTap: _openGroupEditor,
+            ),
+            SplitMenuEntry(
+              icon: LucideIcons.import,
+              label: AppLanguage.tr(context, 'Import hosts'),
+              onTap: _importHosts,
+            ),
+          ],
+        ),
+        if (!compact) ...[
+          const SizedBox(width: 20),
+          GhostAction(
+            key: const ValueKey('toolbar-terminal'),
+            icon: LucideIcons.terminal,
+            label: AppLanguage.tr(context, 'Terminal'),
+            onPressed: _quickLocal,
+          ),
+          const SizedBox(width: 20),
+          GhostAction(
+            key: const ValueKey('toolbar-serial'),
+            icon: LucideIcons.ethernetPort,
+            label: AppLanguage.tr(context, 'Serial'),
+            onPressed: _quickSerial,
+          ),
+        ],
+        const Spacer(),
+        if (compact)
+          XtMenuAnchor(
+            key: const ValueKey('hosts-overflow'),
+            width: 240,
+            // Align the popup's right edge with the button: the button sits on
+            // the window's right edge, so the default left alignment would push
+            // the menu off-screen in a narrow window.
+            offset: const Offset(-208, 8),
+            builder: (context, open, toggle) => XtIconButton(
+              key: const ValueKey('hosts-overflow-button'),
+              icon: LucideIcons.ellipsis,
+              tooltip: AppLanguage.tr(context, 'More actions'),
+              selected: open,
+              onPressed: toggle,
+            ),
+            childrenBuilder: (context, close) => [
+              XtMenuEntry(
+                key: const ValueKey('overflow-terminal'),
+                icon: LucideIcons.terminal,
+                label: AppLanguage.tr(context, 'Terminal'),
+                onTap: () {
+                  close();
+                  _quickLocal();
+                },
               ),
-              // ── Inline group editor / import result ─────────────────────
-              if (_groupEditorOpen) _groupEditorBar(theme),
-              if (_importNotice != null) _importBanner(theme),
-              // ── Section titles + cards ──────────────────────────────────
-              // Only this subtree listens to the debounced search query: a
-              // keystroke never rebuilds the header band or the drawer.
-              Expanded(
-                child: ValueListenableBuilder<String>(
-                  valueListenable: _filterQuery,
-                  builder: (context, query, _) {
-                    final hosts = _filteredFor(query);
-                    return Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        if (_groups.isEmpty || query.trim().isNotEmpty)
-                          _sectionTitle('Home'),
-                        Expanded(
-                          child: RepaintBoundary(
-                            child: Padding(
-                              padding: const EdgeInsets.fromLTRB(18, 0, 18, 16),
-                              child: _loading
-                                  ? const Center(
-                                      child: CircularProgressIndicator(
-                                        size: 20,
-                                        strokeWidth: 2,
-                                      ),
-                                    )
-                                  : _loadError != null
-                                  ? XtEmptyState(
-                                      icon: LucideIcons.circleAlert,
-                                      title: AppLanguage.tr(
-                                        context,
-                                        'Could not load hosts',
-                                      ),
-                                      message: AppLanguage.tr(
-                                        context,
-                                        _loadError!,
-                                      ),
-                                      danger: true,
-                                      action: XtActionButton(
-                                        label: AppLanguage.tr(context, 'Retry'),
-                                        onPressed: _reload,
-                                      ),
-                                    )
-                                  : hosts.isEmpty && _groups.isEmpty
-                                  ? _emptyState
-                                  : _groups.isEmpty ||
-                                        query.trim().isNotEmpty
-                                  ? (hosts.isEmpty
-                                        ? _emptyState
-                                        : _layout == HostsLayout.cards
-                                        ? _cardGrid(hosts)
-                                        : _rowList(hosts))
-                                  : _groupedList(theme),
-                            ),
-                          ),
-                        ),
-                      ],
-                    );
-                  },
+              XtMenuEntry(
+                key: const ValueKey('overflow-serial'),
+                icon: LucideIcons.ethernetPort,
+                label: AppLanguage.tr(context, 'Serial'),
+                onTap: () {
+                  close();
+                  _quickSerial();
+                },
+              ),
+              XtMenuEntry(
+                key: const ValueKey('overflow-layout'),
+                icon: _layout == HostsLayout.cards
+                    ? LucideIcons.list
+                    : LucideIcons.layoutGrid,
+                label: AppLanguage.tr(
+                  context,
+                  _layout == HostsLayout.cards
+                      ? 'Switch to row layout'
+                      : 'Switch to card layout',
                 ),
+                onTap: () {
+                  close();
+                  _toggleLayout();
+                },
               ),
             ],
+          )
+        else
+          IconToggleButton(
+            key: const ValueKey('toolbar-layout'),
+            icon: _layout == HostsLayout.cards
+                ? LucideIcons.layoutGrid
+                : LucideIcons.list,
+            onPressed: _toggleLayout,
           ),
-        ),
       ],
     );
-    // The details / serial panel is a real split beside the hosts column:
-    // the grid reflows to leave it room, and the divider between them can be
-    // dragged to trade width between the two sides.
-    final panel = _serialPanelOpen
-        ? SerialDetailsPanel(
-            host: _serialHost,
-            loadPorts: widget.loadSerialPorts,
-            error: _serialError,
-            saveMode: _serialSaveDraft,
-            groups: _knownGroups,
-            onSwitchToSsh:
-                _serialHost == null ? _switchDraftToSsh : null,
-            onSubmit: _submitSerial,
-            onClose: _closeSerialPanel,
-            // A saved serial session deletes through the same core path
-            // as SSH/Telnet/local; a draft has no stored id.
-            onDelete: _serialHost != null && _serialHost!.id.isNotEmpty
-                ? _deleteHostToCore
-                : null,
-          )
-        : _drawerHost == null
-        ? const SizedBox.shrink()
-        : HostDetailsPanel(
-            host: _drawerHost!,
-            hosts: _hosts,
-            onClose: _closeDrawer,
-            onSwitchToSerial:
-                _drawerHost!.id.isEmpty ? _switchDraftToSerial : null,
-            onKindChanged: _drawerHost!.id.isEmpty
-                ? (kind) => setState(() {
-                    final draft = _drawerHost!;
-                    _drawerHost = Host(
-                      id: draft.id,
-                      label: draft.label,
-                      address: draft.address,
-                      port: draft.port,
-                      username: draft.username,
-                      group: draft.group,
-                      protocol: kind,
-                      ephemeral: true,
-                    );
-                  })
-                : null,
-            onConnect: () {
-              final host = _drawerHost;
-              _closeDrawer();
-              _connect(host);
-            },
-            onSave: (
-              host,
-              password,
-              clearPassword,
-              keyInline,
-              clearKey,
-            ) => _saveHostToCore(
-              host,
-              password: password,
-              clearPassword: clearPassword,
-              keyInline: keyInline,
-              clearKey: clearKey,
-            ),
-            onDelete: _deleteHostToCore,
-          );
+  }
+
+  @override
+  Widget build(BuildContext context) {
     return LayoutBuilder(
       builder: (context, constraints) {
+        final theme = Theme.of(context);
+        final width = constraints.maxWidth;
+        // Below this width the panel floats over the grid instead of taking a
+        // split column: splitting squeezes the cards into an unusable strip.
+        final overlayPanel = width < XtBreakpoints.medium;
+        // Below this width the toolbar keeps only New host + search visible.
+        final compactToolbar = width < XtBreakpoints.compact;
+
+        final hostsContent = Row(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            // The hosts content: search row, toolbar, section title, grid. It
+            // reflows to sit beside the details split instead of under it.
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  // ── Header band: search row + toolbar ──────────────────────
+                  // The hosts header sits on the raised surface (the navigation
+                  // rail shares it) instead of on the page background.
+                  Container(
+                    color: XtColors.surface(context),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        // Search + Connect (inside the field).
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(18, 8, 18, 0),
+                          child: XtField(
+                            key: const ValueKey('host-search'),
+                            controller: _search,
+                            placeholder: AppLanguage.tr(
+                              context,
+                              'Find a host or ssh user@hostname...',
+                            ),
+                            onChanged: _onSearchChanged,
+                            // Connect lives INSIDE the field and stays quiet; the
+                            // drawer's Connect is the screen's primary action.
+                            trailing: ValueListenableBuilder<String>(
+                              valueListenable: _filterQuery,
+                              builder: (context, query, _) => XtActionButton(
+                                key: const ValueKey('quick-connect'),
+                                label: AppLanguage.tr(context, 'Connect'),
+                                height: 28,
+                                onPressed: query.trim().isEmpty
+                                    ? null
+                                    : _quickConnect,
+                              ),
+                            ),
+                          ),
+                        ),
+                        // Toolbar row.
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(18, 10, 18, 10),
+                          child: _toolbar(compact: compactToolbar),
+                        ),
+                      ],
+                    ),
+                  ),
+                  // ── Inline group editor / import result ─────────────────────
+                  if (_groupEditorOpen) _groupEditorBar(theme),
+                  if (_importNotice != null) _importBanner(theme),
+                  // ── Section titles + cards ──────────────────────────────────
+                  // Only this subtree listens to the debounced search query: a
+                  // keystroke never rebuilds the header band or the drawer.
+                  Expanded(
+                    child: ValueListenableBuilder<String>(
+                      valueListenable: _filterQuery,
+                      builder: (context, query, _) {
+                        final hosts = _filteredFor(query);
+                        return Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            if (_groups.isEmpty || query.trim().isNotEmpty)
+                              _sectionTitle('Home'),
+                            Expanded(
+                              child: RepaintBoundary(
+                                child: Padding(
+                                  padding: const EdgeInsets.fromLTRB(
+                                    18,
+                                    0,
+                                    18,
+                                    16,
+                                  ),
+                                  child: _loading
+                                      ? const Center(
+                                          child: CircularProgressIndicator(
+                                            size: 20,
+                                            strokeWidth: 2,
+                                          ),
+                                        )
+                                      : _loadError != null
+                                      ? XtEmptyState(
+                                          icon: LucideIcons.circleAlert,
+                                          title: AppLanguage.tr(
+                                            context,
+                                            'Could not load hosts',
+                                          ),
+                                          message: AppLanguage.tr(
+                                            context,
+                                            _loadError!,
+                                          ),
+                                          danger: true,
+                                          action: XtActionButton(
+                                            label: AppLanguage.tr(
+                                              context,
+                                              'Retry',
+                                            ),
+                                            onPressed: _reload,
+                                          ),
+                                        )
+                                      : hosts.isEmpty && _groups.isEmpty
+                                      ? _emptyState
+                                      : _groups.isEmpty ||
+                                            query.trim().isNotEmpty
+                                      ? (hosts.isEmpty
+                                            ? _emptyState
+                                            : _layout == HostsLayout.cards
+                                            ? _cardGrid(hosts)
+                                            : _rowList(hosts))
+                                      : _groupedList(theme),
+                                ),
+                              ),
+                            ),
+                          ],
+                        );
+                      },
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        );
+
+        // Right-clicking empty space in the results area offers Refresh / New
+        // host / Import hosts. This layer sits behind the content, so a card or
+        // group header keeps its own menu; the scroll views are translucent so
+        // blank rows still fall through to it.
+        final hostsColumn = Stack(
+          fit: StackFit.expand,
+          children: [
+            XtContextMenu(
+              key: const ValueKey('hosts-blank-menu'),
+              items: _blankAreaMenuItems(),
+              child: const ColoredBox(color: Colors.transparent),
+            ),
+            hostsContent,
+          ],
+        );
+        // The details / serial panel is a real split beside the hosts column:
+        // the grid reflows to leave it room, and the divider between them can be
+        // dragged to trade width between the two sides.
+        final panel = _serialPanelOpen
+            ? SerialDetailsPanel(
+                host: _serialHost,
+                loadPorts: widget.loadSerialPorts,
+                error: _serialError,
+                saveMode: _serialSaveDraft,
+                groups: _knownGroups,
+                onSwitchToSsh: _serialHost == null ? _switchDraftToSsh : null,
+                onSubmit: _submitSerial,
+                onClose: _closeSerialPanel,
+                // A saved serial session deletes through the same core path
+                // as SSH/Telnet/local; a draft has no stored id.
+                onDelete: _serialHost != null && _serialHost!.id.isNotEmpty
+                    ? _deleteHostToCore
+                    : null,
+              )
+            : _drawerHost == null
+            ? const SizedBox.shrink()
+            : HostDetailsPanel(
+                host: _drawerHost!,
+                hosts: _hosts,
+                onClose: _closeDrawer,
+                onSwitchToSerial: _drawerHost!.id.isEmpty
+                    ? _switchDraftToSerial
+                    : null,
+                onKindChanged: _drawerHost!.id.isEmpty
+                    ? (kind) => setState(() {
+                        final draft = _drawerHost!;
+                        _drawerHost = Host(
+                          id: draft.id,
+                          label: draft.label,
+                          address: draft.address,
+                          port: draft.port,
+                          username: draft.username,
+                          group: draft.group,
+                          protocol: kind,
+                          ephemeral: true,
+                        );
+                      })
+                    : null,
+                onConnect: () {
+                  final host = _drawerHost;
+                  _closeDrawer();
+                  _connect(host);
+                },
+                onSave: (host, password, clearPassword, keyInline, clearKey) =>
+                    _saveHostToCore(
+                      host,
+                      password: password,
+                      clearPassword: clearPassword,
+                      keyInline: keyInline,
+                      clearKey: clearKey,
+                    ),
+                onDelete: _deleteHostToCore,
+              );
+        // The details / serial panel: a real split beside the hosts column when
+        // there is room, an overlay drawer when the window is narrow. The
+        // overlay never squeezes the grid, so cards keep their readable width.
+        final panelOpen =
+            _drawerOpen && (_serialPanelOpen || _drawerHost != null);
+        if (overlayPanel) {
+          return Stack(
+            fit: StackFit.expand,
+            children: [
+              hostsColumn,
+              if (panelOpen)
+                _DetailsOverlay(
+                  key: const ValueKey('hosts-details-overlay'),
+                  width: compactToolbar
+                      ? width
+                      : (width * 0.6).clamp(360.0, 460.0).toDouble(),
+                  onDismiss: _serialPanelOpen
+                      ? _closeSerialPanel
+                      : _closeDrawer,
+                  child: panel,
+                ),
+            ],
+          );
+        }
         // Always leave the hosts grid a workable width; the panel stops well
         // before it could squeeze the cards into a single column.
-        final maxPanel = (constraints.maxWidth - 420).clamp(
+        final maxPanel = (width - 420).clamp(
           _DetailsSplit.minWidth,
           _DetailsSplit.maxAllowedWidth,
         );
-        final width = _panelWidth.clamp(_DetailsSplit.minWidth, maxPanel);
+        final panelWidth = _panelWidth.clamp(_DetailsSplit.minWidth, maxPanel);
         return Row(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             Expanded(child: hostsColumn),
             _DetailsSplit(
               open: _drawerOpen,
-              width: width,
+              width: panelWidth,
               maxWidth: maxPanel,
               onWidthChanged: (value) => setState(() => _panelWidth = value),
               child: panel,
@@ -1046,34 +1241,56 @@ class _HostsScreenState extends State<HostsScreen> {
             ],
           ),
           const SizedBox(height: 8),
-          Row(
-            children: [
-              Expanded(
-                child: XtField(
-                  key: const ValueKey('group-name'),
-                  controller: _groupName,
-                  autofocus: true,
-                  onSubmitted: (_) => _saveGroup(),
-                  placeholder: AppLanguage.tr(
-                    context,
-                    'Group name (for example: Production)',
-                  ),
+          // Narrow windows stack the actions under the field so the row can
+          // never overflow (the buttons alone are wider than a phone-width
+          // window).
+          LayoutBuilder(
+            builder: (context, constraints) {
+              final field = XtField(
+                key: const ValueKey('group-name'),
+                controller: _groupName,
+                autofocus: true,
+                onSubmitted: (_) => _saveGroup(),
+                placeholder: AppLanguage.tr(
+                  context,
+                  'Group name (for example: Production)',
                 ),
-              ),
-              const SizedBox(width: 10),
-              XtActionButton(
-                key: const ValueKey('group-save'),
-                label: AppLanguage.tr(context, 'Save'),
-                variant: XtActionVariant.primary,
-                onPressed: _saveGroup,
-              ),
-              const SizedBox(width: 8),
-              XtActionButton(
-                key: const ValueKey('group-cancel'),
-                label: AppLanguage.tr(context, 'Cancel'),
-                onPressed: _closeGroupEditor,
-              ),
-            ],
+              );
+              final actions = Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  XtActionButton(
+                    key: const ValueKey('group-save'),
+                    label: AppLanguage.tr(context, 'Save'),
+                    variant: XtActionVariant.primary,
+                    onPressed: _saveGroup,
+                  ),
+                  const SizedBox(width: 8),
+                  XtActionButton(
+                    key: const ValueKey('group-cancel'),
+                    label: AppLanguage.tr(context, 'Cancel'),
+                    onPressed: _closeGroupEditor,
+                  ),
+                ],
+              );
+              if (constraints.maxWidth < 520) {
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    field,
+                    const SizedBox(height: 8),
+                    Align(alignment: Alignment.centerRight, child: actions),
+                  ],
+                );
+              }
+              return Row(
+                children: [
+                  Expanded(child: field),
+                  const SizedBox(width: 10),
+                  actions,
+                ],
+              );
+            },
           ),
           if (_groupError != null) ...[
             const SizedBox(height: 6),
@@ -1176,6 +1393,9 @@ class _HostsScreenState extends State<HostsScreen> {
   Widget _groupedList(ThemeData theme) {
     final sections = _sections;
     return ListView(
+      // Blank space between/after the sections falls through to the screen's
+      // blank-area context menu.
+      hitTestBehavior: HitTestBehavior.translucent,
       padding: EdgeInsets.zero,
       children: [
         for (final section in sections) ...[
@@ -1190,6 +1410,7 @@ class _HostsScreenState extends State<HostsScreen> {
                     count: section.hosts.length,
                     collapsed: section.collapsed,
                     theme: theme,
+                    menuItems: _groupMenuItems(section.name!),
                     onToggle: () => _toggleGroup(
                       HostGroup(
                         name: section.name!,
@@ -1213,10 +1434,7 @@ class _HostsScreenState extends State<HostsScreen> {
                   ? Padding(
                       padding: const EdgeInsets.symmetric(vertical: 8),
                       child: Text(
-                        AppLanguage.tr(
-                          context,
-                          'No hosts in this group yet.',
-                        ),
+                        AppLanguage.tr(context, 'No hosts in this group yet.'),
                         style: theme.typography.normal.copyWith(
                           fontSize: 12,
                           color: XtColors.textTertiary(context),
@@ -1241,39 +1459,65 @@ class _HostsScreenState extends State<HostsScreen> {
         borderRadius: BorderRadius.circular(XtRadius.field),
         border: Border.all(color: XtColors.hairline(context)),
       ),
-      child: Row(
-        children: [
-          Icon(
-            LucideIcons.triangleAlert,
-            size: 16,
-            color: XtColors.danger(context),
-          ),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Text(
-              AppLanguage.tr(
-                context,
-                'Delete “{name}”? Its hosts become ungrouped.',
-                {'name': name},
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final message = Row(
+            children: [
+              Icon(
+                LucideIcons.triangleAlert,
+                size: 16,
+                color: XtColors.danger(context),
               ),
-              style: theme.typography.normal.copyWith(
-                fontSize: 13,
-                color: XtColors.textPrimary(context),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  AppLanguage.tr(
+                    context,
+                    'Delete “{name}”? Its hosts become ungrouped.',
+                    {'name': name},
+                  ),
+                  style: theme.typography.normal.copyWith(
+                    fontSize: 13,
+                    color: XtColors.textPrimary(context),
+                  ),
+                ),
               ),
-            ),
-          ),
-          XtActionButton(
-            key: const ValueKey('group-delete-confirm'),
-            label: AppLanguage.tr(context, 'Delete'),
-            variant: XtActionVariant.danger,
-            onPressed: () => _deleteGroupNamed(name),
-          ),
-          const SizedBox(width: 8),
-          XtActionButton(
-            label: AppLanguage.tr(context, 'Cancel'),
-            onPressed: () => setState(() => _deletingGroup = null),
-          ),
-        ],
+            ],
+          );
+          final actions = Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              XtActionButton(
+                key: const ValueKey('group-delete-confirm'),
+                label: AppLanguage.tr(context, 'Delete'),
+                variant: XtActionVariant.danger,
+                onPressed: () => _deleteGroupNamed(name),
+              ),
+              const SizedBox(width: 8),
+              XtActionButton(
+                label: AppLanguage.tr(context, 'Cancel'),
+                onPressed: () => setState(() => _deletingGroup = null),
+              ),
+            ],
+          );
+          if (constraints.maxWidth < 520) {
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                message,
+                const SizedBox(height: 8),
+                Align(alignment: Alignment.centerRight, child: actions),
+              ],
+            );
+          }
+          return Row(
+            children: [
+              Expanded(child: message),
+              const SizedBox(width: 10),
+              actions,
+            ],
+          );
+        },
       ),
     );
   }
@@ -1297,15 +1541,25 @@ class _HostsScreenState extends State<HostsScreen> {
       builder: (context, constraints) {
         const gap = 10.0;
         // Keep cards wide enough to read when the window shrinks; a fixed
-        // column count squeezes them down to an unusable width instead.
+        // column count squeezes them down to an unusable width instead. Below
+        // 600px the grid is a single readable column even if two narrow cards
+        // would technically fit.
         const minCardWidth = 260.0;
         final available = constraints.maxWidth;
         final columns = available.isFinite
-            ? ((available + gap) / (minCardWidth + gap)).floor().clamp(1, 6)
+            ? (available < 600
+                  ? 1
+                  : ((available + gap) / (minCardWidth + gap)).floor().clamp(
+                      1,
+                      6,
+                    ))
             : 3;
         return GridView.builder(
           shrinkWrap: shrinkWrap,
           physics: shrinkWrap ? const NeverScrollableScrollPhysics() : null,
+          // Blank rows fall through to the screen's blank-area context menu;
+          // cards themselves still consume the pointer with their own menu.
+          hitTestBehavior: HitTestBehavior.translucent,
           padding: EdgeInsets.zero,
           gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
             crossAxisCount: columns,
@@ -1317,10 +1571,12 @@ class _HostsScreenState extends State<HostsScreen> {
           itemBuilder: (context, index) {
             final host = _displayed(hosts[index]);
             return HostCard.grid(
+              key: ValueKey('host-card-${hosts[index].id}'),
               host: host,
               selected: _drawerOpen && _drawerHost?.id == host.id,
               onTap: () => _onCardTap(hosts[index]),
               onEdit: () => _onEditHost(hosts[index]),
+              menuItems: _hostMenuItems(hosts[index]),
             );
           },
         );
@@ -1332,6 +1588,7 @@ class _HostsScreenState extends State<HostsScreen> {
     return ListView.builder(
       shrinkWrap: shrinkWrap,
       physics: shrinkWrap ? const NeverScrollableScrollPhysics() : null,
+      hitTestBehavior: HitTestBehavior.translucent,
       padding: EdgeInsets.zero,
       itemCount: hosts.length,
       itemBuilder: (context, index) {
@@ -1339,10 +1596,12 @@ class _HostsScreenState extends State<HostsScreen> {
         return Padding(
           padding: const EdgeInsets.only(bottom: 8),
           child: HostCard.row(
+            key: ValueKey('host-row-${hosts[index].id}'),
             host: host,
             selected: _drawerOpen && _drawerHost?.id == host.id,
             onTap: () => _onCardTap(hosts[index]),
             onEdit: () => _onEditHost(hosts[index]),
+            menuItems: _hostMenuItems(hosts[index]),
           ),
         );
       },
@@ -1368,6 +1627,7 @@ class _GroupHeader extends StatefulWidget {
   final int count;
   final bool collapsed;
   final ThemeData theme;
+  final List<XtMenuItem> menuItems;
   final VoidCallback onToggle;
   final VoidCallback onRename;
   final VoidCallback onDelete;
@@ -1379,6 +1639,7 @@ class _GroupHeader extends StatefulWidget {
     required this.count,
     required this.collapsed,
     required this.theme,
+    required this.menuItems,
     required this.onToggle,
     required this.onRename,
     required this.onDelete,
@@ -1395,86 +1656,182 @@ class _GroupHeaderState extends State<_GroupHeader> {
   @override
   Widget build(BuildContext context) {
     final theme = widget.theme;
-    return MouseRegion(
-      cursor: SystemMouseCursors.click,
-      onEnter: (_) => setState(() => _hovering = true),
-      onExit: (_) => setState(() => _hovering = false),
-      child: XtHoverRow(
-        height: 38,
-        margin: const EdgeInsets.only(bottom: 8),
-        padding: const EdgeInsets.only(left: 4, right: 4),
-        onTap: widget.onToggle,
-        child: Row(
-          children: [
-            AnimatedRotation(
-              turns: widget.collapsed ? -0.25 : 0,
-              duration: XtMotion.micro,
-              curve: XtMotion.easeOut,
-              child: Icon(
-                LucideIcons.chevronDown,
+    return XtContextMenu(
+      items: widget.menuItems,
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        onEnter: (_) => setState(() => _hovering = true),
+        onExit: (_) => setState(() => _hovering = false),
+        child: XtHoverRow(
+          height: 38,
+          margin: const EdgeInsets.only(bottom: 8),
+          padding: const EdgeInsets.only(left: 4, right: 4),
+          onTap: widget.onToggle,
+          child: Row(
+            children: [
+              AnimatedRotation(
+                turns: widget.collapsed ? -0.25 : 0,
+                duration: XtMotion.micro,
+                curve: XtMotion.easeOut,
+                child: Icon(
+                  LucideIcons.chevronDown,
+                  size: 16,
+                  color: XtColors.textSecondary(context),
+                ),
+              ),
+              const SizedBox(width: 6),
+              Icon(
+                widget.collapsed ? LucideIcons.folder : LucideIcons.folderOpen,
                 size: 16,
                 color: XtColors.textSecondary(context),
               ),
-            ),
-            const SizedBox(width: 6),
-            Icon(
-              widget.collapsed ? LucideIcons.folder : LucideIcons.folderOpen,
-              size: 16,
-              color: XtColors.textSecondary(context),
-            ),
-            const SizedBox(width: 8),
-            Text(
-              widget.name,
-              style: theme.typography.semiBold.copyWith(
-                fontSize: 15,
-                color: XtColors.textPrimary(context),
+              const SizedBox(width: 8),
+              // Flexible + ellipsis: a long folder name must shrink instead of
+              // pushing the row past the window edge on narrow layouts.
+              Flexible(
+                child: Text(
+                  widget.name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.typography.semiBold.copyWith(
+                    fontSize: 15,
+                    color: XtColors.textPrimary(context),
+                  ),
+                ),
               ),
-            ),
-            const SizedBox(width: 8),
-            Text(
-              '${widget.count}',
-              style: theme.typography.normal.copyWith(
-                fontSize: 12,
-                color: XtColors.textTertiary(context),
+              const SizedBox(width: 8),
+              Text(
+                '${widget.count}',
+                style: theme.typography.normal.copyWith(
+                  fontSize: 12,
+                  color: XtColors.textTertiary(context),
+                ),
               ),
-            ),
-            const Spacer(),
-            AnimatedOpacity(
-              opacity: _hovering ? 1 : 0,
-              duration: XtMotion.micro,
-              child: Row(
-                children: [
-                  XtIconButton(
-                    key: ValueKey('group-add-${widget.name}'),
-                    icon: LucideIcons.plus,
-                    tooltip: AppLanguage.tr(
-                      context,
-                      'New host in {group}',
-                      {'group': widget.name},
+              const Spacer(),
+              AnimatedOpacity(
+                opacity: _hovering ? 1 : 0,
+                duration: XtMotion.micro,
+                child: Row(
+                  children: [
+                    XtIconButton(
+                      key: ValueKey('group-add-${widget.name}'),
+                      icon: LucideIcons.plus,
+                      tooltip: AppLanguage.tr(context, 'New host in {group}', {
+                        'group': widget.name,
+                      }),
+                      onPressed: widget.onAdd,
+                      size: 28,
                     ),
-                    onPressed: widget.onAdd,
-                    size: 28,
-                  ),
-                  XtIconButton(
-                    key: ValueKey('group-rename-${widget.name}'),
-                    icon: LucideIcons.pencil,
-                    tooltip: AppLanguage.tr(context, 'Rename group'),
-                    onPressed: widget.onRename,
-                    size: 28,
-                  ),
-                  XtIconButton(
-                    key: ValueKey('group-delete-${widget.name}'),
-                    icon: LucideIcons.trash2,
-                    tooltip: AppLanguage.tr(context, 'Delete group'),
-                    onPressed: widget.onDelete,
-                    size: 28,
-                  ),
-                ],
+                    XtIconButton(
+                      key: ValueKey('group-rename-${widget.name}'),
+                      icon: LucideIcons.pencil,
+                      tooltip: AppLanguage.tr(context, 'Rename group'),
+                      onPressed: widget.onRename,
+                      size: 28,
+                    ),
+                    XtIconButton(
+                      key: ValueKey('group-delete-${widget.name}'),
+                      icon: LucideIcons.trash2,
+                      tooltip: AppLanguage.tr(context, 'Delete group'),
+                      onPressed: widget.onDelete,
+                      size: 28,
+                    ),
+                  ],
+                ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
+    );
+  }
+}
+
+/// The details / serial panel as an overlay drawer for narrow windows.
+///
+/// The hosts grid keeps the full window width underneath instead of being
+/// squeezed into a narrowing column; a scrim dims it and tapping the scrim
+/// (or the panel's own close button) dismisses the overlay. Only an entry
+/// animation is needed: the caller unmounts the overlay when it closes.
+class _DetailsOverlay extends StatefulWidget {
+  final double width;
+  final VoidCallback onDismiss;
+  final Widget child;
+
+  const _DetailsOverlay({
+    super.key,
+    required this.width,
+    required this.onDismiss,
+    required this.child,
+  });
+
+  @override
+  State<_DetailsOverlay> createState() => _DetailsOverlayState();
+}
+
+class _DetailsOverlayState extends State<_DetailsOverlay>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller = AnimationController(
+    vsync: this,
+    duration: XtMotion.micro,
+  )..forward();
+
+  late final Animation<double> _progress = CurvedAnimation(
+    parent: _controller,
+    curve: XtMotion.easeOut,
+  );
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final slide = Tween<Offset>(
+      begin: const Offset(1, 0),
+      end: Offset.zero,
+    ).animate(_progress);
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        FadeTransition(
+          opacity: _progress,
+          child: GestureDetector(
+            key: const ValueKey('hosts-overlay-scrim'),
+            behavior: HitTestBehavior.opaque,
+            onTap: widget.onDismiss,
+            child: const ColoredBox(color: Color(0x59000000)),
+          ),
+        ),
+        Align(
+          alignment: Alignment.centerRight,
+          child: SlideTransition(
+            position: slide,
+            child: SizedBox(
+              width: widget.width,
+              height: double.infinity,
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  color: XtColors.page(context),
+                  border: Border(
+                    left: BorderSide(color: XtColors.hairline(context)),
+                  ),
+                  boxShadow: [
+                    BoxShadow(
+                      color: XtColors.shadow(context),
+                      blurRadius: 24,
+                      offset: const Offset(-8, 0),
+                    ),
+                  ],
+                ),
+                child: widget.child,
+              ),
+            ),
+          ),
+        ),
+      ],
     );
   }
 }

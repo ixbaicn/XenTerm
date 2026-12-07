@@ -6,6 +6,15 @@ import 'package:xenterm_app/screens/settings/settings_screen.dart';
 import 'package:xenterm_app/theme/app_fonts.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+void _useWindow(WidgetTester tester, Size size) {
+  tester.view.physicalSize = size;
+  tester.view.devicePixelRatio = 1.0;
+  addTearDown(() {
+    tester.view.resetPhysicalSize();
+    tester.view.resetDevicePixelRatio();
+  });
+}
+
 void main() {
   testWidgets('the shell mounts with the hosts screen showing', (tester) async {
     await tester.pumpWidget(XenTermApp(hostsLoader: () async => kSampleHosts));
@@ -15,9 +24,41 @@ void main() {
     expect(find.text('New host'), findsWidgets);
   });
 
+  testWidgets('a narrow window collapses the rail; the hamburger toggles it', (
+    tester,
+  ) async {
+    _useWindow(tester, const Size(800, 600));
+    await tester.pumpWidget(XenTermApp(hostsLoader: () async => kSampleHosts));
+    await tester.pumpAndSettle();
+    // Below 1024 the rail starts collapsed so the content keeps the width.
+    expect(tester.getSize(find.byKey(const ValueKey('nav-rail'))).width, 0);
+    expect(find.text('Keychain').hitTestable(), findsNothing);
+    expect(find.byKey(const ValueKey('toggle-sidebar')), findsOneWidget);
+
+    // The title-bar button opens it, and the same button closes it again.
+    await tester.tap(find.byKey(const ValueKey('toggle-sidebar')));
+    await tester.pumpAndSettle();
+    expect(
+      tester.getSize(find.byKey(const ValueKey('nav-rail'))).width,
+      greaterThan(0),
+    );
+    expect(find.text('Keychain').hitTestable(), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('toggle-sidebar')));
+    await tester.pumpAndSettle();
+    expect(tester.getSize(find.byKey(const ValueKey('nav-rail'))).width, 0);
+  });
+
+  testWidgets('a wide window keeps the rail open by default', (tester) async {
+    _useWindow(tester, const Size(1400, 900));
+    await tester.pumpWidget(XenTermApp(hostsLoader: () async => kSampleHosts));
+    await tester.pumpAndSettle();
+    expect(find.text('Keychain'), findsOneWidget);
+  });
+
   testWidgets('a host opens the terminal preview and can be closed', (
     tester,
   ) async {
+    _useWindow(tester, const Size(1400, 900));
     await tester.pumpWidget(XenTermApp(hostsLoader: () async => kSampleHosts));
     await tester.pumpAndSettle();
     // A plain card click connects immediately.
@@ -36,6 +77,7 @@ void main() {
   testWidgets(
     'SFTP preview opens once, switches tabs, and closes independently',
     (tester) async {
+      _useWindow(tester, const Size(1400, 900));
       await tester.pumpWidget(
         XenTermApp(hostsLoader: () async => kSampleHosts),
       );
@@ -81,6 +123,7 @@ void main() {
   testWidgets('font sizes are independent and survive navigation', (
     tester,
   ) async {
+    _useWindow(tester, const Size(1400, 900));
     SharedPreferences.setMockInitialValues({});
     final fonts = AppFonts();
     addTearDown(fonts.dispose);
@@ -115,6 +158,7 @@ void main() {
   });
 
   testWidgets('the saved UI language is restored on launch', (tester) async {
+    _useWindow(tester, const Size(1400, 900));
     SharedPreferences.setMockInitialValues({'xenterm.language': 'zh'});
     final fonts = AppFonts();
     addTearDown(fonts.dispose);

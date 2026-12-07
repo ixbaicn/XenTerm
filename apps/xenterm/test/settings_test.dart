@@ -346,6 +346,28 @@ void main() {
     expect(plus.left, greaterThanOrEqualTo(0));
   });
 
+  testWidgets('compact windows use a horizontal tab strip', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final fonts = AppFonts();
+    addTearDown(fonts.dispose);
+    final controller = CoreSettingsController()
+      ..settings = const CoreSettings()
+      ..loaded = true;
+    addTearDown(controller.dispose);
+    await _pumpAtWindow(
+      tester,
+      const Size(600, 800),
+      fonts: fonts,
+      controller: controller,
+    );
+    expect(tester.takeException(), isNull);
+    expect(find.text('Sync'), findsWidgets);
+    await tester.tap(find.text('Sync').first);
+    await tester.pumpAndSettle();
+    expect(find.text('WebDAV sync'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('WebDAV sync settings save through the core callback', (
     tester,
   ) async {

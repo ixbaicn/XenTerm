@@ -1,3 +1,5 @@
+import 'package:flutter/gestures.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart';
 import 'package:xenterm_app/bridge/native_bridge.dart';
@@ -6,10 +8,21 @@ import 'package:xenterm_app/screens/terminal/sftp_view.dart';
 import 'package:xenterm_app/terminal/core_settings.dart';
 import 'package:xenterm_app/theme/app_theme.dart';
 
-Widget _app(Widget child) => ShadcnApp(
-  theme: ThemeData(colorScheme: xtDarkScheme()),
-  home: Scaffold(child: SizedBox(width: 1000, height: 700, child: child)),
-);
+Widget _app(Widget child, {double width = 1000, double height = 700}) =>
+    ShadcnApp(
+      theme: ThemeData(colorScheme: xtDarkScheme()),
+      home: Scaffold(
+        child: SizedBox(width: width, height: height, child: child),
+      ),
+    );
+
+/// Gives the test a real window size so the responsive breakpoints can be
+/// exercised; the default 800×600 surface would clamp every layout.
+void _useSurface(WidgetTester tester, {required Size size}) {
+  tester.view.physicalSize = size;
+  tester.view.devicePixelRatio = 1.0;
+  addTearDown(tester.view.reset);
+}
 
 const _snapshot = SftpSnapshot(
   path: '/home/me',
@@ -31,33 +44,88 @@ const _snapshot = SftpSnapshot(
       mode: 420, // 0o644
     ),
   ],
+  tree: [
+    SftpTreeNode(
+      path: '/',
+      name: '/',
+      depth: 0,
+      expanded: true,
+      hasChildren: true,
+    ),
+    SftpTreeNode(
+      path: '/home',
+      name: 'home',
+      depth: 1,
+      expanded: true,
+      hasChildren: true,
+    ),
+  ],
+);
+
+const _host = Host(id: 'sftp-test', label: 'S', address: 'localhost');
+
+const _transferSnapshot = SftpSnapshot(
+  path: '/home/me',
+  entries: [
+    SftpEntry(
+      name: 'notes.txt',
+      path: '/home/me/notes.txt',
+      isDir: false,
+      size: 2048,
+      modified: 1760000000,
+      mode: 420,
+    ),
+  ],
+  transfers: [
+    SftpTransfer(
+      id: 't1',
+      name: 'big.iso',
+      upload: false,
+      transferred: 512,
+      total: 2048,
+      state: 0,
+      message: '',
+    ),
+  ],
 );
 
 void main() {
-  testWidgets('the browser lists a real snapshot and navigates on click', (
-    tester,
-  ) async {
-    String? opened;
-    await tester.pumpWidget(
-      _app(
-        SftpBrowser(
-          snapshot: _snapshot,
-          onOpenDirectory: (path) => opened = path,
+  testWidgets(
+    'the browser lists a snapshot and opens a folder on double click',
+    (tester) async {
+      _useSurface(tester, size: const Size(1400, 800));
+      String? opened;
+      await tester.pumpWidget(
+        _app(
+          SftpBrowser(
+            snapshot: _snapshot,
+            onOpenDirectory: (path) => opened = path,
+          ),
+          width: 1400,
+          height: 800,
         ),
-      ),
-    );
-    await tester.pumpAndSettle();
-    expect(find.text('/home/me'), findsOneWidget);
-    expect(find.text('logs'), findsOneWidget);
-    expect(find.text('notes.txt'), findsOneWidget);
-    expect(find.text('2.0 KB'), findsOneWidget);
-    expect(find.text('rw-r--r--'), findsOneWidget);
-    await tester.tap(find.byKey(const ValueKey('sftp-/home/me/logs')));
-    await tester.pump(const Duration(milliseconds: 350));
-    await tester.tap(find.byKey(const ValueKey('sftp-/home/me/logs')));
-    await tester.pumpAndSettle();
-    expect(opened, '/home/me/logs');
-  });
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('/home/me'), findsOneWidget);
+      expect(find.text('logs'), findsOneWidget);
+      expect(find.text('notes.txt'), findsOneWidget);
+      expect(find.text('2.0 KB'), findsOneWidget);
+      expect(find.text('rw-r--r--'), findsOneWidget);
+      final row = find.byKey(const ValueKey('sftp-/home/me/logs'));
+
+      // A single click only selects; the row must not navigate.
+      await tester.tap(row);
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(opened, isNull);
+
+      // A real double click opens the folder.
+      await tester.tap(row);
+      await tester.pump(const Duration(milliseconds: 60));
+      await tester.tap(row);
+      await tester.pumpAndSettle();
+      expect(opened, '/home/me/logs');
+    },
+  );
 
   testWidgets('selection drives download and delete commands', (tester) async {
     SftpEntry? downloaded;
@@ -84,6 +152,28 @@ void main() {
     await tester.tap(find.text('Delete'));
     await tester.pumpAndSettle();
     expect(deleted?.path, '/home/me/notes.txt');
+  });
+
+  testWidgets('double-clicking a file triggers the download callback', (
+    tester,
+  ) async {
+    SftpEntry? downloaded;
+    await tester.pumpWidget(
+      _app(
+        SftpBrowser(
+          snapshot: _snapshot,
+          onDownload: (entry) => downloaded = entry,
+          onOpenDirectory: (_) {},
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final row = find.byKey(const ValueKey('sftp-/home/me/notes.txt'));
+    await tester.tap(row);
+    await tester.pump(const Duration(milliseconds: 60));
+    await tester.tap(row);
+    await tester.pumpAndSettle();
+    expect(downloaded?.path, '/home/me/notes.txt');
   });
 
   testWidgets('new folder creates through the callback', (tester) async {
@@ -158,6 +248,248 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(find.text('Permission denied'), findsOneWidget);
+  });
+
+  testWidgets('a 600 px window is overflow-free with a working folder drawer', (
+    tester,
+  ) async {
+    _useSurface(tester, size: const Size(600, 800));
+    final session = _DownloadFakeSession();
+    await tester.pumpWidget(
+      _app(
+        SftpView(host: _host, sessionStarter: () => session),
+        width: 600,
+        height: 800,
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(tester.takeException(), isNull);
+
+    // The toolbar is iconified but present, and the file list is compact: no
+    // table header, just name + size subtitle.
+    expect(find.byKey(const ValueKey('sftp-tree-toggle')), findsOneWidget);
+    expect(find.text('notes.txt'), findsOneWidget);
+    expect(find.text('2.0 KB'), findsOneWidget);
+    expect(find.text('Modified'), findsNothing);
+
+    // The tree starts hidden and is toggled through the toolbar button.
+    expect(find.byKey(const ValueKey('sftp-tree-drawer')), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('sftp-tree-toggle')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('sftp-tree-drawer')), findsOneWidget);
+    expect(find.text('home'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('sftp-tree-close')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('sftp-tree-drawer')), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('720-1024 keeps the tree as a drawer and only the Size column', (
+    tester,
+  ) async {
+    _useSurface(tester, size: const Size(900, 800));
+    final session = _DownloadFakeSession();
+    await tester.pumpWidget(
+      _app(
+        SftpView(host: _host, sessionStarter: () => session),
+        width: 900,
+        height: 800,
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(tester.takeException(), isNull);
+
+    // Tree hidden by default, file list full width, medium band shows Size only.
+    expect(find.text('home'), findsNothing);
+    expect(find.byKey(const ValueKey('sftp-tree-drawer')), findsNothing);
+    expect(find.text('Size'), findsOneWidget);
+    expect(find.text('Modified'), findsNothing);
+    expect(find.text('Mode'), findsNothing);
+
+    await tester.tap(find.byKey(const ValueKey('sftp-tree-toggle')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('sftp-tree-drawer')), findsOneWidget);
+    expect(find.text('home'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+    'from 1024 up the tree sits beside the list, Mode waits for wide',
+    (tester) async {
+      _useSurface(tester, size: const Size(1200, 800));
+      final session = _DownloadFakeSession();
+      await tester.pumpWidget(
+        _app(
+          SftpView(host: _host, sessionStarter: () => session),
+          width: 1200,
+          height: 800,
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(tester.takeException(), isNull);
+
+      expect(find.text('home'), findsOneWidget);
+      expect(find.byKey(const ValueKey('sftp-tree-drawer')), findsNothing);
+      expect(find.text('Modified'), findsOneWidget);
+      expect(find.text('Mode'), findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('wide windows add the Mode column', (tester) async {
+    _useSurface(tester, size: const Size(1440, 800));
+    final session = _DownloadFakeSession();
+    await tester.pumpWidget(
+      _app(
+        SftpView(host: _host, sessionStarter: () => session),
+        width: 1440,
+        height: 800,
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(tester.takeException(), isNull);
+
+    expect(find.text('home'), findsOneWidget);
+    expect(find.text('Size'), findsOneWidget);
+    expect(find.text('Modified'), findsOneWidget);
+    expect(find.text('Mode'), findsOneWidget);
+    expect(find.text('rw-r--r--'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('the transfer strip is collapsible on a narrow window', (
+    tester,
+  ) async {
+    _useSurface(tester, size: const Size(600, 800));
+    final session = _DownloadFakeSession(current: _transferSnapshot);
+    await tester.pumpWidget(
+      _app(
+        SftpView(host: _host, sessionStarter: () => session),
+        width: 600,
+        height: 800,
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(tester.takeException(), isNull);
+    expect(find.byKey(const ValueKey('sftp-transfer-strip')), findsOneWidget);
+    // Compact strips start collapsed: summary only, no progress bar.
+    expect(find.textContaining('big.iso'), findsOneWidget);
+    expect(find.byType(LinearProgressIndicator), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('sftp-transfer-toggle')));
+    await tester.pumpAndSettle();
+    expect(find.byType(LinearProgressIndicator), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('right-clicking a file row offers Download and Copy path', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      _app(
+        SftpBrowser(
+          snapshot: _snapshot,
+          onOpenDirectory: (_) {},
+          onDownload: (_) {},
+          onDelete: (_) {},
+          onRefresh: () {},
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.byKey(const ValueKey('sftp-/home/me/notes.txt')),
+      buttons: kSecondaryMouseButton,
+      kind: PointerDeviceKind.mouse,
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Download'), findsOneWidget);
+    expect(find.text('Copy path'), findsOneWidget);
+    expect(find.text('Open'), findsOneWidget);
+    expect(find.text('Delete'), findsOneWidget);
+  });
+
+  testWidgets('a directory context menu is navigation-only', (tester) async {
+    await tester.pumpWidget(
+      _app(
+        SftpBrowser(
+          snapshot: _snapshot,
+          onOpenDirectory: (_) {},
+          onDownload: (_) {},
+          onDelete: (_) {},
+          onRefresh: () {},
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.byKey(const ValueKey('sftp-/home/me/logs')),
+      buttons: kSecondaryMouseButton,
+      kind: PointerDeviceKind.mouse,
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Open'), findsOneWidget);
+    expect(find.text('Copy path'), findsOneWidget);
+    expect(find.text('Refresh'), findsOneWidget);
+    expect(find.text('Download'), findsNothing);
+  });
+
+  testWidgets(
+    'right-clicking the empty list background offers folder actions',
+    (tester) async {
+      await tester.pumpWidget(
+        _app(
+          SftpBrowser(
+            snapshot: _snapshot,
+            onOpenDirectory: (_) {},
+            onCreateFolder: (_) {},
+            onUpload: () {},
+            onRefresh: () {},
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      // Two 34 px rows sit at the top of the list; this point is empty space.
+      await tester.tapAt(
+        const Offset(400, 400),
+        buttons: kSecondaryMouseButton,
+        kind: PointerDeviceKind.mouse,
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('New folder'), findsOneWidget);
+      expect(find.text('Upload'), findsOneWidget);
+      expect(find.text('Refresh'), findsOneWidget);
+    },
+  );
+
+  testWidgets('F5 refreshes and Delete opens the inline confirmation', (
+    tester,
+  ) async {
+    var refreshed = 0;
+    SftpEntry? deleted;
+    await tester.pumpWidget(
+      _app(
+        SftpBrowser(
+          snapshot: _snapshot,
+          onOpenDirectory: (_) {},
+          onDownload: (_) {},
+          onDelete: (entry) => deleted = entry,
+          onRefresh: () => refreshed++,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.f5);
+    await tester.pump();
+    expect(refreshed, 1);
+
+    await tester.tap(find.byKey(const ValueKey('sftp-/home/me/notes.txt')));
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.sendKeyEvent(LogicalKeyboardKey.delete);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('sftp-delete-confirm')), findsOneWidget);
+    await tester.tap(find.text('Delete'));
+    await tester.pumpAndSettle();
+    expect(deleted?.path, '/home/me/notes.txt');
   });
 
   testWidgets('Always ask opens the picker even when a folder is configured', (
@@ -235,19 +567,21 @@ void main() {
     expect(pickerCalls, 0);
     expect(session.downloads, ['/configured/downloads']);
   });
-
 }
 
-/// Minimal fake SFTP session so the view's download-directory decision can be
-/// exercised without the native bridge.
+/// Minimal fake SFTP session so the view's download-directory decision and the
+/// responsive shell can be exercised without the native bridge.
 class _DownloadFakeSession implements SftpSession {
+  _DownloadFakeSession({this.current = _snapshot});
+
+  final SftpSnapshot current;
   final List<String> downloads = [];
 
   @override
   int get version => 1;
 
   @override
-  SftpSnapshot? snapshot() => _snapshot;
+  SftpSnapshot? snapshot() => current;
 
   @override
   bool list(String path) => true;

@@ -21,6 +21,21 @@ const _hosts = <Host>[
 ];
 
 void main() {
+  // The drawer is a side split only on a wide window; the perf assertions
+  // below are about that split layout.
+  final binding = TestWidgetsFlutterBinding.ensureInitialized();
+  setUp(() {
+    binding.platformDispatcher.implicitView!.physicalSize = const Size(
+      1400,
+      900,
+    );
+    binding.platformDispatcher.implicitView!.devicePixelRatio = 1.0;
+  });
+  tearDown(() {
+    binding.platformDispatcher.implicitView!.resetPhysicalSize();
+    binding.platformDispatcher.implicitView!.resetDevicePixelRatio();
+  });
+
   testWidgets('the details panel splits beside the grid and resizes', (
     tester,
   ) async {
