@@ -108,10 +108,18 @@ to be installed separately.
 ### Windows
 
 - **MSI installer** (recommended) — `xenterm-<version>-windows-x86_64.msi`. It is a
-  per-machine install under `Program Files`, with Start-menu and desktop shortcuts,
-  an entry in *Apps & features*, an in-place upgrade path, and silent-install support
-  (`msiexec /i <msi> /qn`). Because the program files are read-only, the profile
-  lives in `%APPDATA%`.
+  per-machine install into the system-declared `Program Files` folder (no hardcoded
+  drive or path); the Start-menu shortcut, desktop shortcut and system `PATH` entry
+  are optional features, all selected by default and deselectable in the installer's
+  feature tree.
+- The install directory is recorded in `HKLM\SOFTWARE\XenTerm`, so upgrades and
+  Change/Repair in *Apps & features* reuse a custom directory and the previous
+  feature choices. Uninstall removes only the files, shortcuts and PATH entry the
+  installer wrote and keeps user data under `%APPDATA%`.
+- Silent install, upgrade and uninstall: `msiexec /i <msi> /qn` (upgrading means
+  running it against the newer MSI) and `msiexec /x <msi> /qn`; add
+  `INSTALLFOLDER="D:\XenTerm"` for a custom directory or `ADDLOCAL`/`REMOVE` to
+  choose features. See [docs/release.md](docs/release.md) for every switch.
 - **Portable zip** — `xenterm-<version>-windows-x86_64-desktop.zip`. Unzip it
   anywhere and run `xenterm.exe`. When the folder is writable, the app keeps its
   configuration in a `config/` folder next to the executable, which makes the zip
