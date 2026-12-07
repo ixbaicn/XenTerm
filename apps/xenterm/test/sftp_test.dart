@@ -1,7 +1,9 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart';
 import 'package:xenterm_app/bridge/native_bridge.dart';
+import 'package:xenterm_app/data/hosts.dart';
 import 'package:xenterm_app/screens/terminal/sftp_view.dart';
+import 'package:xenterm_app/terminal/core_settings.dart';
 import 'package:xenterm_app/theme/app_theme.dart';
 
 Widget _app(Widget child) => ShadcnApp(
@@ -157,4 +159,125 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Permission denied'), findsOneWidget);
   });
+
+  testWidgets('Always ask opens the picker even when a folder is configured', (
+    tester,
+  ) async {
+    var pickerCalls = 0;
+    final controller = CoreSettingsController()
+      ..settings = const CoreSettings(
+        downloadDir: '/configured/downloads',
+        downloadAlwaysAsk: true,
+      )
+      ..loaded = true;
+    addTearDown(controller.dispose);
+    final session = _DownloadFakeSession();
+    await tester.pumpWidget(
+      _app(
+        SftpView(
+          host: const Host(
+            id: 'sftp-dir-test',
+            label: 'S',
+            address: 'localhost',
+          ),
+          settings: controller,
+          sessionStarter: () => session,
+          pickDownloadDirectory: () async {
+            pickerCalls++;
+            return '/picked';
+          },
+        ),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 350));
+    await tester.tap(find.byKey(const ValueKey('sftp-/home/me/notes.txt')));
+    await tester.pump(const Duration(milliseconds: 350));
+    await tester.tap(find.byIcon(LucideIcons.download));
+    await tester.pumpAndSettle();
+    expect(pickerCalls, 1);
+    expect(session.downloads, ['/picked']);
+  });
+
+  testWidgets('a configured folder is used directly when Always ask is off', (
+    tester,
+  ) async {
+    var pickerCalls = 0;
+    final controller = CoreSettingsController()
+      ..settings = const CoreSettings(
+        downloadDir: '/configured/downloads',
+        downloadAlwaysAsk: false,
+      )
+      ..loaded = true;
+    addTearDown(controller.dispose);
+    final session = _DownloadFakeSession();
+    await tester.pumpWidget(
+      _app(
+        SftpView(
+          host: const Host(
+            id: 'sftp-dir-test',
+            label: 'S',
+            address: 'localhost',
+          ),
+          settings: controller,
+          sessionStarter: () => session,
+          pickDownloadDirectory: () async {
+            pickerCalls++;
+            return '/picked';
+          },
+        ),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 350));
+    await tester.tap(find.byKey(const ValueKey('sftp-/home/me/notes.txt')));
+    await tester.pump(const Duration(milliseconds: 350));
+    await tester.tap(find.byIcon(LucideIcons.download));
+    await tester.pumpAndSettle();
+    expect(pickerCalls, 0);
+    expect(session.downloads, ['/configured/downloads']);
+  });
+
+}
+
+/// Minimal fake SFTP session so the view's download-directory decision can be
+/// exercised without the native bridge.
+class _DownloadFakeSession implements SftpSession {
+  final List<String> downloads = [];
+
+  @override
+  int get version => 1;
+
+  @override
+  SftpSnapshot? snapshot() => _snapshot;
+
+  @override
+  bool list(String path) => true;
+  @override
+  bool refresh() => true;
+  @override
+  bool toggleTree(String path) => true;
+
+  @override
+  bool download(String remote, String localDir) {
+    downloads.add(localDir);
+    return true;
+  }
+
+  @override
+  bool upload(String local) => true;
+  @override
+  bool createFolder(String name) => true;
+  @override
+  bool delete(String path) => true;
+
+  @override
+  bool answerPrompt(
+    int promptId, {
+    required bool accept,
+    String? username,
+    String? password,
+    String? text,
+  }) => true;
+
+  @override
+  void close() {}
 }

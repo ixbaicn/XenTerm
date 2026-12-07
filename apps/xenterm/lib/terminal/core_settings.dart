@@ -64,6 +64,27 @@ class CoreSettingsController extends ChangeNotifier {
       sftpFollowCd:
           values['sftp_follow_cd'] as bool? ?? current.sftpFollowCd,
       downloadDir: values['download_dir'] as String? ?? current.downloadDir,
+      mouseTracking:
+          values['mouse_tracking'] as bool? ?? current.mouseTracking,
+      downloadAlwaysAsk:
+          values['download_always_ask'] as bool? ?? current.downloadAlwaysAsk,
+      mcpEnabled: values['mcp_enabled'] as bool? ?? current.mcpEnabled,
+      mcpAccessMode:
+          values['mcp_access_mode'] as String? ?? current.mcpAccessMode,
+      mcpUseSavedCredentials:
+          values['mcp_use_saved_credentials'] as bool? ??
+              current.mcpUseSavedCredentials,
+      mcpAllowCommands:
+          values['mcp_allow_commands'] as bool? ?? current.mcpAllowCommands,
+      mcpAllowFileTransfers:
+          values['mcp_allow_file_transfers'] as bool? ??
+              current.mcpAllowFileTransfers,
+      mcpExecutionLogEnabled:
+          values['mcp_execution_log_enabled'] as bool? ??
+              current.mcpExecutionLogEnabled,
+      mcpExecutionLogRetentionDays:
+          (values['mcp_execution_log_retention_days'] as num?)?.toInt() ??
+              current.mcpExecutionLogRetentionDays,
     );
   }
 }

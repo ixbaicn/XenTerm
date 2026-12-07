@@ -85,10 +85,67 @@ pub(crate) fn encode_mouse_event(
             let final_byte = if release { b'm' } else { b'M' };
             format!("\x1b[<{btn};{c};{r}{}", final_byte as char).into_bytes()
         }
+        crate::terminal::MouseProtocolEncoding::Utf8 => {
+            // 1005: coordinates above 95 are UTF-8 encoded code points.
+            let cb = btn as u16 + if release { 3 } else { 0 } + 32;
+            let mut bytes = vec![0x1b, b'[', b'M', cb as u8];
+            let mut codepoint = [0u8; 4];
+            for value in [c + 32, r + 32] {
+                let ch = char::from_u32(u32::from(value)).unwrap_or('?');
+                bytes.extend_from_slice(ch.encode_utf8(&mut codepoint).as_bytes());
+            }
+            bytes
+        }
         _ => {
             let cb = btn as u16 + if release { 3 } else { 0 } + 32;
             vec![0x1b, b'[', b'M', cb as u8, (c + 32) as u8, (r + 32) as u8]
         }
+    }
+}
+
+/// The pointer gestures the terminal view can report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MouseEventKind {
+    Press,
+    Release,
+    Move,
+    WheelUp,
+    WheelDown,
+}
+
+/// Translate a pointer gesture into the xterm button code and release flag the
+/// remote application's mouse mode accepts.
+///
+/// `button` is 0/1/2 for left/middle/right; `-1` means "no button" (a bare
+/// motion report for 1003 mode). Modes: 9 (press only), 1000 (press/release),
+/// 1002 (press/release + drag), 1003 (all motion).
+pub(crate) fn mouse_report(
+    mode: crate::terminal::MouseProtocolMode,
+    kind: MouseEventKind,
+    button: i32,
+) -> Option<(u8, bool)> {
+    use crate::terminal::MouseProtocolMode;
+    if mode == MouseProtocolMode::None {
+        return None;
+    }
+    let button = u8::try_from(button).ok().filter(|value| *value <= 2);
+    match kind {
+        MouseEventKind::Press => Some((button?, false)),
+        MouseEventKind::Release => match mode {
+            // X10 (mode 9) reports presses only; a release frame would be
+            // interpreted as a new press by the application.
+            MouseProtocolMode::Press => None,
+            _ => Some((button?, true)),
+        },
+        MouseEventKind::Move => match mode {
+            MouseProtocolMode::ButtonMotion => Some((button? + 32, false)),
+            MouseProtocolMode::AnyMotion => {
+                Some((button.map(|value| value + 32).unwrap_or(32), false))
+            }
+            _ => None,
+        },
+        MouseEventKind::WheelUp => Some((64, false)),
+        MouseEventKind::WheelDown => Some((65, false)),
     }
 }
 
@@ -549,5 +606,106 @@ mod insert_encoding_tests {
         assert_eq!(key_to_pty_bytes("c", true, false, false), b"\x03");
         assert_eq!(key_to_pty_bytes("x", false, true, false), b"\x1bx");
         assert_eq!(key_to_pty_bytes("\u{F700}", false, false, true), b"\x1bOA");
+    }
+}
+
+#[cfg(test)]
+mod mouse_report_tests {
+    use super::*;
+    use crate::terminal::MouseProtocolMode;
+    use MouseEventKind::*;
+
+    #[test]
+    fn x10_reports_presses_only() {
+        assert_eq!(
+            mouse_report(MouseProtocolMode::Press, Press, 0),
+            Some((0, false))
+        );
+        assert_eq!(mouse_report(MouseProtocolMode::Press, Release, 0), None);
+        assert_eq!(mouse_report(MouseProtocolMode::Press, Move, 0), None);
+    }
+
+    #[test]
+    fn click_mode_reports_press_and_release_but_not_motion() {
+        assert_eq!(
+            mouse_report(MouseProtocolMode::PressRelease, Press, 2),
+            Some((2, false))
+        );
+        assert_eq!(
+            mouse_report(MouseProtocolMode::PressRelease, Release, 2),
+            Some((2, true))
+        );
+        assert_eq!(mouse_report(MouseProtocolMode::PressRelease, Move, 0), None);
+    }
+
+    #[test]
+    fn drag_mode_reports_motion_only_while_a_button_is_held() {
+        assert_eq!(
+            mouse_report(MouseProtocolMode::ButtonMotion, Move, 1),
+            Some((33, false))
+        );
+        assert_eq!(
+            mouse_report(MouseProtocolMode::ButtonMotion, Move, -1),
+            None
+        );
+    }
+
+    #[test]
+    fn any_motion_mode_reports_bare_motion() {
+        assert_eq!(
+            mouse_report(MouseProtocolMode::AnyMotion, Move, 0),
+            Some((32, false))
+        );
+        assert_eq!(
+            mouse_report(MouseProtocolMode::AnyMotion, Move, -1),
+            Some((32, false))
+        );
+    }
+
+    #[test]
+    fn wheel_events_use_the_xterm_button_codes() {
+        for mode in [
+            MouseProtocolMode::Press,
+            MouseProtocolMode::PressRelease,
+            MouseProtocolMode::ButtonMotion,
+            MouseProtocolMode::AnyMotion,
+        ] {
+            assert_eq!(mouse_report(mode, WheelUp, -1), Some((64, false)));
+            assert_eq!(mouse_report(mode, WheelDown, -1), Some((65, false)));
+        }
+        assert_eq!(mouse_report(MouseProtocolMode::None, WheelUp, -1), None);
+    }
+
+    #[test]
+    fn invalid_buttons_are_ignored() {
+        assert_eq!(
+            mouse_report(MouseProtocolMode::PressRelease, Press, -1),
+            None
+        );
+        assert_eq!(
+            mouse_report(MouseProtocolMode::PressRelease, Press, 7),
+            None
+        );
+    }
+
+    #[test]
+    fn utf8_encoding_keeps_wide_coordinates_addressable() {
+        // UTF-8 (1005) encodes coordinates above 95 as multi-byte code points,
+        // unlike the legacy single-byte encoding which clamps at 223.
+        let bytes = encode_mouse_event(
+            0,
+            false,
+            120,
+            1,
+            200,
+            50,
+            crate::terminal::MouseProtocolEncoding::Utf8,
+        );
+        assert_eq!(bytes[..4], [0x1b, b'[', b'M', 32]);
+        let text = std::str::from_utf8(&bytes[4..]).expect("utf-8 coordinates");
+        let mut chars = text.chars();
+        assert_eq!(chars.next(), char::from_u32(120 + 1 + 32));
+        assert_eq!(chars.next(), char::from_u32(1 + 1 + 32));
+        assert_eq!(chars.next(), None);
     }
 }

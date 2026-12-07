@@ -130,7 +130,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
   }
 
-  static const _tabs = ['Terminal', 'SFTP', 'Logs', 'Shortcuts', 'About'];
+  static const _tabs = [
+    'Terminal',
+    'SFTP',
+    'Logs',
+    'MCP',
+    'Shortcuts',
+    'About',
+  ];
 
   int _tab = 0;
   String? _saveError;
@@ -461,7 +468,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
     0 => _terminalTab(),
     1 => _sftpTab(),
     2 => _logsTab(),
-    3 => _shortcutsTab(),
+    3 => _mcpTab(),
+    4 => _shortcutsTab(),
     _ => _aboutTab(),
   };
 
@@ -535,6 +543,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
             label: 'Use a bold face for terminal text',
             value: core.bold,
             onChanged: (value) => _save({'bold': value}),
+          ),
+          XtSwitchRow(
+            key: const ValueKey('setting-mouse-tracking'),
+            label: 'Forward mouse events to terminal applications',
+            description:
+                'Send clicks, drags and wheel scrolls to applications that ask '
+                'for mouse reporting (htop, mc, …). Off keeps every pointer '
+                'event in the desktop UI.',
+            value: core.mouseTracking,
+            onChanged: (value) => _save({'mouse_tracking': value}),
           ),
         ],
       ),
@@ -639,13 +657,133 @@ class _SettingsScreenState extends State<SettingsScreen> {
             label: 'Clear download folder',
             onTap: () => _save({'download_dir': ''}),
           ),
+        XtSwitchRow(
+          key: const ValueKey('setting-download-always-ask'),
+          label: 'Always ask where to save downloads',
+          description:
+              'Ignore the configured folder and open the picker for every '
+              'download.',
+          value: _core.downloadAlwaysAsk,
+          onChanged: (value) => _save({'download_always_ask': value}),
+        ),
         const _SettingsText(
           'Downloaded files are written to this folder; the picker appears when '
-          'no folder is set.',
+          'no folder is set or "Always ask" is on.',
         ),
       ],
     ),
   ];
+
+  /// MCP service settings. These feed the same profile the stdio/HTTP MCP
+  /// service reads (`xenterm mcp serve`); the desktop app itself never starts
+  /// a listener, so this page only grants/withdraws permissions.
+  List<Widget> _mcpTab() {
+    final core = _core;
+    final full = core.mcpAccessMode == 'full';
+    return [
+      _SectionCard(
+        title: 'MCP server',
+        children: [
+          XtSwitchRow(
+            key: const ValueKey('setting-mcp-enabled'),
+            label: 'Enable MCP server',
+            description:
+                'Allow the stdio/HTTP MCP service (xenterm mcp serve) to use '
+                'this profile. Off by default.',
+            value: core.mcpEnabled,
+            onChanged: (value) => _save({'mcp_enabled': value}),
+          ),
+          XtSelectRow<String>(
+            key: const ValueKey('setting-mcp-access-mode'),
+            label: 'Access mode',
+            value: full ? 'Full access' : 'Restricted',
+            options: const {
+              'Restricted': 'Restricted',
+              'Full access': 'Full access',
+            },
+            onChanged: (value) => _save({
+              'mcp_access_mode': value == 'Full access' ? 'full' : 'restricted',
+            }),
+          ),
+          const _SettingsText(
+            'Full access grants every permission below. The desktop app does '
+            'not start an MCP server; these settings apply to the service '
+            'started with "xenterm mcp serve".',
+          ),
+        ],
+      ),
+      _SectionCard(
+        title: 'Permissions',
+        children: [
+          XtSwitchRow(
+            key: const ValueKey('setting-mcp-credentials'),
+            label: 'Use saved credentials',
+            description:
+                'Let MCP tools use passwords and keys already stored by '
+                'XenTerm. Secrets are never returned to clients.',
+            value: full || core.mcpUseSavedCredentials,
+            onChanged: full
+                ? null
+                : (value) => _save({'mcp_use_saved_credentials': value}),
+          ),
+          XtSwitchRow(
+            key: const ValueKey('setting-mcp-commands'),
+            label: 'Run commands on saved sessions',
+            description:
+                'Allow non-interactive commands on saved SSH sessions under '
+                'each session account.',
+            value: full || core.mcpAllowCommands,
+            onChanged: full
+                ? null
+                : (value) => _save({'mcp_allow_commands': value}),
+          ),
+          XtSwitchRow(
+            key: const ValueKey('setting-mcp-transfers'),
+            label: 'Transfer files',
+            description:
+                'Allow uploading local files and downloading remote files '
+                'through MCP.',
+            value: full || core.mcpAllowFileTransfers,
+            onChanged: full
+                ? null
+                : (value) => _save({'mcp_allow_file_transfers': value}),
+          ),
+          const _SettingsText(
+            'Every permission is independent and off by default; enabling one '
+            'never grants another. Use the CLI permission mode for unattended '
+            'automation.',
+          ),
+        ],
+      ),
+      _SectionCard(
+        title: 'Execution history',
+        children: [
+          XtSwitchRow(
+            key: const ValueKey('setting-mcp-execution-log'),
+            label: 'Record command and file operations',
+            description:
+                'Personal history of CLI/MCP operations. Off by default; '
+                'enabling history never grants access, and command output is '
+                'not stored.',
+            value: core.mcpExecutionLogEnabled,
+            onChanged: (value) =>
+                _save({'mcp_execution_log_enabled': value}),
+          ),
+          if (core.mcpExecutionLogEnabled)
+            _StepperRow(
+              label: 'Retention (days)',
+              keyPrefix: 'mcp-retention',
+              value: core.mcpExecutionLogRetentionDays.toDouble(),
+              onChanged: (value) => _save({
+                'mcp_execution_log_retention_days': value.round(),
+              }),
+              min: 1,
+              max: 365,
+            ),
+        ],
+      ),
+    ];
+  }
 
   List<Widget> _logsTab() => [
     _SectionCard(

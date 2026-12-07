@@ -146,6 +146,16 @@ void main() {
     await tester.pumpAndSettle();
     expect(saved.last['cursor_style'], 'bar');
 
+    final mouseSwitch = find.descendant(
+      of: find.byKey(const ValueKey('setting-mouse-tracking')),
+      matching: find.byType(XtSwitch),
+    );
+    await tester.ensureVisible(mouseSwitch);
+    await tester.pumpAndSettle();
+    await tester.tap(mouseSwitch);
+    await tester.pumpAndSettle();
+    expect(saved.last['mouse_tracking'], false);
+
     await tester.tap(find.text('Logs'));
     await tester.pumpAndSettle();
     expect(find.text('Session logs'), findsOneWidget);
@@ -156,6 +166,84 @@ void main() {
     await tester.pumpAndSettle();
     expect(saved.last['session_logs'], true);
     expect(find.textContaining('app data folder'), findsOneWidget);
+  });
+
+  testWidgets('MCP permissions save through the core callback', (
+    tester,
+  ) async {
+    SharedPreferences.setMockInitialValues({});
+    final fonts = AppFonts();
+    addTearDown(fonts.dispose);
+    final controller = CoreSettingsController()
+      ..settings = const CoreSettings()
+      ..loaded = true;
+    addTearDown(controller.dispose);
+    final saved = <Map<String, dynamic>>[];
+    await tester.pumpWidget(
+      _app(
+        SettingsScreen(
+          lightTheme: false,
+          onThemeChanged: (_) {},
+          fonts: fonts,
+          settings: controller,
+          saveSettings: (values) async {
+            saved.add(values);
+            return null;
+          },
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('MCP').last);
+    await tester.pumpAndSettle();
+    expect(find.text('MCP server'), findsOneWidget);
+
+    final enableRow = tester.getRect(
+      find.byKey(const ValueKey('setting-mcp-enabled')),
+    );
+    await tester.tapAt(Offset(enableRow.right - 20, enableRow.center.dy));
+    await tester.pumpAndSettle();
+    expect(saved.last['mcp_enabled'], true);
+
+    await tester.tap(find.text('Restricted'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Full access'));
+    await tester.pumpAndSettle();
+    expect(saved.last['mcp_access_mode'], 'full');
+
+    // A profile already in Full mode shows every capability as granted and
+    // leaves the individual gates read-only: tapping one must not rewrite the
+    // stored restricted preferences.
+    final fullController = CoreSettingsController()
+      ..settings = const CoreSettings(mcpEnabled: true, mcpAccessMode: 'full')
+      ..loaded = true;
+    addTearDown(fullController.dispose);
+    final fullSaved = <Map<String, dynamic>>[];
+    await tester.pumpWidget(
+      _app(
+        SettingsScreen(
+          lightTheme: false,
+          onThemeChanged: (_) {},
+          fonts: fonts,
+          settings: fullController,
+          saveSettings: (values) async {
+            fullSaved.add(values);
+            return null;
+          },
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('MCP').last);
+    await tester.pumpAndSettle();
+    final commandRow = tester.getRect(
+      find.byKey(const ValueKey('setting-mcp-commands')),
+    );
+    await tester.tapAt(Offset(commandRow.right - 20, commandRow.center.dy));
+    await tester.pumpAndSettle();
+    expect(fullSaved, isEmpty,
+        reason: 'Full access must not silently rewrite the stored gates');
   });
 
   testWidgets('every tab fits the default 1280×720 window', (tester) async {
@@ -173,11 +261,21 @@ void main() {
       controller: controller,
     );
 
-    const tabs = ['Terminal', 'SFTP', 'Logs', 'Shortcuts'];
+    const tabs = ['Terminal', 'SFTP', 'Logs', 'MCP', 'Shortcuts'];
     const keysPerTab = <String, List<String>>{
-      'Terminal': ['setting-padding', 'setting-bold', 'terminal-minus'],
-      'SFTP': ['setting-sftp-follow'],
+      'Terminal': [
+        'setting-padding',
+        'setting-bold',
+        'setting-mouse-tracking',
+        'terminal-minus',
+      ],
+      'SFTP': ['setting-sftp-follow', 'setting-download-always-ask'],
       'Logs': ['setting-session-logs'],
+      'MCP': [
+        'setting-mcp-enabled',
+        'setting-mcp-access-mode',
+        'setting-mcp-credentials',
+      ],
       'Shortcuts': [],
     };
     for (final tab in tabs) {

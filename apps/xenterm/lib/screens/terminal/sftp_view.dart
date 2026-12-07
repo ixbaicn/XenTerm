@@ -309,8 +309,13 @@ class _SftpViewState extends State<SftpView> with WidgetsBindingObserver {
   }
 
   Future<String?> _downloadDirectory() async {
-    final configured = widget.settings?.settings.downloadDir ?? '';
-    if (configured.isNotEmpty) return configured;
+    final core = widget.settings?.settings;
+    final configured = core?.downloadDir ?? '';
+    // "Always ask" wins over the configured folder; without it a configured
+    // folder is used directly (the documented "fixed in settings" behaviour).
+    if (core?.downloadAlwaysAsk != true && configured.isNotEmpty) {
+      return configured;
+    }
     final picker = widget.pickDownloadDirectory ?? getDirectoryPath;
     return picker();
   }

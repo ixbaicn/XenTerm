@@ -21,7 +21,10 @@ use crate::session::protocol::{
     CredentialReply, CredentialResponder, HostKeyResponder, MfaResponder, ResourceMonitorState,
     RuntimeTunnelInfo, SessionEvent, SessionHandle,
 };
-use crate::terminal::{push_json_string, TerminalEngine};
+use crate::terminal::{
+    encode_mouse_event, mouse_report, push_json_string, MouseEventKind, MouseProtocolMode,
+    TerminalEngine,
+};
 use serde_json::{json, Value};
 
 /// One pending blocking prompt (host key / credentials / MFA), answered by the
@@ -515,6 +518,7 @@ impl TerminalSession {
             cursor_hidden,
             application_cursor,
             alternate,
+            mouse_tracking,
             rows_json,
         ) = {
             let engine = match self.engine.lock() {
@@ -531,6 +535,7 @@ impl TerminalSession {
                 engine.cursor_hidden(),
                 engine.application_cursor(),
                 engine.alternate_screen(),
+                engine.mouse_protocol_mode() != MouseProtocolMode::None,
                 engine.snapshot_rows_json(),
             )
         };
@@ -565,7 +570,8 @@ impl TerminalSession {
              \"cursor\":[{cursor_row},{cursor_col}],\
              \"cursorHidden\":{cursor_hidden},\
              \"applicationCursor\":{application_cursor},\
-             \"alternate\":{alternate}"
+             \"alternate\":{alternate},\
+             \"mouseTracking\":{mouse_tracking}"
         ));
         out.push_str(",\"status\":");
         push_json_string(&mut out, &status);
@@ -616,6 +622,31 @@ impl TerminalSession {
 
     pub fn send_input(&self, bytes: &[u8]) {
         self.handle.send_raw(bytes.to_vec());
+    }
+
+    /// Forward one pointer gesture to the remote application.
+    ///
+    /// The core owns the xterm mouse encoding (X10 / SGR / UTF-8) and the
+    /// per-mode filtering, so the frontend only says what the user did in grid
+    /// cells and never has to track 1000/1002/1003 state itself. Returns false
+    /// when the remote application is not tracking the mouse or the mode does
+    /// not report that gesture; the caller then leaves the event alone.
+    pub fn send_mouse(&self, kind: MouseEventKind, button: i32, col: i32, row: i32) -> bool {
+        let bytes = {
+            let engine = match self.engine.lock() {
+                Ok(engine) => engine,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let mode = engine.mouse_protocol_mode();
+            let Some((encoded_button, release)) = mouse_report(mode, kind, button) else {
+                return false;
+            };
+            let (rows, cols) = engine.size();
+            let encoding = engine.mouse_protocol_encoding();
+            encode_mouse_event(encoded_button, release, col, row, cols, rows, encoding)
+        };
+        self.handle.send_raw(bytes);
+        true
     }
 
     pub fn resize(&self, cols: u16, rows: u16) {

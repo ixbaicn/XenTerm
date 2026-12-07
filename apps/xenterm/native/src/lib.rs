@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use xenterm::frontend::TerminalSession;
+use xenterm::terminal::MouseEventKind;
 
 /// The core, initialized exactly once per process (the bridge outlives
 /// individual screens; ConfigStore::load is cheap after the first). The
@@ -733,6 +734,54 @@ pub extern "C" fn xenterm_session_input(handle: u64, bytes: *const u8, len: usiz
     }
 }
 
+/// Forwards one pointer gesture to the session's remote application.
+///
+/// `json` is `{"kind":"press|release|move|wheelUp|wheelDown","button":0..2
+/// (or -1 for bare motion),"col":<grid column>,"row":<grid row>}`. The core
+/// owns the xterm encoding and the per-mode filtering; returns 1 when bytes
+/// were sent and 0 when the application is not tracking the mouse.
+#[no_mangle]
+pub extern "C" fn xenterm_session_mouse(handle: u64, json: *const c_char) -> i32 {
+    let raw = unsafe { take_c(json) };
+    let value: serde_json::Value = match serde_json::from_str(&raw) {
+        Ok(value) => value,
+        Err(_) => return 0,
+    };
+    let kind = match value.get("kind").and_then(|v| v.as_str()) {
+        Some("press") => MouseEventKind::Press,
+        Some("release") => MouseEventKind::Release,
+        Some("move") => MouseEventKind::Move,
+        Some("wheelUp") => MouseEventKind::WheelUp,
+        Some("wheelDown") => MouseEventKind::WheelDown,
+        _ => return 0,
+    };
+    let button = value
+        .get("button")
+        .and_then(|v| v.as_i64())
+        .and_then(|v| i32::try_from(v).ok())
+        .unwrap_or(-1);
+    let col = value
+        .get("col")
+        .and_then(|v| v.as_i64())
+        .and_then(|v| i32::try_from(v).ok())
+        .unwrap_or(0);
+    let row = value
+        .get("row")
+        .and_then(|v| v.as_i64())
+        .and_then(|v| i32::try_from(v).ok())
+        .unwrap_or(0);
+    match session(handle) {
+        Some(session) => {
+            if session.send_mouse(kind, button, col, row) {
+                1
+            } else {
+                0
+            }
+        }
+        None => 0,
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn xenterm_session_resize(handle: u64, cols: u32, rows: u32) -> i32 {
     match session(handle) {
@@ -1380,8 +1429,17 @@ pub extern "C" fn xenterm_settings_json() -> *mut c_char {
             "line_spacing": store.terminal_line_spacing(),
             "padding": store.terminal_padding(),
             "bold": store.terminal_bold(),
+            "mouse_tracking": store.terminal_mouse_tracking(),
             "sftp_follow_cd": store.sftp_follow_cd(),
             "download_dir": store.download_dir(),
+            "download_always_ask": store.download_always_ask(),
+            "mcp_enabled": store.mcp_enabled(),
+            "mcp_access_mode": store.mcp_access_mode().as_str(),
+            "mcp_use_saved_credentials": store.mcp_use_saved_credentials(),
+            "mcp_allow_commands": store.mcp_allow_commands(),
+            "mcp_allow_file_transfers": store.mcp_allow_file_transfers(),
+            "mcp_execution_log_enabled": store.mcp_execution_log_enabled(),
+            "mcp_execution_log_retention_days": store.mcp_execution_log_retention_days(),
         })
         .to_string())
     })();
@@ -1420,6 +1478,49 @@ pub extern "C" fn xenterm_settings_set(json: *const c_char) -> *mut c_char {
         }
         if let Some(dir) = value.get("download_dir").and_then(|v| v.as_str()) {
             store.set_download_dir(dir.to_string());
+        }
+        if let Some(tracking) = value.get("mouse_tracking").and_then(|v| v.as_bool()) {
+            store.set_terminal_mouse_tracking(tracking);
+        }
+        if let Some(ask) = value.get("download_always_ask").and_then(|v| v.as_bool()) {
+            store.set_download_always_ask(ask);
+        }
+        if let Some(enabled) = value.get("mcp_enabled").and_then(|v| v.as_bool()) {
+            store.set_mcp_enabled(enabled);
+        }
+        if let Some(mode) = value
+            .get("mcp_access_mode")
+            .and_then(|v| v.as_str())
+            .and_then(xenterm::config::McpAccessMode::parse)
+        {
+            store.set_mcp_access_mode(mode);
+        }
+        if let Some(enabled) = value
+            .get("mcp_use_saved_credentials")
+            .and_then(|v| v.as_bool())
+        {
+            store.set_mcp_use_saved_credentials(enabled);
+        }
+        if let Some(enabled) = value.get("mcp_allow_commands").and_then(|v| v.as_bool()) {
+            store.set_mcp_allow_commands(enabled);
+        }
+        if let Some(enabled) = value
+            .get("mcp_allow_file_transfers")
+            .and_then(|v| v.as_bool())
+        {
+            store.set_mcp_allow_file_transfers(enabled);
+        }
+        if let Some(enabled) = value
+            .get("mcp_execution_log_enabled")
+            .and_then(|v| v.as_bool())
+        {
+            store.set_mcp_execution_log_enabled(enabled);
+        }
+        if let Some(days) = value
+            .get("mcp_execution_log_retention_days")
+            .and_then(|v| v.as_u64())
+        {
+            store.set_mcp_execution_log_retention_days(days);
         }
         store.save().map_err(|e| format!("save failed: {e}"))?;
         Ok(())

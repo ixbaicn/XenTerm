@@ -50,7 +50,9 @@ crates/xenterm/
    预分配缓冲区（不再为每个单元格构造 `serde_json::Value`），并在拼接元数据之前释放引擎锁，
    避免阻塞喂 PTY 的泵线程。
 3. 键盘输入按 xterm 约定编码后经 `xenterm_session_input` 送入 PTY；缩放同时调整
-   rio-vt 屏幕和传输端（`xenterm_session_resize`）。
+   rio-vt 屏幕和传输端（`xenterm_session_resize`）。远端应用请求鼠标上报时，快照的
+   `mouseTracking` 为真，界面把按下/拖动/释放/滚轮经 `xenterm_session_mouse` 交给核心；
+   X10 / SGR / UTF-8 编码与 1000/1002/1003 模式过滤都在核心内完成（设置 → 终端可关闭转发）。
 4. 主机密钥、账号密码、MFA 等连接期提示通过快照回传，界面作答后调用
    `xenterm_session_answer_prompt` 唤醒被暂停的认证流程。
 5. `xenterm_session_close(handle)` 结束会话并释放缓冲。

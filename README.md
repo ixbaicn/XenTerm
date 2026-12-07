@@ -240,9 +240,9 @@ if a key later changes.
 
 - **Full VT/ANSI emulation** — `htop`, `btop`, `vim`, `tmux` and friends render
   correctly full-screen, over a 100,000-line scrollback.
-- **Mouse tracking (core)** — SGR and X10 mouse reports are forwarded to TUI
-  applications that ask for them, so `htop` and `mc` respond to clicks; the desktop
-  UI does not forward pointer events yet.
+- **Mouse tracking** — when an application asks for mouse reports (xterm
+  1000/1002/1003), clicks, drags and wheel scrolls are forwarded to TUI programs
+  such as `htop` and `mc`; forwarding can be switched off in Settings → Terminal.
 - **DEC line drawing** — the VT100 special-graphics charset, so `dialog` and `mc`
   frames draw correctly even in UTF-8 mode.
 - **Colour emoji (core)** — skin tones, flags and ZWJ sequences render in colour from
@@ -267,7 +267,8 @@ if a key later changes.
 - **ZMODEM (core)** — `sz` on the remote downloads to your download folder and `rz`
   uploads over the existing PTY; the core handles the transfer, the desktop UI does
   not offer the dialogs yet.
-- **Download folder** — configurable in Settings, or ask every time.
+- **Download folder** — configurable in Settings, or enable "Always ask" to pick a
+  folder for every download.
 
 ### Monitoring
 
@@ -357,8 +358,8 @@ file of the same name.
 The MCP server exposes the same sessions over local stdio. MCP is disabled by
 default, and each capability — using saved credentials, running arbitrary SSH
 commands, transferring files — is gated separately; enable only what a given client
-needs. The unattended-access mode can be read or changed with
-`xenterm cli permissions`, and credentials are never returned to the client.
+needs in **Settings → MCP**. The unattended-access mode can also be read or changed
+with `xenterm cli permissions`, and credentials are never returned to the client.
 
 Register the stdio server in your MCP client:
 

@@ -55,6 +55,14 @@ class _FakeTerminalSession implements TerminalSession {
   bool send(List<int> bytes) => true;
 
   @override
+  bool sendMouse({
+    required String kind,
+    int button = -1,
+    required int col,
+    required int row,
+  }) => true;
+
+  @override
   bool resize(int cols, int rows) {
     resizes++;
     return true;

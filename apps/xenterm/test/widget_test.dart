@@ -2,6 +2,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:xenterm_app/data/hosts.dart';
 import 'package:xenterm_app/main.dart';
+import 'package:xenterm_app/screens/settings/settings_screen.dart';
 import 'package:xenterm_app/theme/app_fonts.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -89,6 +90,19 @@ void main() {
     await tester.tap(find.text('Settings'));
     await tester.pumpAndSettle();
     expect(find.text('Terminal settings'), findsOneWidget);
+    // The terminal page scrolls: bring the font card into view before looking
+    // for its rows (the ListView only builds visible children).
+    await tester.scrollUntilVisible(
+      find.text('Font'),
+      240,
+      scrollable: find
+          .descendant(
+            of: find.byType(SettingsScreen),
+            matching: find.byType(Scrollable),
+          )
+          .first,
+    );
+    await tester.pumpAndSettle();
     expect(find.text('Font'), findsWidgets);
     expect(find.text('Text Size'), findsWidgets);
     final plus = find.byKey(const ValueKey('terminal-plus'));

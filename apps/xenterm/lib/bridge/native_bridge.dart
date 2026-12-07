@@ -37,6 +37,8 @@ typedef _InputC = Int32 Function(Uint64, Pointer<Uint8>, UintPtr);
 typedef _Input = int Function(int, Pointer<Uint8>, int);
 typedef _ResizeC = Int32 Function(Uint64, Uint32, Uint32);
 typedef _Resize = int Function(int, int, int);
+typedef _HandleJsonC = Int32 Function(Uint64, Pointer<Utf8>);
+typedef _HandleJson = int Function(int, Pointer<Utf8>);
 typedef _CloseC = Int32 Function(Uint64);
 typedef _Close = int Function(int);
 typedef _IndexDeleteC = Pointer<Utf8> Function(Int64);
@@ -222,6 +224,8 @@ class NativeBridge {
   late final _Resize _resize = _lib.lookupFunction<_ResizeC, _Resize>(
     'xenterm_session_resize',
   );
+  late final _HandleJson _sessionMouse = _lib
+      .lookupFunction<_HandleJsonC, _HandleJson>('xenterm_session_mouse');
   late final _Close _close = _lib.lookupFunction<_CloseC, _Close>(
     'xenterm_session_close',
   );
@@ -477,6 +481,30 @@ class NativeBridge {
 
   bool resizeSession(int handle, int cols, int rows) =>
       _resize(handle, cols, rows) == 1;
+
+  /// Forwards one pointer gesture to the remote application. The core applies
+  /// the xterm mouse encoding and filters gestures by the mode the remote asked
+  /// for, so this returns false when the application is not tracking the mouse.
+  bool sessionMouse(
+    int handle, {
+    required String kind,
+    int button = -1,
+    required int col,
+    required int row,
+  }) {
+    final payload = jsonEncode({
+      'kind': kind,
+      'button': button,
+      'col': col,
+      'row': row,
+    });
+    final pointer = payload.toNativeUtf8();
+    try {
+      return _sessionMouse(handle, pointer) == 1;
+    } finally {
+      malloc.free(pointer);
+    }
+  }
 
   bool closeSession(int handle) => _close(handle) == 1;
 
@@ -1072,6 +1100,23 @@ class CoreSettings {
   final bool sftpFollowCd;
   final String downloadDir;
 
+  /// Forward pointer events to terminal applications that request mouse
+  /// reporting (xterm 1000/1002/1003).
+  final bool mouseTracking;
+
+  /// Prompt for a directory even when [downloadDir] is configured.
+  final bool downloadAlwaysAsk;
+
+  /// MCP service settings. The desktop UI can configure them for the stdio /
+  /// HTTP MCP server (`xenterm mcp serve`), which reads the same profile.
+  final bool mcpEnabled;
+  final String mcpAccessMode;
+  final bool mcpUseSavedCredentials;
+  final bool mcpAllowCommands;
+  final bool mcpAllowFileTransfers;
+  final bool mcpExecutionLogEnabled;
+  final int mcpExecutionLogRetentionDays;
+
   const CoreSettings({
     this.sessionLogs = false,
     this.cursorStyle = 'block',
@@ -1080,6 +1125,15 @@ class CoreSettings {
     this.bold = false,
     this.sftpFollowCd = true,
     this.downloadDir = '',
+    this.mouseTracking = true,
+    this.downloadAlwaysAsk = false,
+    this.mcpEnabled = false,
+    this.mcpAccessMode = 'restricted',
+    this.mcpUseSavedCredentials = false,
+    this.mcpAllowCommands = false,
+    this.mcpAllowFileTransfers = false,
+    this.mcpExecutionLogEnabled = false,
+    this.mcpExecutionLogRetentionDays = 7,
   });
 
   factory CoreSettings.fromCoreJson(Map<String, dynamic> json) => CoreSettings(
@@ -1090,6 +1144,19 @@ class CoreSettings {
     bold: json['bold'] as bool? ?? false,
     sftpFollowCd: json['sftp_follow_cd'] as bool? ?? true,
     downloadDir: (json['download_dir'] as String?) ?? '',
+    mouseTracking: json['mouse_tracking'] as bool? ?? true,
+    downloadAlwaysAsk: json['download_always_ask'] as bool? ?? false,
+    mcpEnabled: json['mcp_enabled'] as bool? ?? false,
+    mcpAccessMode: (json['mcp_access_mode'] as String?) ?? 'restricted',
+    mcpUseSavedCredentials:
+        json['mcp_use_saved_credentials'] as bool? ?? false,
+    mcpAllowCommands: json['mcp_allow_commands'] as bool? ?? false,
+    mcpAllowFileTransfers:
+        json['mcp_allow_file_transfers'] as bool? ?? false,
+    mcpExecutionLogEnabled:
+        json['mcp_execution_log_enabled'] as bool? ?? false,
+    mcpExecutionLogRetentionDays:
+        (json['mcp_execution_log_retention_days'] as num?)?.toInt() ?? 7,
   );
 }
 

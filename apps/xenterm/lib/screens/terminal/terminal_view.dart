@@ -31,6 +31,7 @@ import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart';
@@ -97,6 +98,16 @@ abstract interface class TerminalSession {
 
   bool send(List<int> bytes);
 
+  /// Reports one pointer gesture in grid cells. The core applies the remote
+  /// application's xterm mouse encoding and ignores gestures its mode does not
+  /// report (or when the application is not tracking the mouse).
+  bool sendMouse({
+    required String kind,
+    int button = -1,
+    required int col,
+    required int row,
+  });
+
   bool resize(int cols, int rows);
 
   bool answerPrompt(
@@ -136,6 +147,20 @@ class _NativeTerminalSession implements TerminalSession {
   @override
   bool send(List<int> bytes) =>
       _bridge.sendInput(_handle, Uint8List.fromList(bytes));
+
+  @override
+  bool sendMouse({
+    required String kind,
+    int button = -1,
+    required int col,
+    required int row,
+  }) => _bridge.sessionMouse(
+    _handle,
+    kind: kind,
+    button: button,
+    col: col,
+    row: row,
+  );
 
   @override
   bool resize(int cols, int rows) => _bridge.resizeSession(_handle, cols, rows);
@@ -271,6 +296,15 @@ class _TerminalViewState extends State<TerminalView>
   String? _cellFamily;
   double? _cellSize;
   double _cellWidth = 8;
+
+  // Geometry of the last laid-out grid, for translating pointer positions into
+  // grid cells. Assigned during build; pointer handlers run after layout.
+  double _pointerCellWidth = 8;
+  double _pointerLineHeight = 16;
+  double _pointerInset = 0;
+
+  /// Button code of the current drag, -1 when no button is down.
+  int _mousePressedButton = -1;
 
   final FocusNode _focus = FocusNode(debugLabel: 'terminal');
   final FocusNode _searchFocus = FocusNode(debugLabel: 'terminal-search');
@@ -637,6 +671,89 @@ class _TerminalViewState extends State<TerminalView>
     _session?.resize(_cols, _rows);
   }
 
+  /// Whether pointer gestures should go to the remote application: the user
+  /// kept mouse forwarding on, the application enabled an xterm mouse mode,
+  /// and the pane has a live session to send to.
+  bool get _mouseForwarding =>
+      (widget.settings?.settings.mouseTracking ?? true) &&
+      _screen?['mouseTracking'] == true &&
+      _session != null &&
+      !_starting &&
+      _error == null;
+
+  int _mouseButton(int buttons) {
+    if (buttons & kPrimaryButton != 0) return 0;
+    if (buttons & kMiddleMouseButton != 0) return 1;
+    if (buttons & kSecondaryButton != 0) return 2;
+    return -1;
+  }
+
+  int _clampCell(int value, int limit) {
+    if (value < 0) return 0;
+    if (value >= limit) return limit - 1;
+    return value;
+  }
+
+  ({int col, int row}) _mouseCell(Offset position) {
+    final column =
+        ((position.dx - _pointerInset) / _pointerCellWidth).floor();
+    final row = ((position.dy - _pointerInset) / _pointerLineHeight).floor();
+    return (
+      col: _clampCell(column, _cols > 0 ? _cols : 1),
+      row: _clampCell(row, _rows > 0 ? _rows : 1),
+    );
+  }
+
+  void _forwardMouse(String kind, {int button = -1, required Offset position}) {
+    final cell = _mouseCell(position);
+    _session?.sendMouse(
+      kind: kind,
+      button: button,
+      col: cell.col,
+      row: cell.row,
+    );
+  }
+
+  void _onPointerDown(PointerDownEvent event) {
+    _focus.requestFocus();
+    if (!_mouseForwarding) return;
+    final button = _mouseButton(event.buttons);
+    if (button < 0) return;
+    _mousePressedButton = button;
+    _forwardMouse('press', button: button, position: event.localPosition);
+  }
+
+  void _onPointerMove(PointerMoveEvent event) {
+    if (!_mouseForwarding) return;
+    final button = _mousePressedButton;
+    _forwardMouse('move', button: button, position: event.localPosition);
+  }
+
+  void _onPointerHover(PointerHoverEvent event) {
+    if (!_mouseForwarding) return;
+    _forwardMouse('move', button: -1, position: event.localPosition);
+  }
+
+  void _onPointerUp(PointerUpEvent event) {
+    final button = _mousePressedButton;
+    _mousePressedButton = -1;
+    if (!_mouseForwarding || button < 0) return;
+    _forwardMouse('release', button: button, position: event.localPosition);
+  }
+
+  void _onPointerCancel(PointerCancelEvent event) {
+    _mousePressedButton = -1;
+  }
+
+  void _onPointerSignal(PointerSignalEvent event) {
+    if (event is! PointerScrollEvent || !_mouseForwarding) return;
+    if (event.scrollDelta.dy == 0) return;
+    _forwardMouse(
+      event.scrollDelta.dy > 0 ? 'wheelDown' : 'wheelUp',
+      position: event.localPosition,
+    );
+  }
+
   void _answerPrompt(
     int promptId, {
     required bool accept,
@@ -789,26 +906,38 @@ class _TerminalViewState extends State<TerminalView>
                     .floor()
                     .clamp(2, 1000);
                 _resize(cols, rows);
+                _pointerCellWidth = cellWidth;
+                _pointerLineHeight = lineHeight;
+                _pointerInset = inset;
                 return Focus(
                   focusNode: _focus,
                   autofocus: true,
-                  child: GestureDetector(
+                  child: Listener(
                     behavior: HitTestBehavior.opaque,
-                    onTap: _focus.requestFocus,
-                    child: _TerminalCanvas(
-                      frame: _frame,
-                      search: _search,
-                      starting: _starting,
-                      error: _error,
-                      bold: core.bold,
-                      cursorStyle: core.cursorStyle,
-                      fontFamily: fontFamily,
-                      fontSize: fontSize,
-                      cellWidth: cellWidth,
-                      lineHeight: lineHeight,
-                      inset: inset,
-                      onReconnect: _reconnect,
-                      onAnswerPrompt: _answerPrompt,
+                    onPointerDown: _onPointerDown,
+                    onPointerMove: _onPointerMove,
+                    onPointerHover: _onPointerHover,
+                    onPointerUp: _onPointerUp,
+                    onPointerCancel: _onPointerCancel,
+                    onPointerSignal: _onPointerSignal,
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: _focus.requestFocus,
+                      child: _TerminalCanvas(
+                        frame: _frame,
+                        search: _search,
+                        starting: _starting,
+                        error: _error,
+                        bold: core.bold,
+                        cursorStyle: core.cursorStyle,
+                        fontFamily: fontFamily,
+                        fontSize: fontSize,
+                        cellWidth: cellWidth,
+                        lineHeight: lineHeight,
+                        inset: inset,
+                        onReconnect: _reconnect,
+                        onAnswerPrompt: _answerPrompt,
+                      ),
                     ),
                   ),
                 );
