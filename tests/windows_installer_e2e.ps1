@@ -388,14 +388,56 @@ function Assert-XenTermRegistryCleared {
     Write-Host "  Registry OK: HKLM\$($script:XenTermRegistryKey) install state removed"
 }
 
+# Reads a .lnk target through Unicode-capable APIs. WScript.Shell replaces
+# non-ANSI characters in the target with '?' (the MSI itself writes Unicode
+# shortcuts correctly - the verbose log shows the real path), so it is only a
+# last-resort fallback: the shell property system and WMI are tried first.
 function Get-ShortcutTarget {
     param([Parameter(Mandatory = $true)][string] $Path)
-    $shell = New-Object -ComObject WScript.Shell
+
+    $shell = $null
     try {
-        $shortcut = $shell.CreateShortcut($Path)
+        $shell = New-Object -ComObject Shell.Application
+        $folder = $shell.NameSpace((Split-Path -Parent $Path))
+        if ($null -ne $folder) {
+            $item = $folder.ParseName((Split-Path -Leaf $Path))
+            if ($null -ne $item) {
+                $target = [string]$item.ExtendedProperty('System.Link.TargetParsingPath')
+                if (-not [string]::IsNullOrWhiteSpace($target)) {
+                    return $target
+                }
+                $link = $item.GetLink()
+                if ($null -ne $link) {
+                    $target = [string]$link.Target.Path
+                    if (-not [string]::IsNullOrWhiteSpace($target)) {
+                        return $target
+                    }
+                }
+            }
+        }
+    } catch {
+        Write-Host "  (shell shortcut reader unavailable: $($_.Exception.Message))"
+    } finally {
+        if ($null -ne $shell) { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($shell) }
+    }
+
+    # Win32_ShortcutFile exposes the parsed target as a Unicode WMI string.
+    $escaped = $Path.Replace('\', '\\').Replace("'", "\'")
+    try {
+        $shortcutFile = Get-CimInstance -ClassName Win32_ShortcutFile -Filter "name = '$escaped'" -ErrorAction Stop
+        if ($null -ne $shortcutFile -and -not [string]::IsNullOrWhiteSpace([string]$shortcutFile.Target)) {
+            return [string]$shortcutFile.Target
+        }
+    } catch {
+        Write-Host "  (CIM shortcut reader unavailable: $($_.Exception.Message))"
+    }
+
+    $wscript = New-Object -ComObject WScript.Shell
+    try {
+        $shortcut = $wscript.CreateShortcut($Path)
         return [string]$shortcut.TargetPath
     } finally {
-        [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($shell)
+        [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($wscript)
     }
 }
 
