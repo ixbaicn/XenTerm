@@ -182,7 +182,12 @@ class _HostsScreenState extends State<HostsScreen> {
     if (mounted) _createSession();
   }
 
-  Future<void> _reload({bool silent = false}) async {
+  /// Reloads the list; returns whether the new rows were actually applied.
+  ///
+  /// A failed refresh keeps the previous [_hosts] and sets [_loadError], so
+  /// callers that persist a change (Save & Connect) must not treat the reload
+  /// as success: they would otherwise act on stale rows.
+  Future<bool> _reload({bool silent = false}) async {
     if (!silent) {
       setState(() {
         _loading = true;
@@ -198,18 +203,21 @@ class _HostsScreenState extends State<HostsScreen> {
           : widget.loadHosts != null
           ? const <HostGroup>[]
           : await loadGroupsFromCore();
-      if (!mounted) return;
+      if (!mounted) return false;
       setState(() {
         _hosts = hosts;
         _groups = groups;
         _loading = false;
+        _loadError = null;
       });
+      return true;
     } catch (error) {
-      if (!mounted) return;
+      if (!mounted) return false;
       setState(() {
         _loading = false;
         _loadError = error is NativeBridgeError ? error.message : '$error';
       });
+      return false;
     }
   }
 
@@ -283,14 +291,25 @@ class _HostsScreenState extends State<HostsScreen> {
         triggers: host.triggers.map((t) => t.toCoreJson()).toList(),
       );
       if (!result.ok) return result.error ?? 'Save failed';
-      await _reload(silent: true);
       final id = result.id ?? host.id;
-      for (final h in _hosts) {
-        if (h.id == id) {
-          if (mounted) setState(() => _drawerHost = h);
-          break;
+      final reloaded = await _reload(silent: true);
+      Host? saved;
+      if (reloaded) {
+        for (final h in _hosts) {
+          if (h.id == id) {
+            saved = h;
+            break;
+          }
         }
       }
+      if (saved == null) {
+        // The write succeeded but the list could not be refreshed. Keep the
+        // new id on the draft so a retry updates that row instead of creating
+        // a duplicate, surface an error, and let the panel skip connecting.
+        if (mounted) setState(() => _drawerHost = host.copyWith(id: id));
+        return 'Saved, but the host list could not be refreshed.';
+      }
+      if (mounted) setState(() => _drawerHost = saved);
       return null;
     } catch (error) {
       return '$error';

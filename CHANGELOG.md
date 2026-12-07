@@ -40,7 +40,7 @@ rewrite and are kept for reference only.
 ### Fixed / 修复
 - **切换标签后键盘输入错位** / Keystrokes no longer go to the previously focused hidden terminal tab: switching tabs, closing the SFTP view or returning from Home focuses the visible pane, and a hidden pane never consumes keys.
 - **重连后终端尺寸停在 80×24** / Reconnect now applies the real grid to the new PTY instead of leaving it at the initial 80×24.
-- **从详情面板连接会丢掉未保存的编辑** / Connecting from the host details panel no longer discards edited fields: the session starts from the just-saved row, and an invalid draft shows its validation error instead of connecting.
+- **从详情面板连接会丢掉未保存的编辑** / Connecting from the host details panel no longer discards edited fields: the session starts from the just-saved row, an invalid draft shows its validation error instead of connecting, and a host-list refresh failure surfaces an error instead of connecting stale data. Switching hosts in the open panel also clears the previous host's typed credentials and auth choice, and Telnet hosts without a username can save and connect again.
 - **串口连接可删除** / Saved serial connections now offer the same "Remove host" action as SSH, Telnet and local sessions, from a shared drawer menu.
 - **Linux 启动找不到桥接库** / The Flutter bundle now loads `libxenterm_bridge.so` from the executable's directory instead of relying on the working directory.
 - **macOS 标题栏避让系统按钮** / The macOS titlebar now reserves the native close/minimize/zoom buttons instead of drawing the hamburger underneath them, drops the duplicate Windows-style window controls, and reclaims the inset in fullscreen.

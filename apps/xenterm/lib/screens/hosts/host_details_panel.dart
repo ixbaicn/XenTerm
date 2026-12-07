@@ -113,7 +113,11 @@ class _HostDetailsPanelState extends State<HostDetailsPanel> {
   @override
   void didUpdateWidget(HostDetailsPanel oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.host.id != widget.host.id) {
+    // A new draft also replaces the host without changing its empty id.
+    final switched =
+        oldWidget.host.id != widget.host.id ||
+        (widget.host.id.isEmpty && !identical(oldWidget.host, widget.host));
+    if (switched) {
       _address.text = widget.host.address;
       _label.text = widget.host.label;
       _groupValue = widget.host.group;
@@ -122,6 +126,14 @@ class _HostDetailsPanelState extends State<HostDetailsPanel> {
       _jumpId = widget.host.jumpHostId;
       _encoding = widget.host.encoding;
       _triggers = List.of(widget.host.triggers);
+      // A different host must never inherit the previous one's typed secrets or
+      // auth choice: that would save one host's password onto another (and
+      // could clear its stored key). Same-host rebuilds keep these inputs.
+      _password.clear();
+      _keyContent.clear();
+      _auth = widget.host.hasKey ? 'key' : 'password';
+      _clearKey = false;
+      _saving = false;
       _saveError = null;
     }
   }
@@ -208,13 +220,19 @@ class _HostDetailsPanelState extends State<HostDetailsPanel> {
       clearKey,
     );
     if (!mounted) return;
-    setState(() {
-      _saving = false;
-      _saveError = error;
-    });
+    setState(() => _saving = false);
+    if (error != null) {
+      // A failed save can rebuild this panel with the id the core assigned (so
+      // a retry updates the stored row). That rebuild resets per-host state, so
+      // publish the error after the frame instead of losing it to the reset.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) setState(() => _saveError = error);
+      });
+      return;
+    }
     // The screen captures _drawerHost after the save reloads the list, so the
     // session starts from the stored row (a fresh draft has an id by now).
-    if (error == null) widget.onConnect();
+    widget.onConnect();
   }
 
   /// Import key material from a file into the paste area (stored as inline
