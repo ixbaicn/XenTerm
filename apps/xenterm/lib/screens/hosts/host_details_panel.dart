@@ -1,13 +1,15 @@
 ﻿/// The host details drawer:
 ///
-/// - 340px wide, animated over 200ms, on the page surface;
-/// - a 56px panel header with the "Host Details" title and save / ⋯ / close
+/// - a split pane beside the host grid: 340px by default, 300-560px when the
+///   divider is dragged, slid in with a 200ms composited transform;
+/// - a 56px panel header with the "Host Details" title and ⋯ / close
 ///   actions;
 /// - body padding 15/15/85/15, 15px gaps and form cards with 10px between rows;
 /// - an Address row made of the OS glyph tile next to the hostname field;
 /// - a General card (label, parent group), a port row, credentials, encoding,
 ///   jump host and expect/send triggers;
-/// - a Connect band at the bottom with the full-width primary action.
+/// - a Save & Connect band at the bottom: the one primary action persists
+///   the edits (creating the row for a draft) and then connects.
 library;
 
 import 'dart:io';
@@ -71,8 +73,8 @@ class HostDetailsPanel extends StatefulWidget {
 }
 
 class _HostDetailsPanelState extends State<HostDetailsPanel> {
-  /// A draft with no id yet: the type selector is offered and a successful
-  /// save closes the drawer (nothing was persisted to come back to).
+  /// A draft with no id yet: the type selector is offered and Save & Connect
+  /// creates the stored row before the session starts.
   bool get _creating => widget.host.id.isEmpty;
 
   /// Group names already in use — the Parent Group picker's options.
@@ -178,10 +180,8 @@ class _HostDetailsPanelState extends State<HostDetailsPanel> {
     if (error != null) setState(() => _saveError = error);
   }
 
-  Future<void> _save() async {
-    // Captured before the await: a successful create swaps widget.host for
-    // the saved row, which would flip _creating to false mid-save.
-    final creating = _creating;
+  Future<void> _saveAndConnect() async {
+    if (_saving) return;
     final edited = _edited();
     final validation = validateHostDraft(
       label: edited.label,
@@ -212,8 +212,9 @@ class _HostDetailsPanelState extends State<HostDetailsPanel> {
       _saving = false;
       _saveError = error;
     });
-    // Creating from a draft: a successful save has nothing left to edit.
-    if (error == null && creating) widget.onClose();
+    // The screen captures _drawerHost after the save reloads the list, so the
+    // session starts from the stored row (a fresh draft has an id by now).
+    if (error == null) widget.onConnect();
   }
 
   /// Import key material from a file into the paste area (stored as inline
@@ -255,14 +256,8 @@ class _HostDetailsPanelState extends State<HostDetailsPanel> {
           HostDrawerHeader(
             title: AppLanguage.tr(context, 'Host Details'),
             actions: [
-              // The check persists the drawer's edits into the core store.
-              XtIconButton(
-                icon: LucideIcons.check,
-                size: 28,
-                iconSize: 15,
-                onPressed: _saving ? null : _save,
-              ),
-              const SizedBox(width: 4),
+              // Saving is part of the primary action (Save & Connect): a
+              // separate header save would duplicate it.
               HostRemoveMenu(onDelete: _delete),
               XtIconButton(
                 icon: LucideIcons.arrowRightToLine,
@@ -618,16 +613,18 @@ class _HostDetailsPanelState extends State<HostDetailsPanel> {
               ),
             ),
           ),
-          // The Connect band: page surface, 20/15 padding, full-width primary.
+          // The Save & Connect band: page surface, 20/15 padding, full-width
+          // primary. Persisting first means edits are never lost by connecting.
           Container(
             color: XtColors.page(context),
             padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 20),
             child: XtActionButton(
-              label: AppLanguage.tr(context, 'Connect'),
+              key: const ValueKey('host-save-connect'),
+              label: AppLanguage.tr(context, 'Save & Connect'),
               variant: XtActionVariant.primary,
               height: XtMetrics.controlHeight,
               expand: true,
-              onPressed: widget.onConnect,
+              onPressed: _saving ? null : _saveAndConnect,
             ),
           ),
         ],

@@ -340,10 +340,12 @@ void main() {
     );
     var hosts = <Host>[host];
     List<Map<String, dynamic>>? savedTriggers;
+    Host? connected;
     await tester.pumpWidget(
       _app(
         HostsScreen(
           loadHosts: () async => hosts,
+          onConnect: (host) => connected = host,
           saveSession:
               ({
                 required id,
@@ -413,11 +415,12 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    // Persist through the header check.
-    await tester.ensureVisible(find.byIcon(LucideIcons.check));
-    await tester.tap(find.byIcon(LucideIcons.check));
+    // Persist through the primary Save & Connect action.
+    await tester.tap(find.byKey(const ValueKey('host-save-connect')));
     await tester.pumpAndSettle();
 
+    // Saving is the first half of Save & Connect; the session starts after.
+    expect(connected?.id, 't1');
     final rules = savedTriggers;
     expect(rules, isNotNull);
     expect(rules!.length, 2);
@@ -441,11 +444,13 @@ void main() {
     addTearDown(request.dispose);
     var saveCalls = 0;
     String? savedLabel;
+    Host? connected;
     await tester.pumpWidget(
       _app(
         HostsScreen(
           loadHosts: () async => hosts,
           newHostRequest: request,
+          onConnect: (host) => connected = host,
           saveSession:
               ({
                 required id,
@@ -485,8 +490,7 @@ void main() {
     await tester.pumpAndSettle();
 
     // Empty draft: the address is required — no store write.
-    await tester.ensureVisible(find.byIcon(LucideIcons.check));
-    await tester.tap(find.byIcon(LucideIcons.check));
+    await tester.tap(find.byKey(const ValueKey('host-save-connect')));
     await tester.pumpAndSettle();
     expect(saveCalls, 0);
     expect(find.text('The address is required.'), findsOneWidget);
@@ -502,8 +506,7 @@ void main() {
     );
     await tester.enterText(find.byKey(const ValueKey('label-field')), 'alpha');
     await tester.pumpAndSettle();
-    await tester.ensureVisible(find.byIcon(LucideIcons.check));
-    await tester.tap(find.byIcon(LucideIcons.check));
+    await tester.tap(find.byKey(const ValueKey('host-save-connect')));
     await tester.pumpAndSettle();
     expect(saveCalls, 0);
     expect(
@@ -514,14 +517,56 @@ void main() {
     // A distinct name saves and the create drawer closes.
     await tester.enterText(find.byKey(const ValueKey('label-field')), 'beta');
     await tester.pumpAndSettle();
-    await tester.ensureVisible(find.byIcon(LucideIcons.check));
-    await tester.tap(find.byIcon(LucideIcons.check));
+    await tester.tap(find.byKey(const ValueKey('host-save-connect')));
     await tester.pumpAndSettle();
     expect(saveCalls, 1);
     expect(savedLabel, 'beta');
+    // The connect that follows the save uses the stored row, not the draft.
+    expect(connected?.id, 'new9');
     // The drawer slid shut (its content stays mounted while it slides out of
     // view, so look through it): the saved host now shows as a card on Home.
     expect(find.text('beta'), findsWidgets);
+  });
+
+  testWidgets('Save & Connect persists first and blocks invalid drafts', (
+    tester,
+  ) async {
+    final calls = <String>[];
+    await tester.pumpWidget(
+      _app(
+        HostDetailsPanel(
+          host: Host(id: '', label: '', address: '', ephemeral: true),
+          hosts: const [],
+          onClose: () {},
+          onConnect: () => calls.add('connect'),
+          onDelete: (_) async => null,
+          onSave: (host, password, clearPassword, keyInline, clearKey) async {
+            calls.add('save:${host.address}');
+            return null;
+          },
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // The header's standalone save icon is gone; the primary action owns it.
+    expect(find.byIcon(LucideIcons.check), findsNothing);
+
+    // An invalid draft neither writes to the store nor starts a session.
+    await tester.tap(find.byKey(const ValueKey('host-save-connect')));
+    await tester.pumpAndSettle();
+    expect(calls, isEmpty);
+    expect(find.text('The address is required.'), findsOneWidget);
+
+    // A valid draft is persisted before the session starts.
+    await tester.enterText(
+      find.byKey(const ValueKey('host-address')),
+      '10.0.0.8',
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('host-save-connect')));
+    await tester.pumpAndSettle();
+    expect(calls, ['save:10.0.0.8', 'connect']);
   });
 
   testWidgets('the host panel auth switch stores a pasted key inline', (
@@ -565,8 +610,7 @@ void main() {
       find.byKey(const ValueKey('host-password')),
       'pw-typed',
     );
-    await tester.ensureVisible(find.byIcon(LucideIcons.check));
-    await tester.tap(find.byIcon(LucideIcons.check));
+    await tester.tap(find.byKey(const ValueKey('host-save-connect')));
     await tester.pumpAndSettle();
     expect(savedPassword, 'pw-typed');
 
@@ -586,8 +630,7 @@ void main() {
       find.byKey(const ValueKey('host-key-content')),
       '-----BEGIN OPENSSH PRIVATE KEY-----abcEND OF TEST KEY-----',
     );
-    await tester.ensureVisible(find.byIcon(LucideIcons.check));
-    await tester.tap(find.byIcon(LucideIcons.check));
+    await tester.tap(find.byKey(const ValueKey('host-save-connect')));
     await tester.pumpAndSettle();
     expect(savedKeyInline, contains('BEGIN OPENSSH PRIVATE KEY'));
     // Key auth does not resend the password.
@@ -754,8 +797,7 @@ void main() {
       find.byKey(const ValueKey('host-address')),
       '10.0.0.9',
     );
-    await tester.ensureVisible(find.byIcon(LucideIcons.check));
-    await tester.tap(find.byIcon(LucideIcons.check));
+    await tester.tap(find.byKey(const ValueKey('host-save-connect')));
     await tester.pumpAndSettle();
     expect(savedEncoding, 'gbk');
   });
@@ -786,7 +828,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
 
-    // The drawer overlays the card column (no reflow) and must not overflow.
+    // The split panel reflows the card column and must not overflow.
     await tester.tap(find.byKey(const ValueKey('edit-a')));
     await tester.pumpAndSettle();
     expect(find.text('Host Details'), findsOneWidget);
@@ -889,7 +931,7 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(deleted, 'serial-2');
-    // The drawer stays mounted while it slides shut, so assert on the card.
+    // The panel unmounts after the slide shuts; assert on the card instead.
     expect(find.byKey(const ValueKey('edit-serial-2')), findsNothing);
   });
 

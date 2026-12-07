@@ -109,6 +109,9 @@ class _HostsScreenState extends State<HostsScreen> {
   HostsLayout _layout = HostsLayout.cards;
   Host? _drawerHost;
   bool _drawerOpen = false;
+
+  /// Width of the split details panel (drag the divider to change it).
+  double _panelWidth = _DetailsSplit.defaultWidth;
   String _query = '';
 
   /// Debounced filter query. Typing updates the field itself (no rebuild);
@@ -748,9 +751,8 @@ class _HostsScreenState extends State<HostsScreen> {
     final hostsColumn = Row(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        // The hosts content: search row, toolbar, section title, grid. The
-        // drawer overlays the right edge (see the Stack below) so the grid
-        // never reflows while the panel animates.
+        // The hosts content: search row, toolbar, section title, grid. It
+        // reflows to sit beside the details split instead of under it.
         Expanded(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -907,77 +909,92 @@ class _HostsScreenState extends State<HostsScreen> {
         ),
       ],
     );
-    // The details drawer overlays the right edge instead of reflowing the
-    // hosts column: a 340px macOS-inspector-style panel slid in by pure
-    // transform, so neither the grid nor the header relayouts per frame.
-    final drawer = _DrawerSlider(
-          open: _drawerOpen,
-          child: _serialPanelOpen
-              ? SerialDetailsPanel(
-                  host: _serialHost,
-                  loadPorts: widget.loadSerialPorts,
-                  error: _serialError,
-                  saveMode: _serialSaveDraft,
-                  groups: _knownGroups,
-                  onSwitchToSsh:
-                      _serialHost == null ? _switchDraftToSsh : null,
-                  onSubmit: _submitSerial,
-                  onClose: _closeSerialPanel,
-                  // A saved serial session deletes through the same core path
-                  // as SSH/Telnet/local; a draft has no stored id.
-                  onDelete: _serialHost != null && _serialHost!.id.isNotEmpty
-                      ? _deleteHostToCore
-                      : null,
-                )
-              : _drawerHost == null
-              ? const SizedBox.shrink()
-              : HostDetailsPanel(
-                  host: _drawerHost!,
-                  hosts: _hosts,
-                  onClose: _closeDrawer,
-                  onSwitchToSerial:
-                      _drawerHost!.id.isEmpty ? _switchDraftToSerial : null,
-                  onKindChanged: _drawerHost!.id.isEmpty
-                      ? (kind) => setState(() {
-                          final draft = _drawerHost!;
-                          _drawerHost = Host(
-                            id: draft.id,
-                            label: draft.label,
-                            address: draft.address,
-                            port: draft.port,
-                            username: draft.username,
-                            group: draft.group,
-                            protocol: kind,
-                            ephemeral: true,
-                          );
-                        })
-                      : null,
-                  onConnect: () {
-                    final host = _drawerHost;
-                    _closeDrawer();
-                    _connect(host);
-                  },
-                  onSave: (
-                    host,
-                    password,
-                    clearPassword,
-                    keyInline,
-                    clearKey,
-                  ) => _saveHostToCore(
-                    host,
-                    password: password,
-                    clearPassword: clearPassword,
-                    keyInline: keyInline,
-                    clearKey: clearKey,
-                  ),
-                  onDelete: _deleteHostToCore,
-                ),
-    );
-    return Stack(
-      children: [
-        Positioned.fill(child: hostsColumn),
-        Positioned(top: 0, bottom: 0, right: 0, child: drawer),
-      ],
+    // The details / serial panel is a real split beside the hosts column:
+    // the grid reflows to leave it room, and the divider between them can be
+    // dragged to trade width between the two sides.
+    final panel = _serialPanelOpen
+        ? SerialDetailsPanel(
+            host: _serialHost,
+            loadPorts: widget.loadSerialPorts,
+            error: _serialError,
+            saveMode: _serialSaveDraft,
+            groups: _knownGroups,
+            onSwitchToSsh:
+                _serialHost == null ? _switchDraftToSsh : null,
+            onSubmit: _submitSerial,
+            onClose: _closeSerialPanel,
+            // A saved serial session deletes through the same core path
+            // as SSH/Telnet/local; a draft has no stored id.
+            onDelete: _serialHost != null && _serialHost!.id.isNotEmpty
+                ? _deleteHostToCore
+                : null,
+          )
+        : _drawerHost == null
+        ? const SizedBox.shrink()
+        : HostDetailsPanel(
+            host: _drawerHost!,
+            hosts: _hosts,
+            onClose: _closeDrawer,
+            onSwitchToSerial:
+                _drawerHost!.id.isEmpty ? _switchDraftToSerial : null,
+            onKindChanged: _drawerHost!.id.isEmpty
+                ? (kind) => setState(() {
+                    final draft = _drawerHost!;
+                    _drawerHost = Host(
+                      id: draft.id,
+                      label: draft.label,
+                      address: draft.address,
+                      port: draft.port,
+                      username: draft.username,
+                      group: draft.group,
+                      protocol: kind,
+                      ephemeral: true,
+                    );
+                  })
+                : null,
+            onConnect: () {
+              final host = _drawerHost;
+              _closeDrawer();
+              _connect(host);
+            },
+            onSave: (
+              host,
+              password,
+              clearPassword,
+              keyInline,
+              clearKey,
+            ) => _saveHostToCore(
+              host,
+              password: password,
+              clearPassword: clearPassword,
+              keyInline: keyInline,
+              clearKey: clearKey,
+            ),
+            onDelete: _deleteHostToCore,
+          );
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        // Always leave the hosts grid a workable width; the panel stops well
+        // before it could squeeze the cards into a single column.
+        final maxPanel = (constraints.maxWidth - 420).clamp(
+          _DetailsSplit.minWidth,
+          _DetailsSplit.maxAllowedWidth,
+        );
+        final width = _panelWidth.clamp(_DetailsSplit.minWidth, maxPanel);
+        return Row(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Expanded(child: hostsColumn),
+            _DetailsSplit(
+              open: _drawerOpen,
+              width: width,
+              maxWidth: maxPanel,
+              onWidthChanged: (value) => setState(() => _panelWidth = value),
+              child: panel,
+            ),
+          ],
+        );
+      },
     );
   }
 
@@ -1443,26 +1460,49 @@ class _GroupHeaderState extends State<_GroupHeader> {
   }
 }
 
-/// The host-details / serial drawer: a fixed 340px panel slid in from the
-/// right by a composited transform (200ms, ease-out).
+/// The host-details / serial panel as a real split beside the hosts column.
 ///
-/// The panel is laid out once at its real size and only its paint offset
-/// changes per frame. Unlike the previous width-based [Align] animation this
-/// never relayouts the host grid behind it — the drawer behaves like a macOS
-/// inspector that the window slides over, and FrameTiming shows the build cost
-/// drop to the cost of an empty animation turned callbacks.
-class _DrawerSlider extends StatefulWidget {
-  static const double width = 340;
+/// The hosts grid reflows to make room instead of having its right edge hidden
+/// under an overlay, and the divider between the two sides is draggable
+/// ([onWidthChanged]).
+///
+/// The slide animation still uses a composited transform, but inside the
+/// panel's reserved slot: opening reserves the width immediately and closing
+/// keeps it until the reverse slide finishes, so the grid reflows at most twice
+/// per toggle rather than on every animation frame.
+class _DetailsSplit extends StatefulWidget {
+  /// Narrowest usable panel width (the form cards stop fitting below this).
+  static const double minWidth = 300;
+
+  /// Default open width, matching the inspector-style panel.
+  static const double defaultWidth = 340;
+
+  /// Widest the panel may grow; the hosts grid keeps the rest.
+  static const double maxAllowedWidth = 560;
+
   final bool open;
+  final double width;
+
+  /// Upper bound for this layout pass (the page width minus the grid's
+  /// minimum), so a window resize can never let the panel swallow the list.
+  final double maxWidth;
+
+  final ValueChanged<double> onWidthChanged;
   final Widget child;
 
-  const _DrawerSlider({required this.open, required this.child});
+  const _DetailsSplit({
+    required this.open,
+    required this.width,
+    required this.maxWidth,
+    required this.onWidthChanged,
+    required this.child,
+  });
 
   @override
-  State<_DrawerSlider> createState() => _DrawerSliderState();
+  State<_DetailsSplit> createState() => _DetailsSplitState();
 }
 
-class _DrawerSliderState extends State<_DrawerSlider>
+class _DetailsSplitState extends State<_DetailsSplit>
     with SingleTickerProviderStateMixin {
   late final AnimationController _controller = AnimationController(
     vsync: this,
@@ -1476,10 +1516,18 @@ class _DrawerSliderState extends State<_DrawerSlider>
   );
 
   @override
-  void didUpdateWidget(_DrawerSlider oldWidget) {
+  void didUpdateWidget(_DetailsSplit oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (widget.open != oldWidget.open) {
-      widget.open ? _controller.forward() : _controller.reverse();
+      if (widget.open) {
+        _controller.forward();
+      } else {
+        // Release the reserved slot only after the panel finished sliding out,
+        // so the close animation does not relayout the grid per frame.
+        _controller.reverse().whenComplete(() {
+          if (mounted) setState(() {});
+        });
+      }
     }
   }
 
@@ -1489,34 +1537,91 @@ class _DrawerSliderState extends State<_DrawerSlider>
     super.dispose();
   }
 
+  double _dragStartWidth = 0;
+  double _dragDelta = 0;
+
+  void _onDragStart(DragStartDetails _) {
+    _dragStartWidth = widget.width;
+    _dragDelta = 0;
+  }
+
+  void _onDragUpdate(DragUpdateDetails details) {
+    _dragDelta += details.delta.dx;
+    // The divider sits on the panel's leading edge: dragging it right shrinks
+    // the panel, dragging it left grows it.
+    final next = (_dragStartWidth - _dragDelta).clamp(
+      _DetailsSplit.minWidth,
+      widget.maxWidth,
+    );
+    if (next != widget.width) widget.onWidthChanged(next);
+  }
+
   @override
   Widget build(BuildContext context) {
-    // A hairline on the panel's leading edge reads as 'inspector' and costs one
-    // line of paint.
-    final panel = DecoratedBox(
-      decoration: BoxDecoration(
-        border: Border(left: BorderSide(color: XtColors.hairline(context))),
-      ),
-      child: widget.child,
-    );
+    // Opening reserves the slot immediately; closing keeps it until the slide
+    // finishes. Either way the hosts column reflows at most twice per toggle.
+    final reserving =
+        widget.open || _controller.isAnimating || _controller.value > 0;
     return AnimatedBuilder(
       animation: _slide,
       builder: (context, child) {
-        final value = _slide.value;
-        // Fully closed: keep the (still attached) panel out of the hit test so
-        // it can never eat a click meant for the grid under its edge.
-        return IgnorePointer(
-          ignoring: value == 0,
-          child: ClipRect(
-            child: Transform.translate(
-              offset: Offset((1 - value) * _DrawerSlider.width, 0),
-              child: child,
+        if (!reserving) return const SizedBox.shrink();
+        return Row(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            GestureDetector(
+              key: const ValueKey('hosts-panel-resize'),
+              behavior: HitTestBehavior.opaque,
+              onHorizontalDragStart: _onDragStart,
+              onHorizontalDragUpdate: _onDragUpdate,
+              child: const _PanelResizeHandle(),
             ),
-          ),
+            SizedBox(
+              width: widget.width,
+              child: ClipRect(
+                child: Transform.translate(
+                  offset: Offset((1 - _slide.value) * widget.width, 0),
+                  child: child,
+                ),
+              ),
+            ),
+          ],
         );
       },
-      child: RepaintBoundary(
-        child: SizedBox(width: _DrawerSlider.width, child: panel),
+      child: RepaintBoundary(child: widget.child),
+    );
+  }
+}
+
+/// The split divider's visual: a 7px grab area over a 1px hairline, with a
+/// resize cursor and a highlight while hovered. The drag itself lives in
+/// [_DetailsSplitState] so it can anchor on the width at drag start.
+class _PanelResizeHandle extends StatefulWidget {
+  const _PanelResizeHandle();
+
+  @override
+  State<_PanelResizeHandle> createState() => _PanelResizeHandleState();
+}
+
+class _PanelResizeHandleState extends State<_PanelResizeHandle> {
+  bool _hovering = false;
+
+  @override
+  Widget build(BuildContext context) {
+    return MouseRegion(
+      cursor: SystemMouseCursors.resizeColumn,
+      onEnter: (_) => setState(() => _hovering = true),
+      onExit: (_) => setState(() => _hovering = false),
+      child: SizedBox(
+        width: 7,
+        child: Center(
+          child: Container(
+            width: 1,
+            color: _hovering
+                ? XtColors.accent(context)
+                : XtColors.hairline(context),
+          ),
+        ),
       ),
     );
   }
