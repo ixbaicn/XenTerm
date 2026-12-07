@@ -31,6 +31,7 @@ import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart';
@@ -45,6 +46,7 @@ import '../../terminal/core_settings.dart';
 import '../../terminal/terminal_command_bus.dart';
 import '../../theme/app_theme.dart';
 import '../../widgets/primitives.dart';
+import 'command_bar.dart';
 import 'connection_prompt.dart';
 import 'terminal_tools_panel.dart';
 
@@ -97,6 +99,28 @@ abstract interface class TerminalSession {
 
   bool send(List<int> bytes);
 
+  /// Pastes clipboard text; the core applies bracketed-paste mode.
+  bool paste(String text);
+
+  /// The persisted command-bar history, oldest first.
+  List<String> commandHistory();
+
+  /// Appends one command to the persisted command-bar history.
+  bool pushCommandHistory(String command);
+
+  /// Forgets every persisted command-bar entry.
+  bool clearCommandHistory();
+
+  /// Reports one pointer gesture in grid cells. The core applies the remote
+  /// application's xterm mouse encoding and ignores gestures its mode does not
+  /// report (or when the application is not tracking the mouse).
+  bool sendMouse({
+    required String kind,
+    int button = -1,
+    required int col,
+    required int row,
+  });
+
   bool resize(int cols, int rows);
 
   bool answerPrompt(
@@ -106,6 +130,10 @@ abstract interface class TerminalSession {
     String? password,
     String? text,
   });
+
+  /// Answers a pending `rz` upload prompt with the local files to send.
+  /// An empty list cancels the transfer.
+  bool answerTransferFiles(int promptId, List<String> files);
 
   void close();
 }
@@ -138,6 +166,33 @@ class _NativeTerminalSession implements TerminalSession {
       _bridge.sendInput(_handle, Uint8List.fromList(bytes));
 
   @override
+  bool paste(String text) => _bridge.sessionPaste(_handle, text);
+
+  @override
+  List<String> commandHistory() => _bridge.commandHistory();
+
+  @override
+  bool pushCommandHistory(String command) =>
+      _bridge.pushCommandHistory(command);
+
+  @override
+  bool clearCommandHistory() => _bridge.clearCommandHistory();
+
+  @override
+  bool sendMouse({
+    required String kind,
+    int button = -1,
+    required int col,
+    required int row,
+  }) => _bridge.sessionMouse(
+    _handle,
+    kind: kind,
+    button: button,
+    col: col,
+    row: row,
+  );
+
+  @override
   bool resize(int cols, int rows) => _bridge.resizeSession(_handle, cols, rows);
 
   @override
@@ -155,6 +210,10 @@ class _NativeTerminalSession implements TerminalSession {
     password: password,
     text: text,
   );
+
+  @override
+  bool answerTransferFiles(int promptId, List<String> files) =>
+      _bridge.answerSessionFiles(_handle, promptId, files);
 
   @override
   void close() {
@@ -240,6 +299,9 @@ class _TerminalViewState extends State<TerminalView>
   final ValueNotifier<TerminalPanelData> _tools = ValueNotifier(
     const TerminalPanelData(),
   );
+
+  /// Narrow-window overlay state for the tools panel.
+  bool _toolsOpen = false;
   String? _error;
   bool _closed = false;
   bool _starting = true;
@@ -271,6 +333,19 @@ class _TerminalViewState extends State<TerminalView>
   String? _cellFamily;
   double? _cellSize;
   double _cellWidth = 8;
+
+  // Geometry of the last laid-out grid, for translating pointer positions into
+  // grid cells. Assigned during build; pointer handlers run after layout.
+  double _pointerCellWidth = 8;
+  double _pointerLineHeight = 16;
+  double _pointerInset = 0;
+
+  /// Button code of a press that was already forwarded to the remote, or -1.
+  ///
+  /// This records what the remote received, not what the settings currently
+  /// allow: if forwarding is switched off mid-drag the remote is still holding
+  /// that button and must be sent the release.
+  int _mousePressedButton = -1;
 
   final FocusNode _focus = FocusNode(debugLabel: 'terminal');
   final FocusNode _searchFocus = FocusNode(debugLabel: 'terminal-search');
@@ -327,7 +402,9 @@ class _TerminalViewState extends State<TerminalView>
 
   TerminalSession _startNative() {
     final bridge = NativeBridge.tryLoad();
-    if (bridge == null) throw NativeBridgeError(NativeBridge.unavailableMessage());
+    if (bridge == null) {
+      throw NativeBridgeError(NativeBridge.unavailableMessage());
+    }
     final handle = widget.host.ephemeral
         ? bridge.startAdhocSession({
             ...widget.host.toAdhocPayload(),
@@ -606,6 +683,14 @@ class _TerminalViewState extends State<TerminalView>
     _requestFastPoll();
   }
 
+  /// A command-bar submission already reached the PTY through the session;
+  /// pull the echo on the next frame and give typing back to the terminal.
+  void _onCommandBarSent() {
+    _requestFastPoll();
+    // A hidden pane must never take primary focus (see didUpdateWidget).
+    if (widget.active) _focus.requestFocus();
+  }
+
   /// The grid the layout is asking for; applied by [_applyPendingResize].
   int _pendingCols = 0;
   int _pendingRows = 0;
@@ -637,6 +722,104 @@ class _TerminalViewState extends State<TerminalView>
     _session?.resize(_cols, _rows);
   }
 
+  /// Whether pointer gestures should go to the remote application: the user
+  /// kept mouse forwarding on, the application enabled an xterm mouse mode,
+  /// and the pane has a live session to send to.
+  bool get _mouseForwarding =>
+      (widget.settings?.settings.mouseTracking ?? true) &&
+      _screen?['mouseTracking'] == true &&
+      _session != null &&
+      !_starting &&
+      _error == null;
+
+  int _mouseButton(int buttons) {
+    if (buttons & kPrimaryButton != 0) return 0;
+    if (buttons & kMiddleMouseButton != 0) return 1;
+    if (buttons & kSecondaryButton != 0) return 2;
+    return -1;
+  }
+
+  int _clampCell(int value, int limit) {
+    if (value < 0) return 0;
+    if (value >= limit) return limit - 1;
+    return value;
+  }
+
+  ({int col, int row}) _mouseCell(Offset position) {
+    final column = ((position.dx - _pointerInset) / _pointerCellWidth).floor();
+    final row = ((position.dy - _pointerInset) / _pointerLineHeight).floor();
+    return (
+      col: _clampCell(column, _cols > 0 ? _cols : 1),
+      row: _clampCell(row, _rows > 0 ? _rows : 1),
+    );
+  }
+
+  void _forwardMouse(String kind, {int button = -1, required Offset position}) {
+    final cell = _mouseCell(position);
+    _session?.sendMouse(
+      kind: kind,
+      button: button,
+      col: cell.col,
+      row: cell.row,
+    );
+  }
+
+  void _onPointerDown(PointerDownEvent event) {
+    _focus.requestFocus();
+    if (!_mouseForwarding) return;
+    final button = _mouseButton(event.buttons);
+    // Secondary click belongs to the desktop context menu, not to the remote
+    // application: forwarding it would open the app's menu and press a TUI
+    // button at the same time.
+    if (button < 0 || button == 2) return;
+    _mousePressedButton = button;
+    _forwardMouse('press', button: button, position: event.localPosition);
+  }
+
+  void _onPointerMove(PointerMoveEvent event) {
+    if (!_mouseForwarding) return;
+    final button = _mousePressedButton;
+    _forwardMouse('move', button: button, position: event.localPosition);
+  }
+
+  void _onPointerHover(PointerHoverEvent event) {
+    if (!_mouseForwarding) return;
+    _forwardMouse('move', button: -1, position: event.localPosition);
+  }
+
+  void _onPointerUp(PointerUpEvent event) {
+    final button = _mousePressedButton;
+    _mousePressedButton = -1;
+    _releaseForwardedMouse(button, event.localPosition);
+  }
+
+  void _onPointerCancel(PointerCancelEvent event) {
+    final button = _mousePressedButton;
+    _mousePressedButton = -1;
+    // A cancelled gesture must not leave the remote's button stuck down: it
+    // already received the press, so it needs the matching release.
+    _releaseForwardedMouse(button, event.localPosition);
+  }
+
+  /// Releases a press the remote already received.
+  ///
+  /// Deliberately independent of [_mouseForwarding]: the remote tracking mode
+  /// (or the local setting) may have gone away while the button was held, but
+  /// the remote still has a pressed button to release.
+  void _releaseForwardedMouse(int button, Offset position) {
+    if (button < 0) return;
+    _forwardMouse('release', button: button, position: position);
+  }
+
+  void _onPointerSignal(PointerSignalEvent event) {
+    if (event is! PointerScrollEvent || !_mouseForwarding) return;
+    if (event.scrollDelta.dy == 0) return;
+    _forwardMouse(
+      event.scrollDelta.dy > 0 ? 'wheelDown' : 'wheelUp',
+      position: event.localPosition,
+    );
+  }
+
   void _answerPrompt(
     int promptId, {
     required bool accept,
@@ -652,6 +835,23 @@ class _TerminalViewState extends State<TerminalView>
       text: text,
     );
     _requestFastPoll();
+  }
+
+  void _answerTransferFiles(int promptId, List<String> files) {
+    _session?.answerTransferFiles(promptId, files);
+    _requestFastPoll();
+  }
+
+  Future<void> _pasteClipboard() async {
+    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    final text = data?.text;
+    if (text == null || text.isEmpty) return;
+    _session?.paste(text);
+    _requestFastPoll();
+  }
+
+  Future<void> _copyVisibleScreen() async {
+    await copyScreenText(_screen);
   }
 
   void _reconnect() {
@@ -685,6 +885,18 @@ class _TerminalViewState extends State<TerminalView>
         HardwareKeyboard.instance.isShiftPressed &&
         event.logicalKey == LogicalKeyboardKey.keyF) {
       _searchFocus.requestFocus();
+      return true;
+    }
+    if (HardwareKeyboard.instance.isControlPressed &&
+        HardwareKeyboard.instance.isShiftPressed &&
+        event.logicalKey == LogicalKeyboardKey.keyC) {
+      _copyVisibleScreen();
+      return true;
+    }
+    if (HardwareKeyboard.instance.isControlPressed &&
+        HardwareKeyboard.instance.isShiftPressed &&
+        event.logicalKey == LogicalKeyboardKey.keyV) {
+      _pasteClipboard();
       return true;
     }
     final bytes = _encodeKey(event, _screen?['applicationCursor'] == true);
@@ -765,6 +977,56 @@ class _TerminalViewState extends State<TerminalView>
     );
   }
 
+  /// The blocking connect-time prompt, stacked above (and outside) the pointer
+  /// listener that forwards mouse reports to the remote.
+  ///
+  /// A press on the banner — or anywhere on its card — is consumed here and
+  /// never reaches the grid handlers, so answering a prompt cannot also press
+  /// a button inside a remote TUI.
+  Widget _promptOverlay(BuildContext context) {
+    return ValueListenableBuilder<Map<String, dynamic>?>(
+      valueListenable: _frame,
+      builder: (context, screen, _) {
+        final prompt = screen?['prompt'] as Map<String, dynamic>?;
+        final closed = screen?['closed'] != null;
+        if (prompt == null || closed) {
+          // A Stack whose only child is a zero-height box would not keep the
+          // terminal's bounds; a full-size transparent one does, and it never
+          // takes part in hit testing.
+          return const Positioned.fill(child: SizedBox.shrink());
+        }
+        // Captured during build so an answer always targets the prompt this
+        // banner was built for, even when the snapshot advances before the tap
+        // is delivered.
+        final promptId = (prompt['id'] as num?)?.toInt() ?? 0;
+        return Positioned(
+          left: 12,
+          right: 12,
+          top: 12,
+          child: Listener(
+            // The card's padding must swallow clicks too; otherwise a click
+            // beside the buttons would fall through to the terminal listener.
+            behavior: HitTestBehavior.opaque,
+            child: ConnectionPromptBanner(
+              // A new prompt (or a replaced one) must not inherit the text
+              // fields of the previous prompt.
+              key: ValueKey<int>(promptId),
+              prompt: prompt,
+              onAnswer: (accept, {username, password, text}) => _answerPrompt(
+                promptId,
+                accept: accept,
+                username: username,
+                password: password,
+                text: text,
+              ),
+              onAnswerFiles: _answerTransferFiles,
+            ),
+          ),
+        );
+      },
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final fontFamily = _terminalFontFamily(widget.fonts);
@@ -774,70 +1036,173 @@ class _TerminalViewState extends State<TerminalView>
     final lineHeight = fontSize * 1.25 * core.lineSpacing;
     final inset = core.padding ? 12.0 : 0.0;
 
-    return Row(
-      children: [
-        Expanded(
-          child: Container(
-            key: const ValueKey('terminal-view'),
-            color: XtColors.terminal(context),
-            child: LayoutBuilder(
-              builder: (context, constraints) {
-                final cols = ((constraints.maxWidth - inset * 2) / cellWidth)
-                    .floor()
-                    .clamp(2, 1000);
-                final rows = ((constraints.maxHeight - inset * 2) / lineHeight)
-                    .floor()
-                    .clamp(2, 1000);
-                _resize(cols, rows);
-                return Focus(
-                  focusNode: _focus,
-                  autofocus: true,
-                  child: GestureDetector(
+    final terminal = Container(
+      key: const ValueKey('terminal-view'),
+      color: XtColors.terminal(context),
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final cols = ((constraints.maxWidth - inset * 2) / cellWidth)
+              .floor()
+              .clamp(2, 1000);
+          final rows = ((constraints.maxHeight - inset * 2) / lineHeight)
+              .floor()
+              .clamp(2, 1000);
+          _resize(cols, rows);
+          _pointerCellWidth = cellWidth;
+          _pointerLineHeight = lineHeight;
+          _pointerInset = inset;
+          return Focus(
+            focusNode: _focus,
+            autofocus: true,
+            child: Stack(
+              children: [
+                Positioned.fill(
+                  // Pointer reporting covers the grid only. The connection
+                  // prompt is a sibling painted above this listener, so a click
+                  // on one of its buttons answers the prompt instead of being
+                  // forwarded to the remote application as a mouse report.
+                  child: Listener(
                     behavior: HitTestBehavior.opaque,
-                    onTap: _focus.requestFocus,
-                    child: _TerminalCanvas(
-                      frame: _frame,
-                      search: _search,
-                      starting: _starting,
-                      error: _error,
-                      bold: core.bold,
-                      cursorStyle: core.cursorStyle,
-                      fontFamily: fontFamily,
-                      fontSize: fontSize,
-                      cellWidth: cellWidth,
-                      lineHeight: lineHeight,
-                      inset: inset,
-                      onReconnect: _reconnect,
-                      onAnswerPrompt: _answerPrompt,
+                    onPointerDown: _onPointerDown,
+                    onPointerMove: _onPointerMove,
+                    onPointerHover: _onPointerHover,
+                    onPointerUp: _onPointerUp,
+                    onPointerCancel: _onPointerCancel,
+                    onPointerSignal: _onPointerSignal,
+                    child: XtContextMenu(
+                      items: [
+                        XtMenuItem(
+                          label: 'Copy visible screen',
+                          icon: LucideIcons.copy,
+                          shortcut: const SingleActivator(
+                            LogicalKeyboardKey.keyC,
+                            control: true,
+                            shift: true,
+                          ),
+                          onSelected: _copyVisibleScreen,
+                        ),
+                        XtMenuItem(
+                          label: 'Paste',
+                          icon: LucideIcons.clipboardPaste,
+                          shortcut: const SingleActivator(
+                            LogicalKeyboardKey.keyV,
+                            control: true,
+                            shift: true,
+                          ),
+                          onSelected: _pasteClipboard,
+                        ),
+                      ],
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onTap: _focus.requestFocus,
+                        child: _TerminalCanvas(
+                          frame: _frame,
+                          search: _search,
+                          starting: _starting,
+                          error: _error,
+                          bold: core.bold,
+                          cursorStyle: core.cursorStyle,
+                          fontFamily: fontFamily,
+                          fontSize: fontSize,
+                          cellWidth: cellWidth,
+                          lineHeight: lineHeight,
+                          inset: inset,
+                          onReconnect: _reconnect,
+                        ),
+                      ),
                     ),
                   ),
-                );
-              },
+                ),
+                _promptOverlay(context),
+              ],
             ),
-          ),
-        ),
-        SizedBox(
-          width: 300,
-          // The panel updates on its own 4 Hz throttle; its own layer keeps
-          // those rebuilds from repainting the terminal surface (and vice
-          // versa).
-          child: RepaintBoundary(
-            child: ValueListenableBuilder<TerminalPanelData>(
-              valueListenable: _tools,
-              builder: (context, data, _) => _panelWidget(data),
-            ),
-          ),
-        ),
+          );
+        },
+      ),
+    );
+
+    final column = Column(
+      children: [
+        Expanded(child: terminal),
+        // The old desktop UI's command bar. It sits below the canvas (not
+        // over it), so it never covers the grid or intercepts its
+        // pointer/key handling; Settings decides whether it shows.
+        if (!core.hideCmdBar)
+          CommandBar(session: _session, onSent: _onCommandBarSent),
       ],
+    );
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final wide = constraints.maxWidth >= XtBreakpoints.medium;
+        final panel = RepaintBoundary(
+          child: ValueListenableBuilder<TerminalPanelData>(
+            valueListenable: _tools,
+            builder: (context, data, _) => _panelWidget(data),
+          ),
+        );
+        if (wide) {
+          return Row(
+            children: [
+              Expanded(child: column),
+              SizedBox(width: 300, child: panel),
+            ],
+          );
+        }
+        // Narrow windows keep the whole canvas usable: the tools panel floats
+        // over the terminal instead of squeezing it to a sliver.
+        return Stack(
+          children: [
+            Positioned.fill(child: column),
+            Positioned(
+              right: 10,
+              top: 10,
+              child: XtIconButton(
+                key: const ValueKey('terminal-tools-toggle'),
+                icon: _toolsOpen
+                    ? LucideIcons.panelRightClose
+                    : LucideIcons.panelRightOpen,
+                tooltip: AppLanguage.tr(context, 'Terminal tools'),
+                size: 28,
+                onPressed: () => setState(() => _toolsOpen = !_toolsOpen),
+              ),
+            ),
+            if (_toolsOpen)
+              Positioned(
+                right: 8,
+                top: 48,
+                bottom: 8,
+                width: constraints.maxWidth.clamp(220.0, 320.0),
+                child: XtCard(
+                  padding: EdgeInsets.zero,
+                  child: Column(
+                    children: [
+                      Align(
+                        alignment: Alignment.centerRight,
+                        child: XtIconButton(
+                          icon: LucideIcons.x,
+                          tooltip: AppLanguage.tr(context, 'Close'),
+                          size: 26,
+                          onPressed: () => setState(() => _toolsOpen = false),
+                        ),
+                      ),
+                      Expanded(child: panel),
+                    ],
+                  ),
+                ),
+              ),
+          ],
+        );
+      },
     );
   }
 }
 
-/// The terminal surface plus its connect/error/disconnect overlays and the
-/// blocking connection prompt.
+/// The terminal surface plus its connect/error/disconnect overlays.
 ///
-/// This widget alone subscribes to the frame stream: a snapshot tick rebuilds
-/// only this subtree, never the tools panel or the surrounding chrome.
+/// This widget alone subscribes to the frame stream for the grid: a snapshot
+/// tick rebuilds only this subtree, never the tools panel or the surrounding
+/// chrome. The blocking connection prompt is rendered by the pane above (and
+/// outside) the pointer listener; see `_promptOverlay`.
 class _TerminalCanvas extends StatefulWidget {
   final ValueListenable<Map<String, dynamic>?> frame;
   final String search;
@@ -851,14 +1216,6 @@ class _TerminalCanvas extends StatefulWidget {
   final double lineHeight;
   final double inset;
   final VoidCallback onReconnect;
-  final void Function(
-    int promptId, {
-    required bool accept,
-    String? username,
-    String? password,
-    String? text,
-  })
-  onAnswerPrompt;
 
   const _TerminalCanvas({
     required this.frame,
@@ -873,7 +1230,6 @@ class _TerminalCanvas extends StatefulWidget {
     required this.lineHeight,
     required this.inset,
     required this.onReconnect,
-    required this.onAnswerPrompt,
   });
 
   @override
@@ -914,7 +1270,6 @@ class _TerminalCanvasState extends State<_TerminalCanvas> {
       valueListenable: widget.frame,
       builder: (context, screen, _) {
         final closed = screen?['closed'] != null;
-        final prompt = screen?['prompt'] as Map<String, dynamic>?;
         return Stack(
           children: [
             Positioned.fill(
@@ -996,24 +1351,6 @@ class _TerminalCanvasState extends State<_TerminalCanvas> {
                   onAction: widget.onReconnect,
                 ),
               ),
-            if (prompt != null && !closed)
-              Positioned(
-                left: 12,
-                right: 12,
-                top: 12,
-                child: ConnectionPromptBanner(
-                  prompt: prompt,
-                  onAnswer: (accept, {username, password, text}) {
-                    widget.onAnswerPrompt(
-                      promptIdOf(screen!),
-                      accept: accept,
-                      username: username,
-                      password: password,
-                      text: text,
-                    );
-                  },
-                ),
-              ),
           ],
         );
       },
@@ -1022,12 +1359,9 @@ class _TerminalCanvasState extends State<_TerminalCanvas> {
 }
 
 String _displayError(BuildContext context, String error) =>
-    error == NativeBridge.unavailableMessage() ? AppLanguage.tr(context, error) : error;
-
-int promptIdOf(Map<String, dynamic> screen) {
-  final prompt = screen['prompt'] as Map<String, dynamic>?;
-  return (prompt?['id'] as num?)?.toInt() ?? 0;
-}
+    error == NativeBridge.unavailableMessage()
+    ? AppLanguage.tr(context, error)
+    : error;
 
 /// Encodes one key event into the bytes a PTY expects (xterm conventions).
 List<int> _encodeKey(KeyEvent event, bool applicationCursor) {

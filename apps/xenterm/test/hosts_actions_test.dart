@@ -24,6 +24,22 @@ Future<void> _dismissPopup(WidgetTester tester) async {
 }
 
 void main() {
+  // Most tests open the details drawer: run them on a desktop-sized window so
+  // the drawer is the side split these flows were written against. Tests that
+  // need another size override the view themselves.
+  final binding = TestWidgetsFlutterBinding.ensureInitialized();
+  setUp(() {
+    binding.platformDispatcher.implicitView!.physicalSize = const Size(
+      1400,
+      900,
+    );
+    binding.platformDispatcher.implicitView!.devicePixelRatio = 1.0;
+  });
+  tearDown(() {
+    binding.platformDispatcher.implicitView!.resetPhysicalSize();
+    binding.platformDispatcher.implicitView!.resetDevicePixelRatio();
+  });
+
   testWidgets('quick connect parses user@host:port and opens the new session', (
     tester,
   ) async {

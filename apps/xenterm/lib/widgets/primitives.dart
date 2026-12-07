@@ -231,7 +231,9 @@ class _XtActionButtonState extends State<XtActionButton> {
             : XtColors.textDisabled(context),
       ),
       XtActionVariant.danger => (
-        _hovering && enabled ? XtColors.dangerTint(context) : Colors.transparent,
+        _hovering && enabled
+            ? XtColors.dangerTint(context)
+            : Colors.transparent,
         enabled ? XtColors.dangerText(context) : XtColors.textDisabled(context),
       ),
       XtActionVariant.ghost => (
@@ -548,7 +550,9 @@ class _XtMenuEntryState extends State<XtMenuEntry> {
     final theme = Theme.of(context);
     final enabled = widget.onTap != null;
     final fg = widget.danger
-        ? (enabled ? XtColors.dangerText(context) : XtColors.textDisabled(context))
+        ? (enabled
+              ? XtColors.dangerText(context)
+              : XtColors.textDisabled(context))
         : (enabled
               ? XtColors.textPrimary(context)
               : XtColors.textDisabled(context));
@@ -734,7 +738,8 @@ class _XtMenuAnchorState extends State<XtMenuAnchor> {
               width: widget.width,
               minWidth: widget.minWidth,
               maxHeight: widget.maxHeight,
-              children: widget.childrenBuilder?.call(
+              children:
+                  widget.childrenBuilder?.call(
                     context,
                     () => setState(_menu.hide),
                   ) ??
@@ -1066,10 +1071,7 @@ class XtDivider extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      height: height,
-      color: XtColors.hairline(context),
-    );
+    return Container(height: height, color: XtColors.hairline(context));
   }
 }
 
@@ -1122,6 +1124,109 @@ class XtFieldLabel extends StatelessWidget {
           color: XtColors.textSecondary(context),
         ),
       ),
+    );
+  }
+}
+
+/// Shared desktop breakpoints. The app is a desktop shell, but it still gets
+/// resized down to small windows; these keep layouts from squeezing content.
+class XtBreakpoints {
+  const XtBreakpoints._();
+
+  /// Below this width a side panel becomes an overlay instead of a split.
+  static const double compact = 720;
+
+  /// Below this width secondary columns (tree, details, tools) collapse.
+  static const double medium = 1024;
+
+  /// At or above this width the full three-pane layouts are comfortable.
+  static const double wide = 1360;
+}
+
+/// One row in an [XtContextMenu].
+class XtMenuItem {
+  final String label;
+  final IconData? icon;
+  final VoidCallback? onSelected;
+  final bool enabled;
+  final bool destructive;
+  final ShortcutActivator? shortcut;
+
+  const XtMenuItem({
+    required this.label,
+    this.icon,
+    this.onSelected,
+    this.enabled = true,
+    this.destructive = false,
+    this.shortcut,
+  });
+
+  bool get isSeparator => false;
+}
+
+/// A horizontal rule between groups of context-menu items.
+class XtMenuSeparator extends XtMenuItem {
+  const XtMenuSeparator() : super(label: '');
+
+  @override
+  bool get isSeparator => true;
+}
+
+/// Right-click menu for a desktop row/card. Wraps the child so secondary-click
+/// anywhere on it opens the same menu; a menu with no enabled items is not
+/// shown at all.
+class XtContextMenu extends StatelessWidget {
+  final Widget child;
+  final List<XtMenuItem> items;
+
+  const XtContextMenu({super.key, required this.child, required this.items});
+
+  @override
+  Widget build(BuildContext context) {
+    final rowStyle = Theme.of(context).typography.normal.copyWith(fontSize: 13);
+    final entries = <MenuItem>[];
+    for (final item in items) {
+      if (item.isSeparator) {
+        entries.add(const MenuDivider());
+        continue;
+      }
+      entries.add(
+        MenuButton(
+          enabled: item.enabled && item.onSelected != null,
+          leading: item.icon == null
+              ? null
+              : Icon(
+                  item.icon,
+                  size: 15,
+                  color: item.destructive
+                      ? XtColors.dangerText(context)
+                      : XtColors.textSecondary(context),
+                ),
+          trailing: item.shortcut == null
+              ? null
+              : MenuShortcut(activator: item.shortcut!),
+          onPressed: item.onSelected == null
+              ? null
+              : (context) => item.onSelected!(),
+          child: Text(
+            AppLanguage.tr(context, item.label),
+            style: rowStyle.copyWith(
+              color: item.destructive
+                  ? XtColors.dangerText(context)
+                  : XtColors.textPrimary(context),
+            ),
+          ),
+        ),
+      );
+    }
+    final hasEnabled = items.any(
+      (item) => !item.isSeparator && item.enabled && item.onSelected != null,
+    );
+    if (!hasEnabled) return child;
+    return ContextMenu(
+      items: entries,
+      behavior: HitTestBehavior.translucent,
+      child: child,
     );
   }
 }

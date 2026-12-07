@@ -6,6 +6,7 @@ library;
 
 import 'dart:async';
 
+import 'package:flutter/services.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart';
 
 import '../../bridge/native_bridge.dart';
@@ -73,6 +74,13 @@ class _ForwardsScreenState extends State<ForwardsScreen> {
   bool _drawerOpen = false;
   ForwardRule? _editing;
   final TextEditingController _search = TextEditingController();
+
+  /// Stable identity for the mounted rule editor. Crossing the 720 breakpoint
+  /// moves the editor between the side drawer and the full-page branch; reusing
+  /// the same GlobalKey reparents the existing State (unsaved draft included)
+  /// instead of disposing it. The key is minted anew whenever the edited rule
+  /// changes, matching the old per-rule ValueKey behaviour.
+  GlobalKey _editorKey = GlobalKey();
 
   @override
   void initState() {
@@ -207,6 +215,8 @@ class _ForwardsScreenState extends State<ForwardsScreen> {
     }
     setState(() => _notice = null);
     setState(() {
+      // A fresh draft must not inherit the previous editor's typed fields.
+      if (_editing != null || _drawerOpen) _editorKey = GlobalKey();
       _editing = null;
       _drawerOpen = true;
     });
@@ -214,6 +224,12 @@ class _ForwardsScreenState extends State<ForwardsScreen> {
 
   void _openEdit(ForwardRule rule) {
     setState(() {
+      final current = _editing;
+      if (current == null ||
+          current.sessionId != rule.sessionId ||
+          current.index != rule.index) {
+        _editorKey = GlobalKey();
+      }
       _editing = rule;
       _drawerOpen = true;
     });
@@ -243,28 +259,28 @@ class _ForwardsScreenState extends State<ForwardsScreen> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 16, 16, 4),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            AppLanguage.tr(context, 'Tunnels & Jumps'),
-                            style: theme.typography.bold.copyWith(
-                              fontSize: 18,
-                              color: XtColors.textPrimary(context),
-                            ),
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final narrow = constraints.maxWidth < XtBreakpoints.compact;
+        final list = Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 16, 16, 4),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          AppLanguage.tr(context, 'Tunnels & Jumps'),
+                          style: theme.typography.bold.copyWith(
+                            fontSize: 18,
+                            color: XtColors.textPrimary(context),
                           ),
+                        ),
+                        if (!narrow) ...[
                           const SizedBox(height: 2),
                           Text(
                             AppLanguage.tr(
@@ -277,112 +293,142 @@ class _ForwardsScreenState extends State<ForwardsScreen> {
                             ),
                           ),
                         ],
-                      ),
+                      ],
                     ),
-                    XtActionButton(
-                      key: const ValueKey('forward-new'),
-                      icon: LucideIcons.plus,
-                      label: AppLanguage.tr(context, 'New rule'),
-                      variant: XtActionVariant.primary,
-                      onPressed: _openNew,
-                    ),
-                    const SizedBox(width: 6),
-                    IconToggleButton(
-                      icon: LucideIcons.search,
-                      onPressed: () => setState(() {
-                        _searching = !_searching;
-                        if (!_searching) {
-                          _search.clear();
-                          _query = '';
-                        }
-                      }),
-                    ),
-                    const SizedBox(width: 6),
-                    IconToggleButton(
-                      icon: LucideIcons.refreshCw,
-                      onPressed: () => _reload(),
-                    ),
-                  ],
+                  ),
+                  XtActionButton(
+                    key: const ValueKey('forward-new'),
+                    icon: LucideIcons.plus,
+                    label: narrow ? null : AppLanguage.tr(context, 'New rule'),
+                    variant: XtActionVariant.primary,
+                    tooltip: narrow
+                        ? AppLanguage.tr(context, 'New rule')
+                        : null,
+                    onPressed: _openNew,
+                  ),
+                  const SizedBox(width: 6),
+                  IconToggleButton(
+                    key: const ValueKey('forward-search-toggle'),
+                    icon: LucideIcons.search,
+                    onPressed: () => setState(() {
+                      _searching = !_searching;
+                      if (!_searching) {
+                        _search.clear();
+                        _query = '';
+                      }
+                    }),
+                  ),
+                  const SizedBox(width: 6),
+                  IconToggleButton(
+                    key: const ValueKey('forward-refresh'),
+                    icon: LucideIcons.refreshCw,
+                    onPressed: () => _reload(),
+                  ),
+                ],
+              ),
+            ),
+            if (_searching)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+                child: XtField(
+                  key: const ValueKey('forward-search'),
+                  controller: _search,
+                  autofocus: true,
+                  onChanged: (value) => setState(() => _query = value),
+                  placeholder: AppLanguage.tr(context, 'Search rules'),
                 ),
               ),
-              if (_searching)
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
-                  child: XtField(
-                    key: const ValueKey('forward-search'),
-                    controller: _search,
-                    autofocus: true,
-                    onChanged: (value) => setState(() => _query = value),
-                    placeholder: AppLanguage.tr(context, 'Search rules'),
+            if (_notice != null)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 8,
                   ),
-                ),
-              if (_notice != null)
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 10,
-                      vertical: 8,
-                    ),
-                    decoration: BoxDecoration(
-                      color: XtColors.selected(context),
-                      borderRadius: BorderRadius.circular(XtRadius.field),
-                    ),
-                    child: Text(
-                      AppLanguage.tr(context, _notice!),
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: XtColors.textPrimary(context),
-                      ),
-                    ),
+                  decoration: BoxDecoration(
+                    color: XtColors.selected(context),
+                    borderRadius: BorderRadius.circular(XtRadius.field),
                   ),
-                ),
-              Expanded(
-                child: SingleChildScrollView(
-                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
-                  // Center loosens the scroll view's tight width so the
-                  // ConstrainedBox cap actually applies; without it the cards
-                  // stretch to the window edge.
-                  child: Center(
-                    child: ConstrainedBox(
-                      constraints: const BoxConstraints(maxWidth: 860),
-                      child: _body(theme),
+                  child: Text(
+                    AppLanguage.tr(context, _notice!),
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: XtColors.textPrimary(context),
                     ),
                   ),
                 ),
               ),
-            ],
-          ),
-        ),
-        ClipRect(
-          child: AnimatedContainer(
-            duration: XtMotion.micro,
-            curve: XtMotion.easeOut,
-            width: _drawerOpen ? 340 : 0,
-            child: _drawerOpen
-                ? OverflowBox(
-                    alignment: Alignment.centerRight,
-                    minWidth: 340,
-                    maxWidth: 340,
-                    child: ForwardEditor(
-                      key: ValueKey(
-                        '${_editing?.sessionId}-${_editing?.index}',
+            Expanded(
+              // Blank space right-click: refresh or start a new rule.
+              child: XtContextMenu(
+                items: [
+                  XtMenuItem(
+                    label: 'New rule',
+                    icon: LucideIcons.plus,
+                    onSelected: _openNew,
+                  ),
+                  XtMenuItem(
+                    label: 'Refresh',
+                    icon: LucideIcons.refreshCw,
+                    onSelected: () => _reload(),
+                  ),
+                ],
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  child: SingleChildScrollView(
+                    padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
+                    // Center loosens the scroll view's tight width so the
+                    // ConstrainedBox cap actually applies; without it the cards
+                    // stretch to the window edge.
+                    child: Center(
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 860),
+                        child: _body(theme, narrow: narrow),
                       ),
-                      rule: _editing,
-                      hosts: _sshHosts,
-                      onSave: _save,
-                      onDelete: _editing == null ? null : _delete,
-                      onClose: _closeDrawer,
                     ),
-                  )
-                : const SizedBox.shrink(),
-          ),
-        ),
-      ],
+                  ),
+                ),
+              ),
+            ),
+          ],
+        );
+        if (!_drawerOpen) return list;
+        final editor = ForwardEditor(
+          key: _editorKey,
+          rule: _editing,
+          hosts: _sshHosts,
+          onSave: _save,
+          onDelete: _editing == null ? null : _delete,
+          onClose: _closeDrawer,
+        );
+        // A 340px drawer next to a 260px list is unusable; narrow windows show
+        // the editor over the whole page and go back to the list on close.
+        if (narrow) return editor;
+        return Row(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Expanded(child: list),
+            ClipRect(
+              child: AnimatedContainer(
+                duration: XtMotion.micro,
+                curve: XtMotion.easeOut,
+                width: 340,
+                child: OverflowBox(
+                  alignment: Alignment.centerRight,
+                  minWidth: 340,
+                  maxWidth: 340,
+                  child: editor,
+                ),
+              ),
+            ),
+          ],
+        );
+      },
     );
   }
 
-  Widget _body(ThemeData theme) {
+  Widget _body(ThemeData theme, {required bool narrow}) {
     if (_loading) {
       return Padding(
         padding: const EdgeInsets.all(32),
@@ -485,10 +531,14 @@ class _ForwardsScreenState extends State<ForwardsScreen> {
           for (final rule in rules)
             Padding(
               padding: const EdgeInsets.only(bottom: 8),
-              child: _RuleCard(
-                rule: rule,
-                onEdit: () => _openEdit(rule),
-                onDelete: () => _delete(rule),
+              child: RepaintBoundary(
+                child: _RuleCard(
+                  rule: rule,
+                  compact: narrow,
+                  onEdit: () => _openEdit(rule),
+                  onDelete: () => _delete(rule),
+                  onRefresh: () => _reload(silent: true),
+                ),
               ),
             ),
         if (showJumps) ...[
@@ -527,7 +577,9 @@ class _ForwardsScreenState extends State<ForwardsScreen> {
             for (final jump in _jumps)
               Padding(
                 padding: const EdgeInsets.only(bottom: 8),
-                child: _JumpCard(chain: jump),
+                child: RepaintBoundary(
+                  child: _JumpCard(chain: jump, compact: narrow),
+                ),
               ),
         ],
       ],
@@ -549,8 +601,9 @@ class _ForwardsScreenState extends State<ForwardsScreen> {
 
 class _JumpCard extends StatelessWidget {
   final JumpChain chain;
+  final bool compact;
 
-  const _JumpCard({required this.chain});
+  const _JumpCard({required this.chain, this.compact = false});
 
   @override
   Widget build(BuildContext context) {
@@ -603,17 +656,18 @@ class _JumpCard extends StatelessWidget {
                 ],
               ),
             ),
-            Text(
-              chain.jumps.length == 1
-                  ? AppLanguage.tr(context, 'via 1 jump')
-                  : AppLanguage.tr(context, 'via {count} jumps', {
-                      'count': chain.jumps.length,
-                    }),
-              style: TextStyle(
-                fontSize: 11,
-                color: XtColors.textTertiary(context),
+            if (!compact)
+              Text(
+                chain.jumps.length == 1
+                    ? AppLanguage.tr(context, 'via 1 jump')
+                    : AppLanguage.tr(context, 'via {count} jumps', {
+                        'count': chain.jumps.length,
+                      }),
+                style: TextStyle(
+                  fontSize: 11,
+                  color: XtColors.textTertiary(context),
+                ),
               ),
-            ),
           ],
         ),
       ),
@@ -625,11 +679,15 @@ class _RuleCard extends StatefulWidget {
   final ForwardRule rule;
   final VoidCallback onEdit;
   final VoidCallback onDelete;
+  final VoidCallback? onRefresh;
+  final bool compact;
 
   const _RuleCard({
     required this.rule,
     required this.onEdit,
     required this.onDelete,
+    this.onRefresh,
+    this.compact = false,
   });
 
   @override
@@ -639,12 +697,17 @@ class _RuleCard extends StatefulWidget {
 class _RuleCardState extends State<_RuleCard> {
   bool _hover = false;
 
+  String get _endpoint {
+    final rule = widget.rule;
+    return rule.target.isEmpty ? rule.bind : '${rule.bind} → ${rule.target}';
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final rule = widget.rule;
     final color = _ForwardsScreenState.kindColor(context, rule.kind);
-    return MouseRegion(
+    final card = MouseRegion(
       onEnter: (_) => setState(() => _hover = true),
       onExit: (_) => setState(() => _hover = false),
       child: SizedBox(
@@ -670,72 +733,115 @@ class _RuleCardState extends State<_RuleCard> {
                 child: Icon(LucideIcons.arrowLeftRight, size: 20, color: color),
               ),
               const SizedBox(width: 14),
+              // Double-click opens the rule editor; only the text area owns
+              // the detector so the hover action chips stay single-click.
               Expanded(
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
-                        Flexible(
-                          child: Text(
-                            rule.name.isEmpty ? rule.bind : rule.name,
-                            overflow: TextOverflow.ellipsis,
-                            style: theme.typography.semiBold.copyWith(
-                              fontSize: 15,
-                              color: XtColors.textPrimary(context),
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onDoubleTap: widget.onEdit,
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Flexible(
+                            child: Text(
+                              rule.name.isEmpty ? rule.bind : rule.name,
+                              overflow: TextOverflow.ellipsis,
+                              style: theme.typography.semiBold.copyWith(
+                                fontSize: 15,
+                                color: XtColors.textPrimary(context),
+                              ),
                             ),
                           ),
-                        ),
-                        const SizedBox(width: 8),
-                        XtBadge(
-                          label: _ForwardsScreenState.kindLabel(
-                            context,
-                            rule.kind,
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 3),
-                    Text(
-                      rule.target.isEmpty
-                          ? '${rule.bind}  ·  ${rule.sessionName}'
-                          : '${rule.bind}  →  ${rule.target}  ·  ${rule.sessionName}',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        color: XtColors.textSecondary(context),
+                          if (!widget.compact) ...[
+                            const SizedBox(width: 8),
+                            XtBadge(
+                              label: _ForwardsScreenState.kindLabel(
+                                context,
+                                rule.kind,
+                              ),
+                            ),
+                          ],
+                        ],
                       ),
-                    ),
-                  ],
+                      const SizedBox(height: 3),
+                      Text(
+                        rule.target.isEmpty
+                            ? '${rule.bind}  ·  ${rule.sessionName}'
+                            : '${rule.bind}  →  ${rule.target}  ·  ${rule.sessionName}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          color: XtColors.textSecondary(context),
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
               ),
               if (_hover)
                 Row(
                   children: [
                     XtActionButton(
+                      key: ValueKey(
+                        'forward-edit-${rule.sessionId}-${rule.index}',
+                      ),
                       icon: LucideIcons.pencil,
                       onPressed: widget.onEdit,
                       height: 30,
                       padding: const EdgeInsets.symmetric(horizontal: 8),
                       tooltip: AppLanguage.tr(context, 'Edit rule'),
                     ),
-                    const SizedBox(width: 4),
-                    XtActionButton(
-                      icon: LucideIcons.trash2,
-                      variant: XtActionVariant.danger,
-                      onPressed: widget.onDelete,
-                      height: 30,
-                      padding: const EdgeInsets.symmetric(horizontal: 8),
-                      tooltip: AppLanguage.tr(context, 'Delete rule'),
-                    ),
+                    if (!widget.compact) ...[
+                      const SizedBox(width: 4),
+                      XtActionButton(
+                        key: ValueKey(
+                          'forward-delete-${rule.sessionId}-${rule.index}',
+                        ),
+                        icon: LucideIcons.trash2,
+                        variant: XtActionVariant.danger,
+                        onPressed: widget.onDelete,
+                        height: 30,
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                        tooltip: AppLanguage.tr(context, 'Delete rule'),
+                      ),
+                    ],
                   ],
                 ),
             ],
           ),
         ),
       ),
+    );
+    return XtContextMenu(
+      items: [
+        XtMenuItem(
+          label: 'Edit',
+          icon: LucideIcons.pencil,
+          onSelected: widget.onEdit,
+        ),
+        XtMenuItem(
+          label: 'Copy endpoint',
+          icon: LucideIcons.copy,
+          onSelected: () => Clipboard.setData(ClipboardData(text: _endpoint)),
+        ),
+        const XtMenuSeparator(),
+        XtMenuItem(
+          label: 'Delete',
+          icon: LucideIcons.trash2,
+          destructive: true,
+          onSelected: widget.onDelete,
+        ),
+        XtMenuItem(
+          label: 'Refresh',
+          icon: LucideIcons.refreshCw,
+          onSelected: widget.onRefresh,
+        ),
+      ],
+      child: card,
     );
   }
 }

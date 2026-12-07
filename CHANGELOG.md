@@ -27,6 +27,16 @@ rewrite and are kept for reference only.
 - **Windows MSI 安装包** / A Windows MSI installer alongside the portable zip: a per-machine install into the system-declared Program Files folder, an optional feature tree for the Start-menu shortcut, desktop shortcut and system PATH entry (all selected by default), silent install with `ADDLOCAL`/`REMOVE` and a custom `INSTALLFOLDER`, and Change/Repair/uninstall from Apps & features.
 - **Windows 安装器状态与安全边界** / The installer records the install directory in `HKLM\SOFTWARE\XenTerm` for upgrades, repair and Change, owns only the PATH entry it added (a pre-existing PATH entry is never removed), and keeps `%APPDATA%` user data on uninstall.
 - **界面语言选择** / A persisted interface-language choice (English / 简体中文) in Settings, covering the navigation rail and the Settings screen.
+- **ZMODEM 桌面端支持** / ZMODEM transfers in the desktop UI: `sz` asks for confirmation and then downloads into the download folder, with progress in the terminal status line, and `rz` asks for local files with a native file picker before uploading over the existing PTY.
+- **WebDAV 手动同步** / Manual WebDAV sync of connections in Settings → Sync: upload the encrypted configuration or download and import it, with URL/account/remote-path settings.
+- **命令栏与历史** / An optional terminal command bar with a persisted history (↑/↓ recall, clear), saved through the same profile as the CLI and MCP.
+- **更新检查** / An update check against GitHub Releases: Settings → About can check on demand, and with automatic checks enabled a newer build is announced at startup with a link.
+- **桌面右键菜单与响应式布局** / Desktop context menus across hosts, SFTP files, tabs, logs, credentials, snippets and forwards; double-click opens, terminal Ctrl+Shift+C/V copy/paste, and every screen now adapts down to a 600px window (SFTP tree/browser, panels, tab strips and tool panels collapse instead of overflowing).
+- **SFTP 桌面化** / The SFTP view was rebuilt around desktop semantics: single-click selects, double-click opens, keyboard navigation (Enter/Backspace/Delete/F5), right-click actions, transfer progress isolated from the file list, and a responsive tree/list/preview layout.
+
+- **桌面端鼠标追踪** / Mouse tracking in the desktop terminal: clicks, drags and wheel scrolls are encoded by the Rust core (X10 / SGR / UTF-8) and forwarded to applications that request mouse reporting, with a Settings → Terminal switch to keep pointer events local.
+- **设置 → MCP** / A Settings → MCP page for the MCP service: enable it, choose restricted/full access, gate saved credentials, commands and file transfers independently, and opt into execution history with a retention period.
+- **下载询问设置** / An "Always ask where to save downloads" switch in Settings → SFTP; when off, the configured download folder is used directly.
 
 ### Changed / 改进
 - **终端输入与窗口缩放更顺滑** / Smoother terminal input and window resizing: the Flutter pane now pulls frames on a vsync-aligned pump (key echo appears within one frame instead of waiting for a 60 ms timer), replays a cached painted frame while the window is resized or zoomed, coalesces PTY resizes during native window transitions, and the Rust core writes the screen snapshot JSON directly into a pre-sized buffer (no per-cell `serde_json::Value` tree and a shorter engine-lock hold).
@@ -36,6 +46,7 @@ rewrite and are kept for reference only.
 - **文档与工作流整理** / Documentation and workflows refreshed: new README, a condensed CHANGELOG, updated third-party notices, and release automation for the new layout.
 - **Windows MSI 不再写死安装路径** / The Windows MSI defaults to the system-declared Program Files folder and restores a custom `INSTALLFOLDER` from `HKLM\SOFTWARE\XenTerm` for upgrades, repair and Change.
 - **MSI 构建依赖 cl.exe** / Building the MSI now compiles its two immediate custom actions with the MSVC toolchain that the Flutter Windows desktop build already requires; WiX 3.14.1 is still installed by `scripts/install-wix.ps1`.
+- **桥接设置面扩展** / The FFI settings surface now also carries mouse forwarding, the download-prompt preference and the MCP permission gates, so the desktop settings page and the CLI/MCP service share one persisted configuration.
 
 ### Removed / 移除
 - **旧界面资源** / Removed the previous desktop UI sources, screenshots and component licences.

@@ -19,9 +19,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::config::{ConfigStore, SessionKind};
 use crate::session::protocol::{
     CredentialReply, CredentialResponder, HostKeyResponder, MfaResponder, ResourceMonitorState,
-    RuntimeTunnelInfo, SessionEvent, SessionHandle,
+    RuntimeTunnelInfo, SessionEvent, SessionHandle, ZmodemFilesResponder, ZmodemReceiveResponder,
 };
-use crate::terminal::{push_json_string, TerminalEngine};
+use crate::terminal::encode_pasted_text;
+use crate::terminal::{
+    encode_mouse_event, mouse_report, push_json_string, MouseEventKind, MouseProtocolMode,
+    TerminalEngine,
+};
 use serde_json::{json, Value};
 
 /// One pending blocking prompt (host key / credentials / MFA), answered by the
@@ -46,6 +50,14 @@ enum PendingPrompt {
         prompt: String,
         echo: bool,
         responder: MfaResponder,
+    },
+    ZmodemFiles {
+        responder: ZmodemFilesResponder,
+    },
+    ZmodemReceive {
+        name: String,
+        size: u64,
+        responder: ZmodemReceiveResponder,
     },
 }
 
@@ -155,8 +167,16 @@ fn resource_state_name(state: ResourceMonitorState) -> &'static str {
     }
 }
 
-fn pending_prompt_json(entry: &PromptEntry) -> Value {
-    match &entry.prompt {
+fn pending_prompt_json(entry: &PromptEntry) -> Option<Value> {
+    let expired = match &entry.prompt {
+        PendingPrompt::ZmodemFiles { responder } => responder.is_cancelled(),
+        PendingPrompt::ZmodemReceive { responder, .. } => responder.is_cancelled(),
+        _ => false,
+    };
+    if expired {
+        return None;
+    }
+    Some(match &entry.prompt {
         PendingPrompt::HostKey {
             host,
             port,
@@ -193,7 +213,17 @@ fn pending_prompt_json(entry: &PromptEntry) -> Value {
             "prompt": prompt,
             "echo": echo,
         }),
-    }
+        PendingPrompt::ZmodemFiles { .. } => json!({
+            "id": entry.id,
+            "kind": "zmodem_files",
+        }),
+        PendingPrompt::ZmodemReceive { name, size, .. } => json!({
+            "id": entry.id,
+            "kind": "zmodem_receive",
+            "name": name,
+            "size": size,
+        }),
+    })
 }
 
 /// Append an optional `serde_json::Value` (small metadata such as the pending
@@ -393,6 +423,55 @@ impl TerminalSession {
                                 responder,
                             });
                         }
+                        SessionEvent::ZmodemUploadPrompt { responder } => {
+                            pump.set_prompt(PendingPrompt::ZmodemFiles { responder });
+                        }
+                        SessionEvent::ZmodemReceivePrompt {
+                            name,
+                            size,
+                            responder,
+                        } => {
+                            pump.set_prompt(PendingPrompt::ZmodemReceive {
+                                name,
+                                size,
+                                responder,
+                            });
+                        }
+                        SessionEvent::SftpTransfer {
+                            name,
+                            is_upload,
+                            transferred,
+                            total,
+                            state,
+                            msg,
+                            ..
+                        } => {
+                            // ZMODEM transfers report through the same event
+                            // SFTP uses; the terminal has no transfer strip, so
+                            // project them into the status line the tools panel
+                            // already draws.
+                            let text = match state {
+                                1 => {
+                                    format!("{} {name}", if is_upload { "✓ ↑" } else { "✓ ↓" })
+                                }
+                                2 => format!("✗ {name}: {msg}"),
+                                _ => {
+                                    let percent = if total > 0 {
+                                        (transferred.saturating_mul(100) / total).min(100)
+                                    } else {
+                                        0
+                                    };
+                                    format!(
+                                        "{} {name} {percent}%",
+                                        if is_upload { "↑" } else { "↓" }
+                                    )
+                                }
+                            };
+                            if let Ok(mut slot) = pump.status.lock() {
+                                *slot = text;
+                            }
+                            pump.version.fetch_add(1, Ordering::SeqCst);
+                        }
                         SessionEvent::ResourceStats {
                             cpu_sampled,
                             cpu_percent,
@@ -515,6 +594,7 @@ impl TerminalSession {
             cursor_hidden,
             application_cursor,
             alternate,
+            mouse_tracking,
             rows_json,
         ) = {
             let engine = match self.engine.lock() {
@@ -531,6 +611,7 @@ impl TerminalSession {
                 engine.cursor_hidden(),
                 engine.application_cursor(),
                 engine.alternate_screen(),
+                engine.mouse_protocol_mode() != MouseProtocolMode::None,
                 engine.snapshot_rows_json(),
             )
         };
@@ -538,7 +619,7 @@ impl TerminalSession {
             .prompt
             .lock()
             .ok()
-            .and_then(|slot| slot.as_ref().map(pending_prompt_json));
+            .and_then(|slot| slot.as_ref().and_then(pending_prompt_json));
         let status = self
             .status
             .lock()
@@ -565,7 +646,8 @@ impl TerminalSession {
              \"cursor\":[{cursor_row},{cursor_col}],\
              \"cursorHidden\":{cursor_hidden},\
              \"applicationCursor\":{application_cursor},\
-             \"alternate\":{alternate}"
+             \"alternate\":{alternate},\
+             \"mouseTracking\":{mouse_tracking}"
         ));
         out.push_str(",\"status\":");
         push_json_string(&mut out, &status);
@@ -618,6 +700,47 @@ impl TerminalSession {
         self.handle.send_raw(bytes.to_vec());
     }
 
+    /// Sends a clipboard paste with the session's bracketed-paste mode
+    /// honoured and newlines normalised the way the terminal expects.
+    pub fn paste(&self, text: &str) {
+        let bracketed = {
+            let engine = match self.engine.lock() {
+                Ok(engine) => engine,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            engine.bracketed_paste()
+        };
+        let bytes = encode_pasted_text(text, bracketed);
+        if !bytes.is_empty() {
+            self.handle.send_raw(bytes);
+        }
+    }
+
+    /// Forward one pointer gesture to the remote application.
+    ///
+    /// The core owns the xterm mouse encoding (X10 / SGR / UTF-8) and the
+    /// per-mode filtering, so the frontend only says what the user did in grid
+    /// cells and never has to track 1000/1002/1003 state itself. Returns false
+    /// when the remote application is not tracking the mouse or the mode does
+    /// not report that gesture; the caller then leaves the event alone.
+    pub fn send_mouse(&self, kind: MouseEventKind, button: i32, col: i32, row: i32) -> bool {
+        let bytes = {
+            let engine = match self.engine.lock() {
+                Ok(engine) => engine,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let mode = engine.mouse_protocol_mode();
+            let Some((encoded_button, release)) = mouse_report(mode, kind, button) else {
+                return false;
+            };
+            let (rows, cols) = engine.size();
+            let encoding = engine.mouse_protocol_encoding();
+            encode_mouse_event(encoded_button, release, col, row, cols, rows, encoding)
+        };
+        self.handle.send_raw(bytes);
+        true
+    }
+
     pub fn resize(&self, cols: u16, rows: u16) {
         if let Ok(mut engine) = self.engine.lock() {
             engine.resize(rows, cols);
@@ -628,6 +751,24 @@ impl TerminalSession {
     }
 
     pub fn close(&self) {
+        // A pump blocked on a ZMODEM prompt otherwise holds the session and
+        // its SSH channel for the full timeout; cancelling the responder
+        // unblocks it so the queued Close command runs.
+        if let Ok(mut slot) = self.prompt.lock() {
+            if let Some(entry) = slot.take() {
+                match entry.prompt {
+                    PendingPrompt::ZmodemFiles { responder } => responder.cancel(),
+                    PendingPrompt::ZmodemReceive { responder, .. } => responder.cancel(),
+                    other => {
+                        *slot = Some(PromptEntry {
+                            id: entry.id,
+                            prompt: other,
+                        })
+                    }
+                }
+            }
+        }
+        self.version.fetch_add(1, Ordering::SeqCst);
         self.handle.close();
     }
 
@@ -671,8 +812,53 @@ impl TerminalSession {
                     responder.respond(None);
                 }
             }
+            PendingPrompt::ZmodemFiles { responder } => {
+                // The generic prompt answer has no file list; treat it as a
+                // cancel so the blocked `rz` never waits for an answer that
+                // cannot arrive through this path.
+                responder.respond(None);
+            }
+            PendingPrompt::ZmodemReceive { responder, .. } => {
+                responder.respond(accept);
+            }
         }
         self.version.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Answers a pending `rz` upload prompt with the files the user picked.
+    /// `None` cancels the transfer. Returns false when the prompt id no longer
+    /// matches (missing prompt, already answered, or not a file prompt).
+    pub fn answer_transfer_files(&self, id: u64, files: Option<Vec<String>>) -> bool {
+        let entry = self.prompt.lock().ok().and_then(|mut slot| {
+            let matches = matches!(
+                slot.as_ref(),
+                Some(PromptEntry {
+                    id: prompt_id,
+                    prompt: PendingPrompt::ZmodemFiles { .. },
+                }) if *prompt_id == id
+            );
+            if matches {
+                slot.take()
+            } else {
+                None
+            }
+        });
+        let Some(entry) = entry else { return false };
+        let PendingPrompt::ZmodemFiles { responder } = entry.prompt else {
+            return false;
+        };
+        if responder.is_cancelled() {
+            return false;
+        }
+        let files = files.map(|paths| {
+            paths
+                .into_iter()
+                .map(std::path::PathBuf::from)
+                .collect::<Vec<_>>()
+        });
+        responder.respond(files);
+        self.version.fetch_add(1, Ordering::SeqCst);
+        true
     }
 }
 
@@ -1406,6 +1592,8 @@ impl SftpSession {
                     responder.respond(None);
                 }
             }
+            PendingPrompt::ZmodemFiles { responder } => responder.respond(None),
+            PendingPrompt::ZmodemReceive { responder, .. } => responder.respond(false),
         }
         self.version.fetch_add(1, Ordering::SeqCst);
     }
@@ -1465,7 +1653,7 @@ impl SftpSession {
             .prompt
             .lock()
             .ok()
-            .and_then(|slot| slot.as_ref().map(pending_prompt_json));
+            .and_then(|slot| slot.as_ref().and_then(pending_prompt_json));
         json!({
             "path": state.path,
             "entries": entries,

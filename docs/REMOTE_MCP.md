@@ -48,7 +48,7 @@ Existing profile settings remain authoritative:
 The command permission permits arbitrary non-interactive commands on saved SSH
 sessions, under each session's remote account. XenTerm does not add a per-operation
 risk approval gate. Optional personal execution history is off by default and can
-be enabled in Settings > MCP & permissions; enabling history never grants access.
+be enabled in Settings > MCP; enabling history never grants access.
 
 The file permission is broad: clients may read/write remote paths accessible to
 the saved SSH account, upload local files readable by the service OS account, and

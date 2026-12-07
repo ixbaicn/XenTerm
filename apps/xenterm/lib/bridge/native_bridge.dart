@@ -37,6 +37,16 @@ typedef _InputC = Int32 Function(Uint64, Pointer<Uint8>, UintPtr);
 typedef _Input = int Function(int, Pointer<Uint8>, int);
 typedef _ResizeC = Int32 Function(Uint64, Uint32, Uint32);
 typedef _Resize = int Function(int, int, int);
+typedef _HandleJsonC = Int32 Function(Uint64, Pointer<Utf8>);
+typedef _HandleJson = int Function(int, Pointer<Utf8>);
+typedef _AnswerFilesC = Int32 Function(Uint64, Uint64, Pointer<Utf8>);
+typedef _AnswerFiles = int Function(int, int, Pointer<Utf8>);
+typedef _IntPtrC = Pointer<Utf8> Function(Int32);
+typedef _IntPtr = Pointer<Utf8> Function(int);
+typedef _JsonIntC = Int32 Function(Pointer<Utf8>);
+typedef _JsonInt = int Function(Pointer<Utf8>);
+typedef _VoidIntC = Int32 Function();
+typedef _VoidInt = int Function();
 typedef _CloseC = Int32 Function(Uint64);
 typedef _Close = int Function(int);
 typedef _IndexDeleteC = Pointer<Utf8> Function(Int64);
@@ -117,7 +127,8 @@ class NativeBridge {
       }
     }
     _instance = null;
-    loadError = 'xenterm_bridge library not found '
+    loadError =
+        'xenterm_bridge library not found '
         '(tried ${errors.join('; ')})';
     return _instance;
   }
@@ -154,7 +165,9 @@ class NativeBridge {
     final beside = dir.uri.resolve(name).toFilePath();
     if (isMacOS ?? Platform.isMacOS) {
       // xenterm_app.app/Contents/MacOS/<exe> -> Contents/Frameworks/<lib>
-      final frameworks = dir.parent.uri.resolve('Frameworks/$name').toFilePath();
+      final frameworks = dir.parent.uri
+          .resolve('Frameworks/$name')
+          .toFilePath();
       return [frameworks, beside];
     }
     if (isLinux ?? Platform.isLinux) {
@@ -222,11 +235,32 @@ class NativeBridge {
   late final _Resize _resize = _lib.lookupFunction<_ResizeC, _Resize>(
     'xenterm_session_resize',
   );
+  late final _HandleJson _sessionMouse = _lib
+      .lookupFunction<_HandleJsonC, _HandleJson>('xenterm_session_mouse');
+  late final _HandleJson _sessionPaste = _lib
+      .lookupFunction<_HandleJsonC, _HandleJson>('xenterm_session_paste');
   late final _Close _close = _lib.lookupFunction<_CloseC, _Close>(
     'xenterm_session_close',
   );
   late final _Answer _answer = _lib.lookupFunction<_AnswerC, _Answer>(
     'xenterm_session_answer_prompt',
+  );
+  late final _AnswerFiles _answerFiles = _lib
+      .lookupFunction<_AnswerFilesC, _AnswerFiles>(
+        'xenterm_session_answer_files',
+      );
+  late final _PtrFn _commandHistory = _lib.lookupFunction<_PtrFnC, _PtrFn>(
+    'xenterm_command_history_json',
+  );
+  late final _JsonInt _commandHistoryPush = _lib
+      .lookupFunction<_JsonIntC, _JsonInt>('xenterm_command_history_push');
+  late final _VoidInt _commandHistoryClear = _lib
+      .lookupFunction<_VoidIntC, _VoidInt>('xenterm_command_history_clear');
+  late final _PtrFn _checkUpdate = _lib.lookupFunction<_PtrFnC, _PtrFn>(
+    'xenterm_check_update',
+  );
+  late final _IntPtr _webdavSync = _lib.lookupFunction<_IntPtrC, _IntPtr>(
+    'xenterm_webdav_sync',
   );
   late final _PtrFn _quickCommands = _lib.lookupFunction<_PtrFnC, _PtrFn>(
     'xenterm_quick_commands_json',
@@ -424,14 +458,9 @@ class NativeBridge {
 
   /// Imports a portable profile. `dryRun` validates without touching the
   /// store; applying is append-only (existing sessions are never rewritten).
-  Map<String, dynamic> profileImport(String json, bool dryRun) =>
-      jsonDecode(
-        _callWith(
-          _profileImport,
-          jsonEncode({'json': json, 'dry_run': dryRun}),
-        ),
-      )
-          as Map<String, dynamic>;
+  Map<String, dynamic> profileImport(String json, bool dryRun) => jsonDecode(
+    _callWith(_profileImport, jsonEncode({'json': json, 'dry_run': dryRun})),
+  ) as Map<String, dynamic>;
 
   // ── Terminal sessions ──────────────────────────────────────────────────
 
@@ -477,6 +506,52 @@ class NativeBridge {
 
   bool resizeSession(int handle, int cols, int rows) =>
       _resize(handle, cols, rows) == 1;
+
+  /// Forwards one pointer gesture to the remote application. The core applies
+  /// the xterm mouse encoding and filters gestures by the mode the remote asked
+  /// for, so this returns false when the application is not tracking the mouse.
+  bool sessionMouse(
+    int handle, {
+    required String kind,
+    int button = -1,
+    required int col,
+    required int row,
+  }) {
+    final payload = jsonEncode({
+      'kind': kind,
+      'button': button,
+      'col': col,
+      'row': row,
+    });
+    final pointer = payload.toNativeUtf8();
+    try {
+      return _sessionMouse(handle, pointer) == 1;
+    } finally {
+      malloc.free(pointer);
+    }
+  }
+
+  /// Answers a pending `rz` upload prompt with local file paths.
+  /// An empty list cancels the transfer.
+  bool answerSessionFiles(int handle, int promptId, List<String> files) {
+    final pointer = jsonEncode(files).toNativeUtf8();
+    try {
+      return _answerFiles(handle, promptId, pointer) == 1;
+    } finally {
+      malloc.free(pointer);
+    }
+  }
+
+  /// Pastes clipboard text into the session (core applies bracketed-paste
+  /// mode and newline normalisation).
+  bool sessionPaste(int handle, String text) {
+    final pointer = jsonEncode({'text': text}).toNativeUtf8();
+    try {
+      return _sessionPaste(handle, pointer) == 1;
+    } finally {
+      malloc.free(pointer);
+    }
+  }
 
   bool closeSession(int handle) => _close(handle) == 1;
 
@@ -607,6 +682,36 @@ class NativeBridge {
   Map<String, dynamic> setSettings(Map<String, dynamic> values) =>
       jsonDecode(_callWith(_settingsSet, jsonEncode(values)))
           as Map<String, dynamic>;
+
+  /// The persisted command-bar history, oldest first.
+  List<String> commandHistory() {
+    final pointer = _commandHistory();
+    if (pointer == nullptr) return const [];
+    final decoded = jsonDecode(_take(pointer));
+    if (decoded is! List) return const [];
+    return decoded.whereType<String>().toList(growable: false);
+  }
+
+  bool pushCommandHistory(String command) {
+    final pointer = jsonEncode({'command': command}).toNativeUtf8();
+    try {
+      return _commandHistoryPush(pointer) == 1;
+    } finally {
+      malloc.free(pointer);
+    }
+  }
+
+  bool clearCommandHistory() => _commandHistoryClear() == 1;
+
+  /// Checks GitHub Releases for a newer build. Network I/O: call from an
+  /// isolate so the UI frame is never held.
+  Map<String, dynamic> checkForUpdate() =>
+      (jsonDecode(_take(_checkUpdate())) as Map).cast<String, dynamic>();
+
+  /// Runs one manual WebDAV sync; `upload` pushes instead of fetching.
+  Map<String, dynamic> webdavSync({required bool upload}) =>
+      (jsonDecode(_take(_webdavSync(upload ? 1 : 0))) as Map)
+          .cast<String, dynamic>();
 
   // ── Serial ports ───────────────────────────────────────────────────────
 
@@ -1072,6 +1177,31 @@ class CoreSettings {
   final bool sftpFollowCd;
   final String downloadDir;
 
+  /// Forward pointer events to terminal applications that request mouse
+  /// reporting (xterm 1000/1002/1003).
+  final bool mouseTracking;
+
+  /// Prompt for a directory even when [downloadDir] is configured.
+  final bool downloadAlwaysAsk;
+
+  /// MCP service settings. The desktop UI can configure them for the stdio /
+  /// HTTP MCP server (`xenterm mcp serve`), which reads the same profile.
+  final bool mcpEnabled;
+  final String mcpAccessMode;
+  final bool mcpUseSavedCredentials;
+  final bool mcpAllowCommands;
+  final bool mcpAllowFileTransfers;
+  final bool mcpExecutionLogEnabled;
+  final int mcpExecutionLogRetentionDays;
+  final bool hideCmdBar;
+  final bool updateCheckEnabled;
+  final bool webdavEnabled;
+  final String webdavUrl;
+  final String webdavUsername;
+  final String webdavRemotePath;
+  final bool webdavAcceptInvalidCerts;
+  final bool webdavHasPassword;
+
   const CoreSettings({
     this.sessionLogs = false,
     this.cursorStyle = 'block',
@@ -1080,6 +1210,23 @@ class CoreSettings {
     this.bold = false,
     this.sftpFollowCd = true,
     this.downloadDir = '',
+    this.mouseTracking = true,
+    this.downloadAlwaysAsk = false,
+    this.mcpEnabled = false,
+    this.mcpAccessMode = 'restricted',
+    this.mcpUseSavedCredentials = false,
+    this.mcpAllowCommands = false,
+    this.mcpAllowFileTransfers = false,
+    this.mcpExecutionLogEnabled = false,
+    this.mcpExecutionLogRetentionDays = 7,
+    this.hideCmdBar = false,
+    this.updateCheckEnabled = true,
+    this.webdavEnabled = false,
+    this.webdavUrl = '',
+    this.webdavUsername = '',
+    this.webdavRemotePath = 'xenterm-connections.json',
+    this.webdavAcceptInvalidCerts = false,
+    this.webdavHasPassword = false,
   });
 
   factory CoreSettings.fromCoreJson(Map<String, dynamic> json) => CoreSettings(
@@ -1090,6 +1237,26 @@ class CoreSettings {
     bold: json['bold'] as bool? ?? false,
     sftpFollowCd: json['sftp_follow_cd'] as bool? ?? true,
     downloadDir: (json['download_dir'] as String?) ?? '',
+    mouseTracking: json['mouse_tracking'] as bool? ?? true,
+    downloadAlwaysAsk: json['download_always_ask'] as bool? ?? false,
+    mcpEnabled: json['mcp_enabled'] as bool? ?? false,
+    mcpAccessMode: (json['mcp_access_mode'] as String?) ?? 'restricted',
+    mcpUseSavedCredentials: json['mcp_use_saved_credentials'] as bool? ?? false,
+    mcpAllowCommands: json['mcp_allow_commands'] as bool? ?? false,
+    mcpAllowFileTransfers: json['mcp_allow_file_transfers'] as bool? ?? false,
+    mcpExecutionLogEnabled: json['mcp_execution_log_enabled'] as bool? ?? false,
+    mcpExecutionLogRetentionDays:
+        (json['mcp_execution_log_retention_days'] as num?)?.toInt() ?? 7,
+    hideCmdBar: json['hide_cmd_bar'] as bool? ?? false,
+    updateCheckEnabled: json['update_check_enabled'] as bool? ?? true,
+    webdavEnabled: json['webdav_enabled'] as bool? ?? false,
+    webdavUrl: (json['webdav_url'] as String?) ?? '',
+    webdavUsername: (json['webdav_username'] as String?) ?? '',
+    webdavRemotePath:
+        (json['webdav_remote_path'] as String?) ?? 'xenterm-connections.json',
+    webdavAcceptInvalidCerts:
+        json['webdav_accept_invalid_certs'] as bool? ?? false,
+    webdavHasPassword: json['webdav_has_password'] as bool? ?? false,
   );
 }
 
