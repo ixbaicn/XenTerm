@@ -29,6 +29,8 @@ rewrite and are kept for reference only.
 
 ### Changed / 改进
 - **终端输入与窗口缩放更顺滑** / Smoother terminal input and window resizing: the Flutter pane now pulls frames on a vsync-aligned pump (key echo appears within one frame instead of waiting for a 60 ms timer), replays a cached painted frame while the window is resized or zoomed, coalesces PTY resizes during native window transitions, and the Rust core writes the screen snapshot JSON directly into a pre-sized buffer (no per-cell `serde_json::Value` tree and a shorter engine-lock hold).
+- **主机详情改为可调整的分割面板** / The host details panel is now a split pane instead of an overlay: the host grid reflows beside it, the divider between them can be dragged to change the panel width (300–560px, bounded so the grid keeps room), and the panel still slides in with a composited transform so the animation does not relayout the grid per frame.
+- **主机详情主操作改为“保存并连接”** / The details panel now has one primary action, "Save & Connect": it persists the edited fields (creating the stored row first for a draft) and then opens the session. The redundant header save button was removed.
 - **仓库重组** / The repository is organised around `crates/xenterm` (Rust core) and `apps/xenterm` (Flutter UI), with the FFI bridge in `apps/xenterm/native`.
 - **文档与工作流整理** / Documentation and workflows refreshed: new README, a condensed CHANGELOG, updated third-party notices, and release automation for the new layout.
 
@@ -38,6 +40,7 @@ rewrite and are kept for reference only.
 ### Fixed / 修复
 - **切换标签后键盘输入错位** / Keystrokes no longer go to the previously focused hidden terminal tab: switching tabs, closing the SFTP view or returning from Home focuses the visible pane, and a hidden pane never consumes keys.
 - **重连后终端尺寸停在 80×24** / Reconnect now applies the real grid to the new PTY instead of leaving it at the initial 80×24.
+- **从详情面板连接会丢掉未保存的编辑** / Connecting from the host details panel no longer discards edited fields: the session starts from the just-saved row, an invalid draft shows its validation error instead of connecting, and a host-list refresh failure surfaces an error instead of connecting stale data. Switching hosts in the open panel also clears the previous host's typed credentials and auth choice, and Telnet hosts without a username can save and connect again.
 - **串口连接可删除** / Saved serial connections now offer the same "Remove host" action as SSH, Telnet and local sessions, from a shared drawer menu.
 - **Linux 启动找不到桥接库** / The Flutter bundle now loads `libxenterm_bridge.so` from the executable's directory instead of relying on the working directory.
 - **macOS 标题栏避让系统按钮** / The macOS titlebar now reserves the native close/minimize/zoom buttons instead of drawing the hamburger underneath them, drops the duplicate Windows-style window controls, and reclaims the inset in fullscreen.

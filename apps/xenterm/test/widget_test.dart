@@ -39,11 +39,14 @@ void main() {
         XenTermApp(hostsLoader: () async => kSampleHosts),
       );
       await tester.pumpAndSettle();
-      // The hover pencil opens the details drawer (edit path).
+      // The hover pencil opens the details split (edit path).
       await tester.tap(find.byKey(const ValueKey('edit-gw2')));
       await tester.pumpAndSettle();
       expect(find.text('Host Details'), findsOneWidget);
-      await tester.tap(find.text('Connect').last);
+      // The split keeps the cards visible beside the panel; a card click is the
+      // fast connect path (Save & Connect needs the core bridge, absent here).
+      // The drawer's label field repeats the name, so take the card's text.
+      await tester.tap(find.text('gateway-test02').first);
       await tester.pumpAndSettle();
 
       expect(find.byKey(const ValueKey('terminal-view')), findsOneWidget);
