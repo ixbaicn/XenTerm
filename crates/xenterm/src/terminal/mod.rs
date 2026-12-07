@@ -4,7 +4,7 @@ mod state;
 #[path = "impls/engine.rs"]
 mod engine;
 pub(crate) use engine::{
-    MouseProtocolEncoding, MouseProtocolMode, TerminalCell, TerminalColor, TerminalEngine,
+    push_json_string, MouseProtocolEncoding, MouseProtocolMode, TerminalColor, TerminalEngine,
 };
 
 #[path = "impls/charset.rs"]

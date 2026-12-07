@@ -3,26 +3,35 @@
 /// handling (host key / credentials / MFA) and a reconnect action.
 ///
 /// The bridge exposes a cheap version counter, so the pane only pays for a
-/// snapshot when the screen actually changed. The poll runs while the pane is
-/// the visible foreground workspace of a resumed app; hidden tabs, the Home
-/// screen, a minimised/unfocused window and the native window's own
-/// resize/zoom/minimize animation ([windowActivity]) cancel the timer entirely.
-/// When active, the pane starts at a fast cadence for interactive output and
-/// backs off to a slow one while the screen is quiet, pulling immediately again
-/// on key input.
+/// snapshot when the screen actually changed. While the pane is the visible
+/// foreground workspace of a resumed app, a [Ticker] reads that counter once
+/// per vsync: a tick runs before the frame builds, so output that arrived since
+/// the previous frame is painted in the same frame (at most one frame of added
+/// latency) instead of waiting for a free-running timer to land. Interaction
+/// and output keep the pump hot; after a quiet second it drops to a slow
+/// catch-up timer, so an idle terminal does not keep the app at 60 fps. Hidden
+/// tabs, the Home screen, a minimised/unfocused window and the native window's
+/// own resize/zoom/minimize animation ([windowActivity]) stop the pump
+/// entirely.
 ///
-/// Screen refreshes are published through value notifiers that only the canvas
-/// subscribes to, so a tick repaints the terminal surface without rebuilding
-/// the 300px tools panel (which gets a throttled derived snapshot), the search
-/// field or the snippet list.
+/// Two costs are kept off the frame budget. Screen refreshes are published
+/// through value notifiers that only the canvas subscribes to (the 300px tools
+/// panel gets a throttled derived snapshot), and the canvas caches its painted
+/// content as one `ui.Picture`: a window resize repaints the surface every
+/// animation frame, and replaying one recorded picture is far cheaper than
+/// re-laying-out the whole grid each time. PTY resizes are coalesced for the
+/// same reason — a rio-vt reflow plus a window-change message per resize frame
+/// is wasted work that competes with the window animation.
 library;
 
 import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart';
 
@@ -49,14 +58,13 @@ const _terminalFallbacks = <String>[
   'monospace',
 ];
 
-/// Poll cadence while output is flowing (16 fps: smooth for a shell).
-const _activePoll = Duration(milliseconds: 60);
+/// Quiet frames (~1 s at 60 Hz) before the vsync pump backs off to a timer.
+const _quietFramesBeforeIdle = 60;
 
-/// Poll cadence after the screen has been quiet for [_quietTicksBeforeBackoff].
-const _idlePoll = Duration(milliseconds: 240);
-
-/// Consecutive unchanged polls before backing off to [_idlePoll].
-const _quietTicksBeforeBackoff = 10;
+/// Catch-up cadence while the screen is quiet: enough to notice unsolicited
+/// output (a build finishing, a new prompt) without keeping the app at 60 fps
+/// for a terminal nobody is touching.
+const _idlePollInterval = Duration(milliseconds: 240);
 
 /// The tools panel only redraws on this cadence (4 Hz) at most.
 const _panelRefresh = Duration(milliseconds: 250);
@@ -76,6 +84,13 @@ String _terminalFontFamily(AppFonts fonts) {
 abstract interface class TerminalSession {
   /// Cheap change counter: the pane only pulls a snapshot when it advances.
   int get version;
+
+  /// Change counter for the visible grid only (PTY output and resize).
+  ///
+  /// Metadata-only bumps — resource samples, status text, prompts — advance
+  /// [version] but not this one, so the pump can tell interactive output from
+  /// background churn and stay off the vsync loop while the shell is idle.
+  int get gridVersion;
 
   /// The decoded core snapshot for the current [version], or null.
   Map<String, dynamic>? snapshot();
@@ -103,6 +118,9 @@ class _NativeTerminalSession implements TerminalSession {
 
   @override
   int get version => _bridge.sessionVersion(_handle);
+
+  @override
+  int get gridVersion => _bridge.sessionGridVersion(_handle);
 
   @override
   Map<String, dynamic>? snapshot() {
@@ -201,8 +219,18 @@ class TerminalView extends StatefulWidget {
 class _TerminalViewState extends State<TerminalView>
     with WidgetsBindingObserver {
   TerminalSession? _session;
-  Timer? _poll;
-  bool _pollFast = false;
+
+  /// Frame-aligned pump: one cheap version read per vsync while active.
+  Ticker? _pump;
+
+  /// Slow catch-up timer used once the pump has gone quiet.
+  Timer? _idleTimer;
+
+  /// Zero-delay pull used when the pump (re)starts or the pane activates.
+  Timer? _warmupPull;
+
+  /// Consecutive pumped frames that saw no change.
+  int _quietFrames = 0;
 
   /// Whether the app window is foreground/resumed (lifecycle observer).
   bool _foreground = true;
@@ -217,11 +245,26 @@ class _TerminalViewState extends State<TerminalView>
   bool _starting = true;
   TerminalSessionStatus _status = TerminalSessionStatus.connecting;
   int _lastVersion = 0;
-  int _quietTicks = 0;
+  int _lastGridVersion = 0;
   DateTime _lastPanelPublish = DateTime.fromMillisecondsSinceEpoch(0);
   String _search = '';
   List<QuickCommand> _snippets = const [];
   int _lastCommand = 0;
+
+  // The 300px panel does not depend on the window size, yet this view is
+  // rebuilt on every window-resize frame. Reusing the identical widget
+  // instance lets Flutter skip that subtree entirely.
+  Widget? _panel;
+  TerminalPanelData? _panelData;
+  TerminalSessionStatus? _panelStatus;
+  String? _panelSearch;
+  List<QuickCommand>? _panelSnippets;
+  AppFonts? _panelFonts;
+
+  /// Terminal font size the cached panel was built for. [AppFonts] mutates in
+  /// place (the instance identity never changes), so the identity check alone
+  /// would hide size changes from the font-size stepper the panel shows.
+  double? _panelTerminalSize;
 
   // Cell width measurement is cached until the family/size changes: measuring
   // a laid-out TextPainter on every build was pure overhead.
@@ -266,8 +309,12 @@ class _TerminalViewState extends State<TerminalView>
         _closed = false;
         _status = TerminalSessionStatus.connecting;
         _lastVersion = 0;
+        _lastGridVersion = 0;
       });
       _frame.value = null;
+      // The new PTY starts at 80x24; give it the grid the pane is laid out
+      // for (the layout may not run again just because the session restarted).
+      _applyPendingResize();
       _syncPolling();
       _focus.requestFocus();
     } catch (error) {
@@ -291,7 +338,7 @@ class _TerminalViewState extends State<TerminalView>
     return _NativeTerminalSession(bridge, handle);
   }
 
-  /// The pane polls only while it is visible, the app is resumed, the native
+  /// The pane pumps only while it is visible, the app is resumed, the native
   /// window is not mid-resize/zoom/minimize, and the session is still open.
   bool get _shouldPoll =>
       widget.active &&
@@ -302,71 +349,126 @@ class _TerminalViewState extends State<TerminalView>
       _error == null;
 
   /// The native window started/finished a compositor-driven transition
-  /// (live resize, zoom/maximize, minimize/restore). Re-evaluate polling: the
-  /// animation frames get the whole budget while it lasts, and the first tick
-  /// after it settles catches up immediately.
+  /// (live resize, zoom/maximize, minimize/restore).
+  ///
+  /// The animation frames get the whole budget while it lasts, so the pump
+  /// stops; the deferred PTY resize is applied and the newest screen pulled as
+  /// soon as it settles, instead of leaving the terminal stale behind it.
   void _onWindowActivity() {
-    _syncPolling();
+    if (windowActivity.isIdle) {
+      _applyPendingResize();
+      _syncPolling();
+    } else {
+      _stopPump();
+    }
   }
 
-  /// Starts/stops the poll timer to match [active] + app lifecycle.
+  /// Starts/stops the frame pump to match [active] + app lifecycle.
   ///
   /// Becoming pollable pulls a snapshot immediately (a hidden tab may have
-  /// missed seconds of output), then continues on the current cadence.
+  /// missed seconds of output), then continues frame-aligned.
   void _syncPolling() {
     if (!_shouldPoll) {
-      _poll?.cancel();
-      _poll = null;
-      _pollFast = false;
+      _stopPump();
       return;
     }
-    if (_poll != null) return;
-    _quietTicks = 0;
-    _pollFast = true;
-    // Zero-delay instead of an inline tick: activation can happen mid-build
-    // (didUpdateWidget), where publishing to the value notifiers would
-    // re-enter the build phase.
-    _poll = Timer(Duration.zero, _onPollTimer);
+    _startPump();
   }
 
-  void _onPollTimer() {
-    _poll = null;
+  /// Runs the pump while the pane is pollable, pulling once immediately.
+  ///
+  /// The first pull goes through a zero-delay timer rather than an inline
+  /// [_tick]: activation happens in `didUpdateWidget`, and publishing to the
+  /// frame notifiers there would re-enter the build phase.
+  void _startPump() {
+    if (!_shouldPoll) return;
+    _quietFrames = 0;
+    _idleTimer?.cancel();
+    _idleTimer = null;
+    if (_pump?.isActive ?? false) return;
+    final pump = _pump ??= Ticker(_onPumpFrame, debugLabel: 'terminal-pump');
+    _warmupPull?.cancel();
+    _warmupPull = Timer(Duration.zero, _pullIfDue);
+    pump.start();
+  }
+
+  void _stopPump() {
+    _pump?.stop();
+    _idleTimer?.cancel();
+    _idleTimer = null;
+    _warmupPull?.cancel();
+    _warmupPull = null;
+    _quietFrames = 0;
+  }
+
+  void _pullIfDue() {
+    _warmupPull = null;
+    if (mounted && _shouldPoll) _tick();
+  }
+
+  /// One vsync of the pump.
+  ///
+  /// Ticker callbacks run in the transient frame phase, before the frame
+  /// builds, so a snapshot published here is painted by the same frame. After
+  /// [_quietFramesBeforeIdle] unchanged frames the pump stops and a slow timer
+  /// takes over: output that arrives while the shell is idle still shows up,
+  /// but the app is no longer rendering every vsync.
+  void _onPumpFrame(Duration _) {
     if (!mounted) return;
-    _tick();
     if (!_shouldPoll) {
-      _pollFast = false;
+      _stopPump();
       return;
     }
-    _scheduleNextPoll();
+    if (_tick()) {
+      _quietFrames = 0;
+    } else if (++_quietFrames >= _quietFramesBeforeIdle) {
+      _pump?.stop();
+      _scheduleIdlePoll();
+    }
   }
 
-  void _scheduleNextPoll() {
-    _poll?.cancel();
-    _pollFast = _quietTicks < _quietTicksBeforeBackoff;
-    _poll = Timer(_pollFast ? _activePoll : _idlePoll, _onPollTimer);
+  void _scheduleIdlePoll() {
+    _idleTimer?.cancel();
+    _idleTimer = Timer(_idlePollInterval, _onIdlePoll);
   }
 
-  /// Key input can produce output immediately; replace a pending idle wait with
-  /// the fast cadence so echo latency stays low. A pending fast poll is left
-  /// alone (resetting it on every keystroke would starve the timer).
+  void _onIdlePoll() {
+    _idleTimer = null;
+    if (!mounted) return;
+    if (!_shouldPoll) {
+      _stopPump();
+      return;
+    }
+    if (_tick()) {
+      // Output resumed: go back to painting every frame while it flows.
+      _startPump();
+    } else {
+      _scheduleIdlePoll();
+    }
+  }
+
+  /// Key input can produce output immediately; make sure the pump is running
+  /// hot so the echo is painted on the next vsync. A running pump is left
+  /// alone — restarting it per keystroke would only churn frames.
   void _requestFastPoll() {
-    if (!_shouldPoll || _poll == null) return;
-    _quietTicks = 0;
-    if (!_pollFast) _scheduleNextPoll();
+    if (!_shouldPoll) return;
+    _quietFrames = 0;
+    _startPump();
   }
 
-  void _tick() {
+  /// Pulls the snapshot when the session changed; returns whether the visible
+  /// grid moved (interactive output/resize) rather than only metadata.
+  bool _tick() {
     final session = _session;
-    if (session == null || _closed) return;
+    if (session == null || _closed) return false;
     final version = session.version;
-    if (version == _lastVersion) {
-      _quietTicks++;
-      return;
-    }
+    if (version == _lastVersion) return false;
     _lastVersion = version;
+    final gridVersion = session.gridVersion;
+    final gridChanged = gridVersion != _lastGridVersion;
+    _lastGridVersion = gridVersion;
     final parsed = session.snapshot();
-    if (parsed == null || !mounted) return;
-    _quietTicks = 0;
+    if (parsed == null || !mounted) return gridChanged;
     _screen = parsed;
     _frame.value = parsed;
     hostOsRegistry.record(widget.host.id, parsed['remoteOs'] as String?);
@@ -381,6 +483,7 @@ class _TerminalViewState extends State<TerminalView>
       });
     }
     _publishPanel();
+    return gridChanged;
   }
 
   /// Publishes the throttled derived snapshot the tools panel shows (match
@@ -449,7 +552,26 @@ class _TerminalViewState extends State<TerminalView>
   @override
   void didUpdateWidget(TerminalView oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.active != widget.active) _syncPolling();
+    if (oldWidget.active != widget.active) {
+      _syncPolling();
+      if (widget.active) {
+        // A hidden tab may have skipped PTY resizes; the pane is visible again,
+        // so hand it the last grid the layout asked for.
+        _applyPendingResize();
+        // Offstage children still take part in focus, so without this the
+        // previous (now hidden) tab would keep receiving keystrokes. Focus the
+        // newly visible pane instead, so typing works right after a tab switch,
+        // the Home screen closing, or the SFTP view closing.
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && widget.active) _focus.requestFocus();
+        });
+      } else {
+        // Never let a hidden pane keep primary focus: its global key handler
+        // would swallow input meant for whatever is in front.
+        _focus.unfocus();
+        _searchFocus.unfocus();
+      }
+    }
     if (oldWidget.commandBus != widget.commandBus) {
       oldWidget.commandBus?.removeListener(_onCommand);
       widget.commandBus?.addListener(_onCommand);
@@ -467,7 +589,8 @@ class _TerminalViewState extends State<TerminalView>
     HardwareKeyboard.instance.removeHandler(_globalKey);
     WidgetsBinding.instance.removeObserver(this);
     windowActivity.idle.removeListener(_onWindowActivity);
-    _poll?.cancel();
+    _stopPump();
+    _pump?.dispose();
     _session?.close();
     _frame.dispose();
     _tools.dispose();
@@ -483,15 +606,36 @@ class _TerminalViewState extends State<TerminalView>
     _requestFastPoll();
   }
 
-  void _resize(int cols, int rows) {
-    if (cols == _cols && rows == _rows) return;
-    _cols = cols;
-    _rows = rows;
-    _session?.resize(cols, rows);
-  }
+  /// The grid the layout is asking for; applied by [_applyPendingResize].
+  int _pendingCols = 0;
+  int _pendingRows = 0;
 
+  /// The grid currently applied to the PTY.
   int _cols = 0;
   int _rows = 0;
+
+  /// Reports the grid the pane would like to use.
+  ///
+  /// Two cases make an immediate PTY resize wasteful. A hidden tab only needs
+  /// its size once it is visible again, and during a native window transition
+  /// the pane is laid out on every animation frame — reflowing rio-vt and
+  /// sending an SSH window-change for each of those frames competes with the
+  /// animation itself. Both defer to the next safe moment instead.
+  void _resize(int cols, int rows) {
+    if (cols <= 0 || rows <= 0) return;
+    _pendingCols = cols;
+    _pendingRows = rows;
+    _applyPendingResize();
+  }
+
+  void _applyPendingResize() {
+    if (!widget.active || !windowActivity.isIdle) return;
+    if (_pendingCols <= 0 || _pendingRows <= 0) return;
+    if (_pendingCols == _cols && _pendingRows == _rows) return;
+    _cols = _pendingCols;
+    _rows = _pendingRows;
+    _session?.resize(_cols, _rows);
+  }
 
   void _answerPrompt(
     int promptId, {
@@ -511,9 +655,7 @@ class _TerminalViewState extends State<TerminalView>
   }
 
   void _reconnect() {
-    _poll?.cancel();
-    _poll = null;
-    _pollFast = false;
+    _stopPump();
     _session?.close();
     setState(() {
       _session = null;
@@ -522,7 +664,10 @@ class _TerminalViewState extends State<TerminalView>
       _starting = true;
       _status = TerminalSessionStatus.connecting;
       _lastVersion = 0;
-      _quietTicks = 0;
+      _lastGridVersion = 0;
+      // Force the deferred grid through for the fresh 80x24 session.
+      _cols = 0;
+      _rows = 0;
     });
     _frame.value = null;
     _tools.value = const TerminalPanelData();
@@ -533,7 +678,8 @@ class _TerminalViewState extends State<TerminalView>
   /// pane's primary focus, so other shortcuts never fire mid-terminal and the
   /// encoding does not depend on the focus chain's event dispatch.
   bool _globalKey(KeyEvent event) {
-    if (!_focus.hasPrimaryFocus) return false;
+    // A hidden tab must never consume keys, even if focus was left behind.
+    if (!widget.active || !_focus.hasPrimaryFocus) return false;
     if (event is! KeyDownEvent && event is! KeyRepeatEvent) return false;
     if (HardwareKeyboard.instance.isControlPressed &&
         HardwareKeyboard.instance.isShiftPressed &&
@@ -568,6 +714,55 @@ class _TerminalViewState extends State<TerminalView>
     _cellFamily = fontFamily;
     _cellSize = fontSize;
     return _cellWidth;
+  }
+
+  /// The tools panel, cached until one of its own inputs changes.
+  ///
+  /// A window resize rebuilds this view on every animation frame. Returning
+  /// the same widget instance when data/status/search/snippets are unchanged
+  /// makes Flutter skip the panel subtree instead of rebuilding its fields,
+  /// status rows and snippet list for each frame of the animation.
+  Widget _panelWidget(TerminalPanelData data) {
+    final cached = _panel;
+    if (cached != null &&
+        identical(data, _panelData) &&
+        _panelStatus == _status &&
+        _panelSearch == _search &&
+        identical(_panelSnippets, _snippets) &&
+        identical(_panelFonts, widget.fonts) &&
+        _panelTerminalSize == widget.fonts.terminalSize) {
+      return cached;
+    }
+    _panelData = data;
+    _panelStatus = _status;
+    _panelSearch = _search;
+    _panelSnippets = _snippets;
+    _panelFonts = widget.fonts;
+    _panelTerminalSize = widget.fonts.terminalSize;
+    return _panel = TerminalToolsPanel(
+      fonts: widget.fonts,
+      status: _status,
+      search: _search,
+      searchFocus: _searchFocus,
+      matchCount: data.matchCount,
+      resourceState: data.resourceState,
+      resource: data.resource,
+      onSearch: _onSearch,
+      onClear: () {
+        _send(const [0x0c]);
+        _focus.requestFocus();
+      },
+      onCopy: () async {
+        await copyScreenText(_screen);
+        _focus.requestFocus();
+      },
+      onReconnect: _reconnect,
+      snippets: _snippets,
+      onRunSnippet: (snippet) {
+        _send([...utf8.encode(snippet.command), if (snippet.sendEnter) 13]);
+        _focus.requestFocus();
+      },
+    );
   }
 
   @override
@@ -629,33 +824,7 @@ class _TerminalViewState extends State<TerminalView>
           child: RepaintBoundary(
             child: ValueListenableBuilder<TerminalPanelData>(
               valueListenable: _tools,
-              builder: (context, data, _) => TerminalToolsPanel(
-                fonts: widget.fonts,
-                status: _status,
-                search: _search,
-                searchFocus: _searchFocus,
-                matchCount: data.matchCount,
-                resourceState: data.resourceState,
-                resource: data.resource,
-                onSearch: _onSearch,
-                onClear: () {
-                  _send(const [0x0c]);
-                  _focus.requestFocus();
-                },
-                onCopy: () async {
-                  await copyScreenText(_screen);
-                  _focus.requestFocus();
-                },
-                onReconnect: _reconnect,
-                snippets: _snippets,
-                onRunSnippet: (snippet) {
-                  _send([
-                    ...utf8.encode(snippet.command),
-                    if (snippet.sendEnter) 13,
-                  ]);
-                  _focus.requestFocus();
-                },
-              ),
+              builder: (context, data, _) => _panelWidget(data),
             ),
           ),
         ),
@@ -667,8 +836,8 @@ class _TerminalViewState extends State<TerminalView>
 /// The terminal surface plus its connect/error/disconnect overlays and the
 /// blocking connection prompt.
 ///
-/// This widget alone subscribes to the 20 fps frame stream: a snapshot tick
-/// rebuilds only this subtree, never the tools panel or the surrounding chrome.
+/// This widget alone subscribes to the frame stream: a snapshot tick rebuilds
+/// only this subtree, never the tools panel or the surrounding chrome.
 class _TerminalCanvas extends StatefulWidget {
   final ValueListenable<Map<String, dynamic>?> frame;
   final String search;
@@ -715,6 +884,9 @@ class _TerminalCanvasState extends State<_TerminalCanvas> {
   /// Glyph painters survive repaints; they are rebuilt only for new text/style.
   final TerminalTextCache _textCache = TerminalTextCache();
 
+  /// The recorded frame survives size-only repaints; see [TerminalPictureCache].
+  final TerminalPictureCache _pictureCache = TerminalPictureCache();
+
   @override
   void didUpdateWidget(_TerminalCanvas oldWidget) {
     super.didUpdateWidget(oldWidget);
@@ -722,13 +894,16 @@ class _TerminalCanvasState extends State<_TerminalCanvas> {
         oldWidget.fontSize != widget.fontSize ||
         oldWidget.bold != widget.bold) {
       // Old glyph sizes would never be reused; drop them instead of letting
-      // the bounded cache carry dead entries.
+      // the bounded cache carry dead entries. The picture references those
+      // painters, so it must go first.
+      _pictureCache.clear();
       _textCache.clear();
     }
   }
 
   @override
   void dispose() {
+    _pictureCache.dispose();
     _textCache.dispose();
     super.dispose();
   }
@@ -745,19 +920,25 @@ class _TerminalCanvasState extends State<_TerminalCanvas> {
             Positioned.fill(
               child: Padding(
                 padding: EdgeInsets.all(widget.inset),
+                // The clip keeps a picture recorded for the previous window
+                // size from drawing outside the pane mid-resize. A rectangular
+                // clip is cheap (no save layer).
                 child: RepaintBoundary(
-                  child: CustomPaint(
-                    key: const ValueKey('terminal-canvas'),
-                    painter: TerminalPainter(
-                      screen: screen,
-                      search: widget.search,
-                      bold: widget.bold,
-                      cursorStyle: widget.cursorStyle,
-                      fontFamily: widget.fontFamily,
-                      fontSize: widget.fontSize,
-                      cellWidth: widget.cellWidth,
-                      lineHeight: widget.lineHeight,
-                      textCache: _textCache,
+                  child: ClipRect(
+                    child: CustomPaint(
+                      key: const ValueKey('terminal-canvas'),
+                      painter: TerminalPainter(
+                        screen: screen,
+                        search: widget.search,
+                        bold: widget.bold,
+                        cursorStyle: widget.cursorStyle,
+                        fontFamily: widget.fontFamily,
+                        fontSize: widget.fontSize,
+                        cellWidth: widget.cellWidth,
+                        lineHeight: widget.lineHeight,
+                        textCache: _textCache,
+                        pictureCache: _pictureCache,
+                      ),
                     ),
                   ),
                 ),
@@ -1015,6 +1196,63 @@ class TerminalTextCache {
   void dispose() => clear();
 }
 
+/// Identity of one painted terminal frame (the snapshot plus every paint
+/// setting that changes what the frame looks like).
+///
+/// A record compares by value, and the snapshot is a plain `Map` (identity
+/// equality), so the same snapshot object reused by a rebuild matches while a
+/// new one from the bridge never does.
+typedef TerminalFrameKey = (
+  Map<String, dynamic>? screen,
+  String search,
+  bool bold,
+  String cursorStyle,
+  String fontFamily,
+  double fontSize,
+  double cellWidth,
+  double lineHeight,
+);
+
+/// Caches the painted terminal content as one recorded [ui.Picture].
+///
+/// A full terminal repaint is hundreds of styled glyph runs. `CustomPaint`
+/// repaints its whole layer whenever its size changes, so during a window
+/// resize/zoom every animation frame used to replay the entire grid — the
+/// jank that made macOS maximise feel heavy. Recording the rows once per
+/// snapshot and replaying that picture turns a size-only repaint into a single
+/// draw call; content is re-recorded only when the snapshot or a paint setting
+/// actually changed.
+class TerminalPictureCache {
+  ui.Picture? _picture;
+  TerminalFrameKey? _key;
+
+  /// Number of pictures recorded so far (test/diagnostic surface).
+  int get recordings => _recordings;
+  int _recordings = 0;
+
+  /// The picture for exactly [key], or null when it has to be recorded again.
+  ui.Picture? match(TerminalFrameKey key) {
+    final picture = _picture;
+    if (picture == null || _key != key) return null;
+    return picture;
+  }
+
+  void store(TerminalFrameKey key, ui.Picture picture) {
+    _picture?.dispose();
+    _picture = picture;
+    _key = key;
+    _recordings++;
+  }
+
+  void clear() {
+    _picture?.dispose();
+    _picture = null;
+    _key = null;
+  }
+
+  void dispose() => clear();
+}
+
 class TerminalPainter extends CustomPainter {
   final Map<String, dynamic>? screen;
   final String search;
@@ -1025,6 +1263,7 @@ class TerminalPainter extends CustomPainter {
   final double cellWidth;
   final double lineHeight;
   final TerminalTextCache textCache;
+  final TerminalPictureCache pictureCache;
 
   TerminalPainter({
     required this.screen,
@@ -1036,6 +1275,7 @@ class TerminalPainter extends CustomPainter {
     required this.cellWidth,
     required this.lineHeight,
     required this.textCache,
+    required this.pictureCache,
   });
 
   // The terminal surface and its default ink stay fixed in both themes: a
@@ -1054,9 +1294,43 @@ class TerminalPainter extends CustomPainter {
   final Paint _highlightPaint = Paint()..color = _whiteWash;
   final Paint _cursorPaint = Paint()..color = _cursorColor;
 
+  TerminalFrameKey get _frameKey => (
+    screen,
+    search,
+    bold,
+    cursorStyle,
+    fontFamily,
+    fontSize,
+    cellWidth,
+    lineHeight,
+  );
+
   @override
   void paint(Canvas canvas, Size size) {
+    // The background always covers the current size: a cached picture may have
+    // been recorded for the previous window size during a resize.
     canvas.drawRect(Offset.zero & size, _fillPaint);
+    final key = _frameKey;
+    final cached = pictureCache.match(key);
+    if (cached != null) {
+      canvas.drawPicture(cached);
+      return;
+    }
+    // Drop the previous picture before recording a new one: recording can
+    // evict glyph painters from the bounded text cache, and a live picture may
+    // not keep referencing painters that are about to be disposed.
+    pictureCache.clear();
+    final recorder = ui.PictureRecorder();
+    final content = Canvas(recorder);
+    _paintContent(content);
+    final picture = recorder.endRecording();
+    pictureCache.store(key, picture);
+    canvas.drawPicture(picture);
+  }
+
+  /// Paints the grid (rows, search highlights, cursor) without the background
+  /// fill, so the result can be recorded once and replayed on later repaints.
+  void _paintContent(Canvas canvas) {
     final query = search.trim().toLowerCase();
     final rows = (screen?['rows'] as List?) ?? const [];
     for (var rowIndex = 0; rowIndex < rows.length; rowIndex++) {
