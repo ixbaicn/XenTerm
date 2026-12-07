@@ -24,7 +24,8 @@ rewrite and are kept for reference only.
 - **全新 Flutter 桌面界面** / A new Flutter desktop UI replaces the previous interface; hosts, terminal, SFTP, keychain, tunnels, snippets, known hosts, logs and settings all run on the new shell.
 - **单色主题** / A neutral monochrome theme: a 12-step grey scale on black with a white accent, plus a light theme.
 - **统一组件** / One shared component set for inputs, selects, buttons and dialogs across every screen.
-- **Windows MSI 安装包** / A Windows MSI installer alongside the portable zip; it creates Start-menu and desktop shortcuts with the real XenTerm icon.
+- **Windows MSI 安装包** / A Windows MSI installer alongside the portable zip: a per-machine install into the system-declared Program Files folder, an optional feature tree for the Start-menu shortcut, desktop shortcut and system PATH entry (all selected by default), silent install with `ADDLOCAL`/`REMOVE` and a custom `INSTALLFOLDER`, and Change/Repair/uninstall from Apps & features.
+- **Windows 安装器状态与安全边界** / The installer records the install directory in `HKLM\SOFTWARE\XenTerm` for upgrades, repair and Change, owns only the PATH entry it added (a pre-existing PATH entry is never removed), and keeps `%APPDATA%` user data on uninstall.
 - **界面语言选择** / A persisted interface-language choice (English / 简体中文) in Settings, covering the navigation rail and the Settings screen.
 
 ### Changed / 改进
@@ -33,6 +34,8 @@ rewrite and are kept for reference only.
 - **主机详情主操作改为“保存并连接”** / The details panel now has one primary action, "Save & Connect": it persists the edited fields (creating the stored row first for a draft) and then opens the session. The redundant header save button was removed.
 - **仓库重组** / The repository is organised around `crates/xenterm` (Rust core) and `apps/xenterm` (Flutter UI), with the FFI bridge in `apps/xenterm/native`.
 - **文档与工作流整理** / Documentation and workflows refreshed: new README, a condensed CHANGELOG, updated third-party notices, and release automation for the new layout.
+- **Windows MSI 不再写死安装路径** / The Windows MSI defaults to the system-declared Program Files folder and restores a custom `INSTALLFOLDER` from `HKLM\SOFTWARE\XenTerm` for upgrades, repair and Change.
+- **MSI 构建依赖 cl.exe** / Building the MSI now compiles its two immediate custom actions with the MSVC toolchain that the Flutter Windows desktop build already requires; WiX 3.14.1 is still installed by `scripts/install-wix.ps1`.
 
 ### Removed / 移除
 - **旧界面资源** / Removed the previous desktop UI sources, screenshots and component licences.

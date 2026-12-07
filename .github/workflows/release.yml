@@ -3,8 +3,11 @@ name: Release
 # One workflow, one artifact set: the Flutter desktop application (UI + the
 # full Rust core inside xenterm_bridge) for Windows, Linux x86_64 and macOS
 # (Apple Silicon + Intel). Windows additionally ships a per-machine MSI
-# installer (packaging/windows/main.wxs) next to the portable zip; the other
-# platforms keep their portable archive only.
+# installer (packaging/windows/main.wxs) next to the portable zip: it uses the
+# system-declared Program Files directory, offers optional Start menu / desktop
+# / PATH integration, remembers the chosen install directory in the registry and
+# supports Change, Repair and major upgrades; the other platforms keep their
+# portable archive only.
 #   - push a tag `vX.Y.Z`  -> stable mode; once every build succeeds, all
 #     artifacts attach to the GitHub Release in one step (no partial releases).
 #   - push to main         -> beta mode; replaces the single rolling `beta`
@@ -217,8 +220,12 @@ jobs:
         if: matrix.platform == 'windows'
         shell: pwsh
         # Same naming as the archive: xenterm-<version>-windows-x86_64.msi.
-        # ProductVersion comes from the crate version (vX.Y.Z tags) and the
-        # artefact version (tag / beta hash) is recorded in the installer.
+        # ProductVersion comes from the crate version (vX.Y.Z tags); the
+        # canonical app version from XT_VERSION (version.sh, e.g. xt-vX.Y.Z or
+        # xt-beta-<hash>-T<ts>) is recorded as the installer's provenance and
+        # registry Version value.
+        # The packaging script compiles packaging/windows/installer_actions.c
+        # with the MSVC toolchain that the Flutter Windows build already uses.
         run: |
           # The packaging script's pipeline output is the MSI path only; take the
           # last line anyway so a stray Write-Output cannot corrupt the upload
