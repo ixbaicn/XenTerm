@@ -261,6 +261,11 @@ class _TerminalViewState extends State<TerminalView>
   List<QuickCommand>? _panelSnippets;
   AppFonts? _panelFonts;
 
+  /// Terminal font size the cached panel was built for. [AppFonts] mutates in
+  /// place (the instance identity never changes), so the identity check alone
+  /// would hide size changes from the font-size stepper the panel shows.
+  double? _panelTerminalSize;
+
   // Cell width measurement is cached until the family/size changes: measuring
   // a laid-out TextPainter on every build was pure overhead.
   String? _cellFamily;
@@ -724,7 +729,8 @@ class _TerminalViewState extends State<TerminalView>
         _panelStatus == _status &&
         _panelSearch == _search &&
         identical(_panelSnippets, _snippets) &&
-        identical(_panelFonts, widget.fonts)) {
+        identical(_panelFonts, widget.fonts) &&
+        _panelTerminalSize == widget.fonts.terminalSize) {
       return cached;
     }
     _panelData = data;
@@ -732,6 +738,7 @@ class _TerminalViewState extends State<TerminalView>
     _panelSearch = _search;
     _panelSnippets = _snippets;
     _panelFonts = widget.fonts;
+    _panelTerminalSize = widget.fonts.terminalSize;
     return _panel = TerminalToolsPanel(
       fonts: widget.fonts,
       status: _status,

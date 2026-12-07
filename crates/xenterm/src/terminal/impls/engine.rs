@@ -621,8 +621,16 @@ mod tests {
         engine.process(b"\x1b[1;34mbold blue\x1b[0m plain \x1b[7minverse\x1b[0m\r\n");
         engine.process(b"\x1b[38;2;10;20;30mtruecolor\x1b[48;5;200m both\x1b[0m\r\n");
         engine.process(b"tab\tend and trailing spaces   \r\n");
-        engine.process(b"\x1b[2J\x1b[1;1Hmoved");
 
+        // Styled content before any clear: pins the style encoding (bold,
+        // inverse, indexed/true-colour foreground and background).
+        let ours: serde_json::Value =
+            serde_json::from_str(&engine.snapshot_rows_json()).expect("valid JSON");
+        assert_eq!(ours, reference(&engine));
+
+        // Clearing resets the grid to the default style; check that separately
+        // so the clear path cannot hide a style-encoding mismatch.
+        engine.process(b"\x1b[2J\x1b[1;1Hmoved");
         let ours: serde_json::Value =
             serde_json::from_str(&engine.snapshot_rows_json()).expect("valid JSON");
         assert_eq!(ours, reference(&engine));

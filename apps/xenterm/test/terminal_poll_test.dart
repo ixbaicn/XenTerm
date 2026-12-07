@@ -157,6 +157,42 @@ Widget _host(TerminalView view) => ShadcnApp(
 
 const _hostModel = Host(id: 'perf-test', label: 'Perf', address: 'localhost');
 
+/// Rebuilds its subtree on font changes, the way XenTermApp does in the app.
+class _FontsHost extends StatefulWidget {
+  final AppFonts fonts;
+  final TerminalSession session;
+
+  const _FontsHost({required this.fonts, required this.session});
+
+  @override
+  State<_FontsHost> createState() => _FontsHostState();
+}
+
+class _FontsHostState extends State<_FontsHost> {
+  @override
+  void initState() {
+    super.initState();
+    widget.fonts.addListener(_onFonts);
+  }
+
+  @override
+  void dispose() {
+    widget.fonts.removeListener(_onFonts);
+    super.dispose();
+  }
+
+  void _onFonts() => setState(() {});
+
+  @override
+  Widget build(BuildContext context) => _host(
+    TerminalView(
+      host: _hostModel,
+      fonts: widget.fonts,
+      sessionStarter: () => widget.session,
+    ),
+  );
+}
+
 /// Drives the app-lifecycle channel the way the platform does.
 Future<void> _setLifecycle(
   WidgetTester tester,
@@ -391,6 +427,26 @@ void main() {
       greaterThan(afterOutput),
       reason: 'interactive output returns to vsync polling',
     );
+
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(milliseconds: 1));
+  });
+
+  testWidgets('the tools panel reflects terminal font-size changes', (
+    tester,
+  ) async {
+    final session = _FakeTerminalSession();
+    final fonts = AppFonts();
+    addTearDown(fonts.dispose);
+    await tester.pumpWidget(_FontsHost(fonts: fonts, session: session));
+    await tester.pump(const Duration(milliseconds: 1));
+    expect(find.text('${fonts.terminalSize.round()}'), findsOneWidget);
+
+    // AppFonts mutates in place, so the panel cache has to track the size
+    // itself; an identity-only cache left the stepper's number stale.
+    fonts.setTerminalSize(fonts.terminalSize + 1);
+    await tester.pump();
+    expect(find.text('${fonts.terminalSize.round()}'), findsOneWidget);
 
     await tester.pumpWidget(const SizedBox());
     await tester.pump(const Duration(milliseconds: 1));
