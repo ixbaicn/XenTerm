@@ -89,6 +89,23 @@ const _transferSnapshot = SftpSnapshot(
   ],
 );
 
+/// Forty rows so the file list is taller than the test viewport; used to check
+/// that keyboard selection scrolls the list instead of walking off-screen.
+SftpSnapshot _manySnapshot() => SftpSnapshot(
+  path: '/home/me',
+  entries: [
+    for (var i = 0; i < 40; i++)
+      SftpEntry(
+        name: 'file${i.toString().padLeft(2, '0')}.txt',
+        path: '/home/me/file${i.toString().padLeft(2, '0')}.txt',
+        isDir: false,
+        size: 1024,
+        modified: 1760000000,
+        mode: 420,
+      ),
+  ],
+);
+
 void main() {
   testWidgets(
     'the browser lists a snapshot and opens a folder on double click',
@@ -567,6 +584,186 @@ void main() {
     expect(pickerCalls, 0);
     expect(session.downloads, ['/configured/downloads']);
   });
+
+  testWidgets('arrow keys scroll the list so the selection stays visible', (
+    tester,
+  ) async {
+    _useSurface(tester, size: const Size(1400, 500));
+    await tester.pumpWidget(
+      _app(
+        SftpBrowser(snapshot: _manySnapshot(), onOpenDirectory: (_) {}),
+        width: 1400,
+        height: 500,
+      ),
+    );
+    await tester.pumpAndSettle();
+    final listKey = find.byKey(const ValueKey('sftp-file-list'));
+    final scrollable = find.descendant(
+      of: listKey,
+      matching: find.byType(Scrollable),
+    );
+    final position = tester.state<ScrollableState>(scrollable).position;
+    final listRect = tester.getRect(listKey);
+    expect(position.pixels, 0);
+
+    // Walk past the rows that fit: the offset follows the selection.
+    for (var i = 0; i < 20; i++) {
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    }
+    await tester.pump();
+    expect(position.pixels, greaterThan(0));
+    final downRow = find.byKey(const ValueKey('sftp-/home/me/file19.txt'));
+    expect(downRow, findsOneWidget);
+    expect(tester.getRect(downRow).top, greaterThanOrEqualTo(listRect.top));
+    expect(tester.getRect(downRow).bottom, lessThanOrEqualTo(listRect.bottom));
+
+    // Walking back up pins the first row at offset 0 (head clamp).
+    for (var i = 0; i < 25; i++) {
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+    }
+    await tester.pump();
+    expect(position.pixels, 0);
+    final firstRow = find.byKey(const ValueKey('sftp-/home/me/file00.txt'));
+    expect(tester.getRect(firstRow).top, greaterThanOrEqualTo(listRect.top));
+
+    // The tail clamp holds: repeated Down stops on the last row, in range.
+    for (var i = 0; i < 60; i++) {
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    }
+    await tester.pump();
+    expect(
+      find.byKey(const ValueKey('sftp-/home/me/file39.txt')),
+      findsOneWidget,
+    );
+    expect(position.pixels, lessThanOrEqualTo(position.maxScrollExtent));
+
+    // Compact rows are 46 px tall; the same reveal math applies.
+    await tester.pumpWidget(
+      _app(
+        SftpBrowser(snapshot: _manySnapshot(), onOpenDirectory: (_) {}),
+        width: 600,
+        height: 400,
+      ),
+    );
+    await tester.pumpAndSettle();
+    final compactPosition = tester
+        .state<ScrollableState>(
+          find.descendant(
+            of: find.byKey(const ValueKey('sftp-file-list')),
+            matching: find.byType(Scrollable),
+          ),
+        )
+        .position;
+    for (var i = 0; i < 12; i++) {
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    }
+    await tester.pump();
+    expect(compactPosition.pixels, greaterThan(0));
+  });
+
+  testWidgets('Escape in the new-folder field closes the bar', (tester) async {
+    var created = '';
+    var refreshed = 0;
+    await tester.pumpWidget(
+      _app(
+        SftpBrowser(
+          snapshot: _snapshot,
+          onCreateFolder: (name) => created = name,
+          onRefresh: () => refreshed++,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byIcon(LucideIcons.folderPlus));
+    await tester.pumpAndSettle();
+    final field = find.byKey(const ValueKey('sftp-new-folder-name'));
+    expect(field, findsOneWidget);
+    await tester.enterText(
+      find.descendant(of: field, matching: find.byType(EditableText)),
+      'draft',
+    );
+    await tester.pump();
+
+    // Escape dismisses the bar without submitting the half-typed name.
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    expect(field, findsNothing);
+    expect(created, '');
+
+    // The list takes the keyboard back, so its shortcuts still work.
+    await tester.sendKeyEvent(LogicalKeyboardKey.f5);
+    await tester.pump();
+    expect(refreshed, 1);
+  });
+
+  testWidgets('the folder drawer keeps the file list from handling Enter', (
+    tester,
+  ) async {
+    _useSurface(tester, size: const Size(600, 800));
+    final session = _DownloadFakeSession();
+    await tester.pumpWidget(
+      _app(
+        SftpView(host: _host, sessionStarter: () => session),
+        width: 600,
+        height: 800,
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 350));
+
+    // Select a folder first; the list's Enter would open it.
+    await tester.tap(find.byKey(const ValueKey('sftp-/home/me/logs')));
+    await tester.pump(const Duration(milliseconds: 400));
+    final drawer = find.byKey(const ValueKey('sftp-tree-drawer'));
+    expect(drawer, findsNothing);
+    await tester.tap(find.byKey(const ValueKey('sftp-tree-toggle')));
+    await tester.pumpAndSettle();
+    expect(drawer, findsOneWidget);
+
+    // The drawer owns the keyboard: Enter must not navigate behind it.
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pump();
+    expect(session.listed, isEmpty);
+
+    // Closing the drawer returns the keyboard to the list.
+    await tester.tap(find.byKey(const ValueKey('sftp-tree-close')));
+    await tester.pumpAndSettle();
+    expect(drawer, findsNothing);
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pump();
+    expect(session.listed, ['/home/me/logs']);
+  });
+
+  testWidgets('the root keeps Backspace and the parent action at /', (
+    tester,
+  ) async {
+    final opened = <String>[];
+    const rootSnapshot = SftpSnapshot(
+      path: '/',
+      entries: [
+        SftpEntry(
+          name: 'home',
+          path: '/home',
+          isDir: true,
+          size: 0,
+          modified: 0,
+          mode: 0,
+        ),
+      ],
+    );
+    await tester.pumpWidget(
+      _app(SftpBrowser(snapshot: rootSnapshot, onOpenDirectory: opened.add)),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('/'), findsOneWidget);
+
+    // Backspace on the list and the toolbar parent button both stay at "/".
+    await tester.sendKeyEvent(LogicalKeyboardKey.backspace);
+    await tester.pump();
+    expect(opened, ['/']);
+    await tester.tap(find.byKey(const ValueKey('sftp-parent')));
+    await tester.pump();
+    expect(opened, ['/', '/']);
+  });
 }
 
 /// Minimal fake SFTP session so the view's download-directory decision and the
@@ -577,6 +774,9 @@ class _DownloadFakeSession implements SftpSession {
   final SftpSnapshot current;
   final List<String> downloads = [];
 
+  /// Every directory the view asked the worker to list, in order.
+  final List<String> listed = [];
+
   @override
   int get version => 1;
 
@@ -584,7 +784,11 @@ class _DownloadFakeSession implements SftpSession {
   SftpSnapshot? snapshot() => current;
 
   @override
-  bool list(String path) => true;
+  bool list(String path) {
+    listed.add(path);
+    return true;
+  }
+
   @override
   bool refresh() => true;
   @override

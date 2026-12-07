@@ -47,6 +47,10 @@ class RootShell extends StatefulWidget {
   final CoreSettingsController settings;
   final Future<List<Host>> Function()? hostsLoader;
 
+  /// Test/alternate hook for the startup update check. The default runs the
+  /// real bridge call on a background isolate.
+  final Future<Map<String, dynamic>?> Function()? checkForUpdate;
+
   const RootShell({
     super.key,
     required this.lightTheme,
@@ -54,6 +58,7 @@ class RootShell extends StatefulWidget {
     required this.fonts,
     required this.settings,
     this.hostsLoader,
+    this.checkForUpdate,
   });
 
   @override
@@ -97,10 +102,7 @@ class _RootShellState extends State<RootShell> {
     if (!widget.settings.settings.updateCheckEnabled) return;
     _updateCheckStarted = true;
     try {
-      final report = await Isolate.run(() {
-        final bridge = NativeBridge.tryLoad();
-        return bridge?.checkForUpdate();
-      });
+      final report = await (widget.checkForUpdate ?? _checkForUpdateFromCore)();
       if (!mounted || report == null) return;
       if (report['ok'] == true && report['available'] == true) {
         setState(() => _updateReport = report);
@@ -109,6 +111,14 @@ class _RootShellState extends State<RootShell> {
       // Update checks are best-effort; startup must never fail because GitHub
       // is unreachable or rate-limited.
     }
+  }
+
+  /// Runs the blocking update check off the UI thread.
+  static Future<Map<String, dynamic>?> _checkForUpdateFromCore() {
+    return Isolate.run(() {
+      final bridge = NativeBridge.tryLoad();
+      return bridge?.checkForUpdate();
+    });
   }
 
   void _openHost(Host host) {
@@ -156,9 +166,11 @@ class _RootShellState extends State<RootShell> {
       if (_activeHostId == id) {
         _activeHostId = null;
         _terminalSftp = false;
-        // Back to the automatic rail state (hidden in a narrow window).
-        if (_openHosts.isEmpty) _railUserChoice = null;
       }
+      // Restore the automatic rail state whenever the workspace becomes empty.
+      // A batch close (Close all) can clear the active tab first, so the last
+      // close must not depend on it still matching [id].
+      if (_openHosts.isEmpty) _railUserChoice = null;
     });
   }
 
@@ -210,7 +222,9 @@ class _RootShellState extends State<RootShell> {
                   ),
                   const SizedBox(width: 8),
                   Expanded(
-                    child: Text(
+                    // Selectable so the release URL can be copied out of the
+                    // banner; the app ships without a URL launcher.
+                    child: SelectableText(
                       '${AppLanguage.tr(context, 'A newer XenTerm build is available')}'
                       ': ${_updateReport!['latest'] ?? ''} — '
                       '${_updateReport!['url'] ?? ''}',

@@ -78,17 +78,20 @@ pub(crate) fn encode_mouse_event(
     rows: u16,
     encoding: crate::terminal::MouseProtocolEncoding,
 ) -> Vec<u8> {
-    let c = (col.clamp(0, cols.saturating_sub(1) as i32) as u16 + 1).clamp(1, 223);
-    let r = (row.clamp(0, rows.saturating_sub(1) as i32) as u16 + 1).clamp(1, 223);
+    let c = (col.clamp(0, cols.saturating_sub(1) as i32) as u16 + 1).max(1);
+    let r = (row.clamp(0, rows.saturating_sub(1) as i32) as u16 + 1).max(1);
     match encoding {
         crate::terminal::MouseProtocolEncoding::Sgr => {
+            // SGR writes coordinates in decimal, so the byte-sized 223 limit
+            // does not apply.
             let final_byte = if release { b'm' } else { b'M' };
             format!("\x1b[<{btn};{c};{r}{}", final_byte as char).into_bytes()
         }
         crate::terminal::MouseProtocolEncoding::Utf8 => {
-            // 1005: coordinates above 95 are UTF-8 encoded code points.
-            let cb = btn as u16 + if release { 3 } else { 0 } + 32;
-            let mut bytes = vec![0x1b, b'[', b'M', cb as u8];
+            // 1005: coordinates above 95 are UTF-8 encoded code points; only
+            // the button code is byte-sized.
+            let cb = if release { 3 } else { btn } + 32;
+            let mut bytes = vec![0x1b, b'[', b'M', cb];
             let mut codepoint = [0u8; 4];
             for value in [c + 32, r + 32] {
                 let ch = char::from_u32(u32::from(value)).unwrap_or('?');
@@ -97,8 +100,12 @@ pub(crate) fn encode_mouse_event(
             bytes
         }
         _ => {
-            let cb = btn as u16 + if release { 3 } else { 0 } + 32;
-            vec![0x1b, b'[', b'M', cb as u8, (c + 32) as u8, (r + 32) as u8]
+            // X10 / default: release button low bits are 3 regardless of
+            // which button was released; coordinates are one byte plus 32.
+            let c = c.min(223);
+            let r = r.min(223);
+            let cb = if release { 3 } else { btn } + 32;
+            vec![0x1b, b'[', b'M', cb, (c + 32) as u8, (r + 32) as u8]
         }
     }
 }
@@ -140,7 +147,7 @@ pub(crate) fn mouse_report(
         MouseEventKind::Move => match mode {
             MouseProtocolMode::ButtonMotion => Some((button? + 32, false)),
             MouseProtocolMode::AnyMotion => {
-                Some((button.map(|value| value + 32).unwrap_or(32), false))
+                Some((button.map(|value| value + 32).unwrap_or(35), false))
             }
             _ => None,
         },
@@ -485,6 +492,34 @@ mod mouse_encoding_tests {
     }
 
     #[test]
+    fn non_sgr_release_uses_the_no_button_code() {
+        for encoding in [
+            crate::terminal::MouseProtocolEncoding::Default,
+            crate::terminal::MouseProtocolEncoding::Utf8,
+        ] {
+            for btn in [0u8, 1, 2] {
+                let bytes = encode_mouse_event(btn, true, 0, 0, 80, 24, encoding);
+                // Byte 3 is Cb: 32 + 3 for every released button.
+                assert_eq!(bytes[3], 35, "encoding={encoding:?} btn={btn}");
+            }
+        }
+        // SGR keeps the button number and marks release with lowercase m.
+        for btn in [0u8, 1, 2] {
+            let bytes = encode_mouse_event(
+                btn,
+                true,
+                0,
+                0,
+                80,
+                24,
+                crate::terminal::MouseProtocolEncoding::Sgr,
+            );
+            assert_eq!(bytes.last(), Some(&b'm'));
+            assert!(String::from_utf8_lossy(&bytes).contains(&format!("<{btn};1;1m")));
+        }
+    }
+
+    #[test]
     fn x10_second_column_and_row() {
         // Cell (1,2) → Cx=33+... wait 2 → 34; row 1 → 33.
         let bytes = encode_mouse_event(
@@ -658,7 +693,7 @@ mod mouse_report_tests {
         );
         assert_eq!(
             mouse_report(MouseProtocolMode::AnyMotion, Move, -1),
-            Some((32, false))
+            Some((35, false))
         );
     }
 

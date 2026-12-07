@@ -95,7 +95,7 @@ fn select_release(releases: &[Value], channel: Channel) -> Option<RemoteRelease>
             {
                 return None;
             }
-            let title = release.get("title").and_then(Value::as_str)?;
+            let title = release.get("name").and_then(Value::as_str)?;
             let sha = title.strip_prefix("Beta (")?.strip_suffix(')')?;
             let is_hash = sha.len() == 7
                 && sha
@@ -202,7 +202,7 @@ mod tests {
     fn release(tag: &str, title: &str, prerelease: bool) -> Value {
         json!({
             "tag_name": tag,
-            "title": title,
+            "name": title,
             "html_url": format!("https://example.invalid/{tag}"),
             "prerelease": prerelease,
             "draft": false,

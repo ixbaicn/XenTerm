@@ -19,7 +19,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::config::{ConfigStore, SessionKind};
 use crate::session::protocol::{
     CredentialReply, CredentialResponder, HostKeyResponder, MfaResponder, ResourceMonitorState,
-    RuntimeTunnelInfo, SessionEvent, SessionHandle, ZmodemFilesResponder,
+    RuntimeTunnelInfo, SessionEvent, SessionHandle, ZmodemFilesResponder, ZmodemReceiveResponder,
 };
 use crate::terminal::encode_pasted_text;
 use crate::terminal::{
@@ -53,6 +53,11 @@ enum PendingPrompt {
     },
     ZmodemFiles {
         responder: ZmodemFilesResponder,
+    },
+    ZmodemReceive {
+        name: String,
+        size: u64,
+        responder: ZmodemReceiveResponder,
     },
 }
 
@@ -162,8 +167,16 @@ fn resource_state_name(state: ResourceMonitorState) -> &'static str {
     }
 }
 
-fn pending_prompt_json(entry: &PromptEntry) -> Value {
-    match &entry.prompt {
+fn pending_prompt_json(entry: &PromptEntry) -> Option<Value> {
+    let expired = match &entry.prompt {
+        PendingPrompt::ZmodemFiles { responder } => responder.is_cancelled(),
+        PendingPrompt::ZmodemReceive { responder, .. } => responder.is_cancelled(),
+        _ => false,
+    };
+    if expired {
+        return None;
+    }
+    Some(match &entry.prompt {
         PendingPrompt::HostKey {
             host,
             port,
@@ -204,7 +217,13 @@ fn pending_prompt_json(entry: &PromptEntry) -> Value {
             "id": entry.id,
             "kind": "zmodem_files",
         }),
-    }
+        PendingPrompt::ZmodemReceive { name, size, .. } => json!({
+            "id": entry.id,
+            "kind": "zmodem_receive",
+            "name": name,
+            "size": size,
+        }),
+    })
 }
 
 /// Append an optional `serde_json::Value` (small metadata such as the pending
@@ -407,6 +426,17 @@ impl TerminalSession {
                         SessionEvent::ZmodemUploadPrompt { responder } => {
                             pump.set_prompt(PendingPrompt::ZmodemFiles { responder });
                         }
+                        SessionEvent::ZmodemReceivePrompt {
+                            name,
+                            size,
+                            responder,
+                        } => {
+                            pump.set_prompt(PendingPrompt::ZmodemReceive {
+                                name,
+                                size,
+                                responder,
+                            });
+                        }
                         SessionEvent::SftpTransfer {
                             name,
                             is_upload,
@@ -589,7 +619,7 @@ impl TerminalSession {
             .prompt
             .lock()
             .ok()
-            .and_then(|slot| slot.as_ref().map(pending_prompt_json));
+            .and_then(|slot| slot.as_ref().and_then(pending_prompt_json));
         let status = self
             .status
             .lock()
@@ -721,6 +751,24 @@ impl TerminalSession {
     }
 
     pub fn close(&self) {
+        // A pump blocked on a ZMODEM prompt otherwise holds the session and
+        // its SSH channel for the full timeout; cancelling the responder
+        // unblocks it so the queued Close command runs.
+        if let Ok(mut slot) = self.prompt.lock() {
+            if let Some(entry) = slot.take() {
+                match entry.prompt {
+                    PendingPrompt::ZmodemFiles { responder } => responder.cancel(),
+                    PendingPrompt::ZmodemReceive { responder, .. } => responder.cancel(),
+                    other => {
+                        *slot = Some(PromptEntry {
+                            id: entry.id,
+                            prompt: other,
+                        })
+                    }
+                }
+            }
+        }
+        self.version.fetch_add(1, Ordering::SeqCst);
         self.handle.close();
     }
 
@@ -770,6 +818,9 @@ impl TerminalSession {
                 // cannot arrive through this path.
                 responder.respond(None);
             }
+            PendingPrompt::ZmodemReceive { responder, .. } => {
+                responder.respond(accept);
+            }
         }
         self.version.fetch_add(1, Ordering::SeqCst);
     }
@@ -778,18 +829,27 @@ impl TerminalSession {
     /// `None` cancels the transfer. Returns false when the prompt id no longer
     /// matches (missing prompt, already answered, or not a file prompt).
     pub fn answer_transfer_files(&self, id: u64, files: Option<Vec<String>>) -> bool {
-        let entry = self
-            .prompt
-            .lock()
-            .ok()
-            .and_then(|mut slot| match slot.as_ref() {
-                Some(entry) if entry.id == id => slot.take(),
-                _ => None,
-            });
+        let entry = self.prompt.lock().ok().and_then(|mut slot| {
+            let matches = matches!(
+                slot.as_ref(),
+                Some(PromptEntry {
+                    id: prompt_id,
+                    prompt: PendingPrompt::ZmodemFiles { .. },
+                }) if *prompt_id == id
+            );
+            if matches {
+                slot.take()
+            } else {
+                None
+            }
+        });
         let Some(entry) = entry else { return false };
         let PendingPrompt::ZmodemFiles { responder } = entry.prompt else {
             return false;
         };
+        if responder.is_cancelled() {
+            return false;
+        }
         let files = files.map(|paths| {
             paths
                 .into_iter()
@@ -1533,6 +1593,7 @@ impl SftpSession {
                 }
             }
             PendingPrompt::ZmodemFiles { responder } => responder.respond(None),
+            PendingPrompt::ZmodemReceive { responder, .. } => responder.respond(false),
         }
         self.version.fetch_add(1, Ordering::SeqCst);
     }
@@ -1592,7 +1653,7 @@ impl SftpSession {
             .prompt
             .lock()
             .ok()
-            .and_then(|slot| slot.as_ref().map(pending_prompt_json));
+            .and_then(|slot| slot.as_ref().and_then(pending_prompt_json));
         json!({
             "path": state.path,
             "entries": entries,

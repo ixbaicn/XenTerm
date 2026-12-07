@@ -53,6 +53,13 @@ class _SnippetsScreenState extends State<SnippetsScreen> {
   bool _drawerOpen = false;
   final TextEditingController _search = TextEditingController();
 
+  /// Stable identity for the mounted snippet editor. Crossing the 720
+  /// breakpoint moves it between the side drawer and the full-page branch;
+  /// reusing the same GlobalKey reparents the existing State (unsaved name /
+  /// command / group / send-enter included) instead of disposing it. The key is
+  /// minted anew whenever the edited snippet changes.
+  GlobalKey _editorKey = GlobalKey();
+
   @override
   void initState() {
     super.initState();
@@ -142,6 +149,8 @@ class _SnippetsScreenState extends State<SnippetsScreen> {
 
   void _openNew() {
     setState(() {
+      // A fresh draft must not inherit the previous editor's typed fields.
+      if (_editing != null || _drawerOpen) _editorKey = GlobalKey();
       _editing = null;
       _drawerOpen = true;
     });
@@ -149,6 +158,10 @@ class _SnippetsScreenState extends State<SnippetsScreen> {
 
   void _openEdit(QuickCommand snippet) {
     setState(() {
+      final current = _editing;
+      if (current == null || current.index != snippet.index) {
+        _editorKey = GlobalKey();
+      }
       _editing = snippet;
       _drawerOpen = true;
     });
@@ -271,7 +284,7 @@ class _SnippetsScreenState extends State<SnippetsScreen> {
         );
         if (!_drawerOpen) return list;
         final editor = SnippetEditor(
-          key: ValueKey(_editing?.index ?? -1),
+          key: _editorKey,
           snippet: _editing,
           onSave: _save,
           onDelete: _editing == null ? null : _delete,

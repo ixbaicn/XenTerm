@@ -173,6 +173,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
   bool _webdavError = false;
   String? _webdavStatus;
 
+  /// The most recent WebDAV field write that has not finished yet. A sync
+  /// clicked before that write settles waits for it, otherwise the sync isolate
+  /// can read the previous URL or credentials out of the core.
+  Future<String?>? _pendingWebdavSave;
+
   // Update check: the last report from the core, kept so the card can keep
   // showing versions and the download URL after the check finishes.
   bool _updateBusy = false;
@@ -222,7 +227,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   CoreSettings get _core => widget.settings.settings;
 
-  Future<void> _save(Map<String, dynamic> values) async {
+  /// Persists one settings write and reports whether it failed. The error is
+  /// also surfaced on the page, but callers that chain a follow-up action (a
+  /// sync after a WebDAV field edit) need to know the outcome themselves.
+  Future<String?> _save(Map<String, dynamic> values) async {
     setState(() {
       _saving = true;
       _saveError = null;
@@ -230,11 +238,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final error =
         await (widget.saveSettings?.call(values) ??
             widget.settings.update(values));
-    if (!mounted) return;
+    if (!mounted) return error;
     setState(() {
       _saving = false;
       _saveError = error;
     });
+    return error;
   }
 
   Future<void> _chooseDownloadFolder() async {
@@ -247,8 +256,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
   /// username and remote path; the password is only written when non-empty so
   /// clearing the box never wipes the saved secret. The write-only password is
   /// mirrored locally as `has_password`, which the core ignores on save.
-  Future<void> _saveWebdavField(String key, String value) async {
-    if (key == 'webdav_password' && value.isEmpty) return;
+  ///
+  /// The successful save is what makes the field's draft its new baseline; the
+  /// caller keeps the draft retryable when this returns an error.
+  Future<String?> _saveWebdavField(String key, String value) async {
+    if (key == 'webdav_password' && value.isEmpty) return null;
     final core = _core;
     final current = switch (key) {
       'webdav_url' => core.webdavUrl,
@@ -256,14 +268,36 @@ class _SettingsScreenState extends State<SettingsScreen> {
       'webdav_remote_path' => core.webdavRemotePath,
       _ => null,
     };
-    if (current != null && current == value) return;
-    await _save({
+    if (current != null && current == value) return null;
+    final saving = _save({
       key: value,
       if (key == 'webdav_password') 'webdav_has_password': true,
     });
-    if (!mounted) return;
-    if (key == 'webdav_password' && _saveError == null) {
+    _pendingWebdavSave = saving;
+    final error = await saving;
+    if (identical(_pendingWebdavSave, saving)) _pendingWebdavSave = null;
+    if (!mounted) return error;
+    // Only clear the box when it still holds exactly the value that was saved:
+    // text typed while the write was in flight is a new, unsubmitted draft.
+    if (key == 'webdav_password' &&
+        error == null &&
+        _webdavPassword.text == value) {
       _webdavPassword.clear();
+    }
+    return error;
+  }
+
+  /// Waits for the latest WebDAV field write, if one is still running. A blur
+  /// right after Submit can queue the next write while the first is settling,
+  /// so keep draining until nothing is pending. The same future is never
+  /// awaited twice; the loop only re-arms when a new write replaced it.
+  Future<String?> _awaitPendingWebdavSave() async {
+    while (true) {
+      final pending = _pendingWebdavSave;
+      if (pending == null) return null;
+      final error = await pending;
+      if (identical(_pendingWebdavSave, pending)) _pendingWebdavSave = null;
+      if (error != null) return error;
     }
   }
 
@@ -273,6 +307,20 @@ class _SettingsScreenState extends State<SettingsScreen> {
       _webdavStatus = null;
       _webdavError = false;
     });
+    // The click that starts the sync can also be the blur that commits a field
+    // edit. Let that write land first: the core must already hold the new URL
+    // and credentials when the sync isolate reads them, and a failed write must
+    // not be followed by a request to the old endpoint.
+    final saveError = await _awaitPendingWebdavSave();
+    if (!mounted) return;
+    if (saveError != null) {
+      setState(() {
+        _webdavBusy = false;
+        _webdavError = true;
+        _webdavStatus = saveError;
+      });
+      return;
+    }
     try {
       final result = await (widget.webdavSync ?? _webdavSyncFromCore)(
         upload: upload,
@@ -461,6 +509,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     child: ListView(
                       padding: const EdgeInsets.fromLTRB(16, 0, 16, 60),
                       children: [
+                        // The error slot is always present so showing or
+                        // clearing a save error never shifts the tab content
+                        // by one index — that remounts every field below and
+                        // would silently reset their committed baseline and
+                        // in-progress drafts.
                         if (_saveError != null)
                           _SectionCard(
                             children: [
@@ -469,7 +522,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                 color: XtColors.danger(context),
                               ),
                             ],
-                          ),
+                          )
+                        else
+                          const SizedBox.shrink(),
                         ..._contentFor(_tab),
                       ],
                     ),
@@ -1753,13 +1808,17 @@ class _LinkRow extends StatelessWidget {
 /// A labelled settings text field. It commits on Enter and when the field loses
 /// focus, so one edit becomes one core write instead of one per keystroke; text
 /// pushed in from outside the field (settings load, a cleared password) becomes
-/// the new baseline and is never echoed back as a save.
+/// the new baseline and is never echoed back as a save. A commit that fails
+/// leaves the draft uncommitted so the same value can be retried.
 class _SettingsFieldRow extends StatefulWidget {
   final String fieldKey;
   final String label;
   final String hint;
   final TextEditingController controller;
-  final ValueChanged<String> onCommit;
+
+  /// Persists the text and resolves to null on success or to the error message
+  /// that should keep the edit retryable.
+  final Future<String?> Function(String) onCommit;
   final bool obscure;
 
   const _SettingsFieldRow({
@@ -1778,8 +1837,17 @@ class _SettingsFieldRow extends StatefulWidget {
 class _SettingsFieldRowState extends State<_SettingsFieldRow> {
   late final FocusNode _focus = FocusNode();
 
-  /// Text last seen from the core, set eagerly in [initState].
+  /// Text last seen from the core, set eagerly in [initState]. It only moves
+  /// forward once a write actually succeeded.
   String _committed = '';
+
+  /// True while a commit is in flight, so one edit cannot issue two writes.
+  bool _committing = false;
+
+  /// The text a submit/blur asked to save while a write was already in flight.
+  /// It is replayed once that write succeeds, but never as an auto-submit of a
+  /// different draft typed afterwards.
+  String? _queuedCommitText;
 
   @override
   void initState() {
@@ -1804,11 +1872,36 @@ class _SettingsFieldRowState extends State<_SettingsFieldRow> {
     if (!_focus.hasFocus) _committed = widget.controller.text;
   }
 
-  void _commit() {
+  Future<void> _commit() async {
+    if (_committing) {
+      _queuedCommitText = widget.controller.text;
+      return;
+    }
     final text = widget.controller.text;
     if (text == _committed) return;
-    _committed = text;
-    widget.onCommit(text);
+    _committing = true;
+    String? error;
+    try {
+      error = await widget.onCommit(text);
+    } finally {
+      _committing = false;
+    }
+    if (!mounted) return;
+    // A failed write keeps [_committed] at the last value the core accepted, so
+    // Enter/blur can retry the same draft; a successful one makes it the new
+    // baseline and repeated submits of that value are deduped.
+    if (error == null) _committed = text;
+    final queued = _queuedCommitText;
+    _queuedCommitText = null;
+    // Replay only the edit that was already submitted or blurred, and only
+    // after a success: text typed since then stays an unsaved draft, and a
+    // failed write waits for the next explicit submit/blur instead of looping.
+    if (error == null &&
+        queued != null &&
+        queued != _committed &&
+        widget.controller.text == queued) {
+      await _commit();
+    }
   }
 
   @override

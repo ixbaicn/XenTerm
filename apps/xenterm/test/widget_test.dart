@@ -1,10 +1,17 @@
+import 'package:flutter/gestures.dart' show kSecondaryButton;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shadcn_flutter/shadcn_flutter.dart'
+    show SelectableText, ShadcnApp, ThemeData;
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:xenterm_app/bridge/native_bridge.dart' show CoreSettings;
 import 'package:xenterm_app/data/hosts.dart';
 import 'package:xenterm_app/main.dart';
 import 'package:xenterm_app/screens/settings/settings_screen.dart';
+import 'package:xenterm_app/shell/root_shell.dart';
+import 'package:xenterm_app/terminal/core_settings.dart';
 import 'package:xenterm_app/theme/app_fonts.dart';
-import 'package:shared_preferences/shared_preferences.dart';
+import 'package:xenterm_app/theme/app_theme.dart';
 
 void _useWindow(WidgetTester tester, Size size) {
   tester.view.physicalSize = size;
@@ -170,5 +177,95 @@ void main() {
     expect(find.text('首页'), findsWidgets);
     expect(find.text('密钥管理'), findsOneWidget);
     expect(find.text('设置'), findsOneWidget);
+  });
+
+  testWidgets('the startup update banner shows the release URL as selectable', (
+    tester,
+  ) async {
+    _useWindow(tester, const Size(1400, 900));
+    SharedPreferences.setMockInitialValues({});
+    final fonts = AppFonts();
+    addTearDown(fonts.dispose);
+    final settings = CoreSettingsController()
+      ..settings = const CoreSettings()
+      ..loaded = true;
+    addTearDown(settings.dispose);
+    const url = 'https://github.com/ixbaicn/XenTerm/releases/tag/v9.9.9';
+    await tester.pumpWidget(
+      ShadcnApp(
+        theme: ThemeData(colorScheme: xtDarkScheme()),
+        home: RootShell(
+          lightTheme: false,
+          onThemeChanged: (_) {},
+          fonts: fonts,
+          settings: settings,
+          hostsLoader: () async => kSampleHosts,
+          checkForUpdate: () async => {
+            'ok': true,
+            'available': true,
+            'latest': '9.9.9',
+            'url': url,
+            'message': 'A newer version is available',
+          },
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining(url), findsOneWidget);
+    // The URL must be selectable/copyable, not plain body text.
+    expect(find.byType(SelectableText), findsOneWidget);
+    expect(find.text('Dismiss'), findsOneWidget);
+    await tester.tap(find.text('Dismiss'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining(url), findsNothing);
+  });
+
+  testWidgets('Close all restores the automatic rail state', (tester) async {
+    _useWindow(tester, const Size(1400, 900));
+    await tester.pumpWidget(XenTermApp(hostsLoader: () async => kSampleHosts));
+    await tester.pumpAndSettle();
+
+    Future<void> openHost(String label) async {
+      await tester.tap(find.text(label).first);
+      await tester.pumpAndSettle();
+    }
+
+    // Opening a session collapses the rail; get back Home to open the next one.
+    Future<void> backHome() async {
+      await tester.tap(find.byKey(const ValueKey('toggle-sidebar')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Home'));
+      await tester.pumpAndSettle();
+    }
+
+    await openHost('gateway-test02');
+    await backHome();
+    await openHost('NanoPi-R3S（物联网小主机）');
+    await backHome();
+    await openHost('开发机');
+    expect(find.byKey(const ValueKey('tab-gw2')), findsOneWidget);
+    expect(find.byKey(const ValueKey('tab-nanopi')), findsOneWidget);
+    expect(find.byKey(const ValueKey('tab-dev-box')), findsOneWidget);
+    expect(tester.getSize(find.byKey(const ValueKey('nav-rail'))).width, 0);
+
+    // Select the first tab and close every tab from its context menu.
+    await tester.tap(find.byKey(const ValueKey('tab-gw2')));
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.byKey(const ValueKey('tab-gw2')),
+      buttons: kSecondaryButton,
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Close all'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('New host'), findsWidgets);
+    // With the workspace empty again the wide window re-opens the rail even
+    // though the first close had already cleared the active tab.
+    expect(
+      tester.getSize(find.byKey(const ValueKey('nav-rail'))).width,
+      greaterThan(0),
+    );
   });
 }

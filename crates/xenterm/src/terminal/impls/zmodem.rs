@@ -15,7 +15,7 @@
 //! to inspect.
 
 use crate::i18n::t;
-use crate::session::protocol::SessionEvent;
+use crate::session::protocol::{SessionEvent, ZmodemReceiveResponder};
 use anyhow::{bail, Context, Result};
 use russh::client::Msg;
 use russh::{Channel, ChannelMsg};
@@ -139,12 +139,54 @@ pub async fn receive(
                             size
                         );
                     }
-                    // The remote only sends `sz` because the user typed it in
-                    // this very terminal, so the transfer is user-initiated:
-                    // write into the download folder with a unique name and the
-                    // existing size cap/atomic rename instead of blocking on a
-                    // second confirmation (audit M-01 keeps the write bounded
-                    // and never overwrites an existing file).
+                    // A new ZFILE while another file is still open would
+                    // replace `cur` and leak the first staging file; reject it
+                    // and let the outer cleanup remove the old part.
+                    if cur.is_some() {
+                        if let Some(old) = cur.take() {
+                            drop(old.file);
+                            let _ = tokio::fs::remove_file(&old.part).await;
+                        }
+                        bail!(
+                            "{}",
+                            t(
+                                "上一个文件尚未接收完成,已取消",
+                                "cancelled: a new file arrived before the previous one finished"
+                            )
+                        );
+                    }
+                    // A remote program can emit ZMODEM bytes without the user
+                    // typing `sz`; never write to disk until the frontend has
+                    // asked the user (audit M-01).
+                    let (accept_tx, accept_rx) = tokio::sync::oneshot::channel();
+                    let responder = ZmodemReceiveResponder::new(accept_tx);
+                    if events
+                        .send(SessionEvent::ZmodemReceivePrompt {
+                            name: name.clone(),
+                            size,
+                            responder: responder.clone(),
+                        })
+                        .is_err()
+                    {
+                        responder.cancel();
+                        bail!(
+                            "{}",
+                            t(
+                                "没有可确认接收的界面,已取消",
+                                "cancelled: no frontend to confirm the receive"
+                            )
+                        );
+                    }
+                    match tokio::time::timeout(Duration::from_secs(120), accept_rx).await {
+                        Ok(Ok(true)) => {}
+                        _ => {
+                            responder.cancel();
+                            bail!(
+                                "{}",
+                                t("用户已拒绝接收该下载", "the user declined this download")
+                            );
+                        }
+                    }
                     let final_path = unique_download_path(&dest, &name);
                     let part = part_path(&final_path);
                     let file = tokio::fs::OpenOptions::new()
@@ -214,6 +256,7 @@ pub async fn receive(
                     if mismatch {
                         let c = cur.take().expect("checked above");
                         drop(c.file);
+                        let _ = tokio::fs::remove_file(&c.part).await;
                         bail!(
                             "{} {}: {} / {} {}",
                             t(
@@ -228,9 +271,7 @@ pub async fn receive(
                     }
                     if let Some(c) = cur.as_mut() {
                         c.file.flush().await.context("flush file")?;
-                        tokio::fs::rename(&c.part, &c.final_path)
-                            .await
-                            .with_context(|| format!("finalize {}", c.final_path.display()))?;
+                        publish_no_clobber(&c.part, &c.final_path).await?;
                         emit(
                             events,
                             &c.id,
@@ -321,6 +362,45 @@ pub async fn receive(
         }
     }
     result
+}
+
+/// Publishes a completed staging file without ever replacing a local file
+/// that appeared while the transfer was running.
+///
+/// `rename` would silently overwrite one (POSIX) or fail (Windows); copying
+/// through `create_new` gives the same no-clobber behaviour everywhere. The
+/// part file is removed only after the published copy is complete.
+async fn publish_no_clobber(part: &std::path::Path, final_path: &std::path::Path) -> Result<()> {
+    let mut source = tokio::fs::File::open(part)
+        .await
+        .with_context(|| format!("open {}", part.display()))?;
+    let mut target = match tokio::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(final_path)
+        .await
+    {
+        Ok(file) => file,
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "refusing to overwrite an existing file {}",
+                    final_path.display()
+                )
+            });
+        }
+    };
+    if let Err(error) = tokio::io::copy(&mut source, &mut target).await {
+        drop(target);
+        let _ = tokio::fs::remove_file(final_path).await;
+        return Err(error).with_context(|| format!("finalize {}", final_path.display()));
+    }
+    target.flush().await.context("flush final file")?;
+    drop(target);
+    tokio::fs::remove_file(part)
+        .await
+        .with_context(|| format!("remove {}", part.display()))?;
+    Ok(())
 }
 
 struct CurFile {
@@ -723,5 +803,43 @@ mod tests {
             part_path(final_path),
             std::path::Path::new("/downloads/data.tar.gz.xenterm.part")
         );
+    }
+}
+
+#[cfg(test)]
+mod publish_tests {
+    use super::publish_no_clobber;
+    use std::path::PathBuf;
+
+    fn temp_pair(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "xenterm-zmodem-publish-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        (dir.clone(), dir.join("file.part"), dir.join("file.bin"))
+    }
+
+    #[tokio::test]
+    async fn publishes_without_replacing_an_existing_file() {
+        let (_dir, part, target) = temp_pair("exists");
+        tokio::fs::write(&part, b"new").await.unwrap();
+        tokio::fs::write(&target, b"old").await.unwrap();
+
+        let error = publish_no_clobber(&part, &target).await.unwrap_err();
+        assert!(error.to_string().contains("refusing to overwrite"));
+        assert_eq!(tokio::fs::read(&target).await.unwrap(), b"old");
+        assert_eq!(tokio::fs::read(&part).await.unwrap(), b"new");
+    }
+
+    #[tokio::test]
+    async fn publishes_and_removes_the_part_file() {
+        let (_dir, part, target) = temp_pair("fresh");
+        tokio::fs::write(&part, b"payload").await.unwrap();
+
+        publish_no_clobber(&part, &target).await.unwrap();
+        assert_eq!(tokio::fs::read(&target).await.unwrap(), b"payload");
+        assert!(!part.exists());
     }
 }

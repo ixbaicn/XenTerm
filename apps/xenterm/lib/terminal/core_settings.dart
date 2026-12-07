@@ -11,13 +11,25 @@ import 'package:flutter/foundation.dart';
 import '../bridge/native_bridge.dart';
 
 class CoreSettingsController extends ChangeNotifier {
+  /// [loadSettings] / [saveSettings] are seams for tests and alternate hosts;
+  /// production leaves them at the bridge-backed defaults.
+  CoreSettingsController({
+    Future<CoreSettings> Function()? loadSettings,
+    Future<CoreWriteResult> Function(Map<String, dynamic> values)? saveSettings,
+  }) : _loadSettings = loadSettings ?? loadSettingsFromCore,
+       _saveSettings = saveSettings ?? saveSettingsToCore;
+
+  final Future<CoreSettings> Function() _loadSettings;
+  final Future<CoreWriteResult> Function(Map<String, dynamic> values)
+  _saveSettings;
+
   CoreSettings settings = const CoreSettings();
   bool loaded = false;
   String? error;
 
   Future<void> load() async {
     try {
-      settings = await loadSettingsFromCore();
+      settings = await _loadSettings();
       loaded = true;
       error = null;
     } catch (failure) {
@@ -36,18 +48,40 @@ class CoreSettingsController extends ChangeNotifier {
     loaded = true;
     notifyListeners();
     try {
-      final result = await saveSettingsToCore(values);
+      final result = await _saveSettings(values);
       if (!result.ok) {
         settings = previous;
         notifyListeners();
         return result.error ?? 'Could not save the setting';
       }
-      return null;
     } catch (failure) {
       settings = previous;
       notifyListeners();
       return '$failure';
     }
+    // The core projects *effective* MCP permissions: in Full mode it reports
+    // commands/transfers/saved credentials as granted even though the stored
+    // restricted gates are unchanged. Switching back to Restricted therefore
+    // has to re-read those gates, or the UI keeps the Full-mode `true` bits.
+    // Only a mode change needs this, so it cannot loop with the listener.
+    final mode = values['mcp_access_mode'];
+    if (mode is String && mode != previous.mcpAccessMode) {
+      await _reloadEffective();
+    }
+    return null;
+  }
+
+  /// Best-effort re-read of the core projection after a save. A failed read
+  /// leaves the optimistic values in place: the write itself already succeeded.
+  Future<void> _reloadEffective() async {
+    try {
+      settings = await _loadSettings();
+      loaded = true;
+      error = null;
+    } catch (_) {
+      // Keep what _merge produced; the next load/poll will catch up.
+    }
+    notifyListeners();
   }
 
   static CoreSettings _merge(
@@ -83,8 +117,11 @@ class CoreSettingsController extends ChangeNotifier {
           values['mcp_execution_log_enabled'] as bool? ??
               current.mcpExecutionLogEnabled,
       mcpExecutionLogRetentionDays:
-          (values['mcp_execution_log_retention_days'] as num?)?.toInt() ??
-              current.mcpExecutionLogRetentionDays,
+          ((values['mcp_execution_log_retention_days'] as num?)?.toInt() ??
+                  current.mcpExecutionLogRetentionDays)
+              // The core clamps the log retention to 1..=365; mirror it locally
+              // so the stepper never shows a value the core would not store.
+              .clamp(1, 365),
       hideCmdBar: values['hide_cmd_bar'] as bool? ?? current.hideCmdBar,
       updateCheckEnabled:
           values['update_check_enabled'] as bool? ?? current.updateCheckEnabled,

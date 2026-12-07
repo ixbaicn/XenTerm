@@ -340,7 +340,11 @@ class _TerminalViewState extends State<TerminalView>
   double _pointerLineHeight = 16;
   double _pointerInset = 0;
 
-  /// Button code of the current drag, -1 when no button is down.
+  /// Button code of a press that was already forwarded to the remote, or -1.
+  ///
+  /// This records what the remote received, not what the settings currently
+  /// allow: if forwarding is switched off mid-drag the remote is still holding
+  /// that button and must be sent the release.
   int _mousePressedButton = -1;
 
   final FocusNode _focus = FocusNode(debugLabel: 'terminal');
@@ -786,12 +790,25 @@ class _TerminalViewState extends State<TerminalView>
   void _onPointerUp(PointerUpEvent event) {
     final button = _mousePressedButton;
     _mousePressedButton = -1;
-    if (!_mouseForwarding || button < 0) return;
-    _forwardMouse('release', button: button, position: event.localPosition);
+    _releaseForwardedMouse(button, event.localPosition);
   }
 
   void _onPointerCancel(PointerCancelEvent event) {
+    final button = _mousePressedButton;
     _mousePressedButton = -1;
+    // A cancelled gesture must not leave the remote's button stuck down: it
+    // already received the press, so it needs the matching release.
+    _releaseForwardedMouse(button, event.localPosition);
+  }
+
+  /// Releases a press the remote already received.
+  ///
+  /// Deliberately independent of [_mouseForwarding]: the remote tracking mode
+  /// (or the local setting) may have gone away while the button was held, but
+  /// the remote still has a pressed button to release.
+  void _releaseForwardedMouse(int button, Offset position) {
+    if (button < 0) return;
+    _forwardMouse('release', button: button, position: position);
   }
 
   void _onPointerSignal(PointerSignalEvent event) {
@@ -960,6 +977,56 @@ class _TerminalViewState extends State<TerminalView>
     );
   }
 
+  /// The blocking connect-time prompt, stacked above (and outside) the pointer
+  /// listener that forwards mouse reports to the remote.
+  ///
+  /// A press on the banner — or anywhere on its card — is consumed here and
+  /// never reaches the grid handlers, so answering a prompt cannot also press
+  /// a button inside a remote TUI.
+  Widget _promptOverlay(BuildContext context) {
+    return ValueListenableBuilder<Map<String, dynamic>?>(
+      valueListenable: _frame,
+      builder: (context, screen, _) {
+        final prompt = screen?['prompt'] as Map<String, dynamic>?;
+        final closed = screen?['closed'] != null;
+        if (prompt == null || closed) {
+          // A Stack whose only child is a zero-height box would not keep the
+          // terminal's bounds; a full-size transparent one does, and it never
+          // takes part in hit testing.
+          return const Positioned.fill(child: SizedBox.shrink());
+        }
+        // Captured during build so an answer always targets the prompt this
+        // banner was built for, even when the snapshot advances before the tap
+        // is delivered.
+        final promptId = (prompt['id'] as num?)?.toInt() ?? 0;
+        return Positioned(
+          left: 12,
+          right: 12,
+          top: 12,
+          child: Listener(
+            // The card's padding must swallow clicks too; otherwise a click
+            // beside the buttons would fall through to the terminal listener.
+            behavior: HitTestBehavior.opaque,
+            child: ConnectionPromptBanner(
+              // A new prompt (or a replaced one) must not inherit the text
+              // fields of the previous prompt.
+              key: ValueKey<int>(promptId),
+              prompt: prompt,
+              onAnswer: (accept, {username, password, text}) => _answerPrompt(
+                promptId,
+                accept: accept,
+                username: username,
+                password: password,
+                text: text,
+              ),
+              onAnswerFiles: _answerTransferFiles,
+            ),
+          ),
+        );
+      },
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final fontFamily = _terminalFontFamily(widget.fonts);
@@ -987,58 +1054,67 @@ class _TerminalViewState extends State<TerminalView>
           return Focus(
             focusNode: _focus,
             autofocus: true,
-            child: Listener(
-              behavior: HitTestBehavior.opaque,
-              onPointerDown: _onPointerDown,
-              onPointerMove: _onPointerMove,
-              onPointerHover: _onPointerHover,
-              onPointerUp: _onPointerUp,
-              onPointerCancel: _onPointerCancel,
-              onPointerSignal: _onPointerSignal,
-              child: XtContextMenu(
-                items: [
-                  XtMenuItem(
-                    label: 'Copy visible screen',
-                    icon: LucideIcons.copy,
-                    shortcut: const SingleActivator(
-                      LogicalKeyboardKey.keyC,
-                      control: true,
-                      shift: true,
+            child: Stack(
+              children: [
+                Positioned.fill(
+                  // Pointer reporting covers the grid only. The connection
+                  // prompt is a sibling painted above this listener, so a click
+                  // on one of its buttons answers the prompt instead of being
+                  // forwarded to the remote application as a mouse report.
+                  child: Listener(
+                    behavior: HitTestBehavior.opaque,
+                    onPointerDown: _onPointerDown,
+                    onPointerMove: _onPointerMove,
+                    onPointerHover: _onPointerHover,
+                    onPointerUp: _onPointerUp,
+                    onPointerCancel: _onPointerCancel,
+                    onPointerSignal: _onPointerSignal,
+                    child: XtContextMenu(
+                      items: [
+                        XtMenuItem(
+                          label: 'Copy visible screen',
+                          icon: LucideIcons.copy,
+                          shortcut: const SingleActivator(
+                            LogicalKeyboardKey.keyC,
+                            control: true,
+                            shift: true,
+                          ),
+                          onSelected: _copyVisibleScreen,
+                        ),
+                        XtMenuItem(
+                          label: 'Paste',
+                          icon: LucideIcons.clipboardPaste,
+                          shortcut: const SingleActivator(
+                            LogicalKeyboardKey.keyV,
+                            control: true,
+                            shift: true,
+                          ),
+                          onSelected: _pasteClipboard,
+                        ),
+                      ],
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onTap: _focus.requestFocus,
+                        child: _TerminalCanvas(
+                          frame: _frame,
+                          search: _search,
+                          starting: _starting,
+                          error: _error,
+                          bold: core.bold,
+                          cursorStyle: core.cursorStyle,
+                          fontFamily: fontFamily,
+                          fontSize: fontSize,
+                          cellWidth: cellWidth,
+                          lineHeight: lineHeight,
+                          inset: inset,
+                          onReconnect: _reconnect,
+                        ),
+                      ),
                     ),
-                    onSelected: _copyVisibleScreen,
-                  ),
-                  XtMenuItem(
-                    label: 'Paste',
-                    icon: LucideIcons.clipboardPaste,
-                    shortcut: const SingleActivator(
-                      LogicalKeyboardKey.keyV,
-                      control: true,
-                      shift: true,
-                    ),
-                    onSelected: _pasteClipboard,
-                  ),
-                ],
-                child: GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  onTap: _focus.requestFocus,
-                  child: _TerminalCanvas(
-                    frame: _frame,
-                    search: _search,
-                    starting: _starting,
-                    error: _error,
-                    bold: core.bold,
-                    cursorStyle: core.cursorStyle,
-                    fontFamily: fontFamily,
-                    fontSize: fontSize,
-                    cellWidth: cellWidth,
-                    lineHeight: lineHeight,
-                    inset: inset,
-                    onReconnect: _reconnect,
-                    onAnswerPrompt: _answerPrompt,
-                    onAnswerFiles: _answerTransferFiles,
                   ),
                 ),
-              ),
+                _promptOverlay(context),
+              ],
             ),
           );
         },
@@ -1121,11 +1197,12 @@ class _TerminalViewState extends State<TerminalView>
   }
 }
 
-/// The terminal surface plus its connect/error/disconnect overlays and the
-/// blocking connection prompt.
+/// The terminal surface plus its connect/error/disconnect overlays.
 ///
-/// This widget alone subscribes to the frame stream: a snapshot tick rebuilds
-/// only this subtree, never the tools panel or the surrounding chrome.
+/// This widget alone subscribes to the frame stream for the grid: a snapshot
+/// tick rebuilds only this subtree, never the tools panel or the surrounding
+/// chrome. The blocking connection prompt is rendered by the pane above (and
+/// outside) the pointer listener; see `_promptOverlay`.
 class _TerminalCanvas extends StatefulWidget {
   final ValueListenable<Map<String, dynamic>?> frame;
   final String search;
@@ -1139,15 +1216,6 @@ class _TerminalCanvas extends StatefulWidget {
   final double lineHeight;
   final double inset;
   final VoidCallback onReconnect;
-  final void Function(
-    int promptId, {
-    required bool accept,
-    String? username,
-    String? password,
-    String? text,
-  })
-  onAnswerPrompt;
-  final void Function(int promptId, List<String> files) onAnswerFiles;
 
   const _TerminalCanvas({
     required this.frame,
@@ -1162,8 +1230,6 @@ class _TerminalCanvas extends StatefulWidget {
     required this.lineHeight,
     required this.inset,
     required this.onReconnect,
-    required this.onAnswerPrompt,
-    required this.onAnswerFiles,
   });
 
   @override
@@ -1204,7 +1270,6 @@ class _TerminalCanvasState extends State<_TerminalCanvas> {
       valueListenable: widget.frame,
       builder: (context, screen, _) {
         final closed = screen?['closed'] != null;
-        final prompt = screen?['prompt'] as Map<String, dynamic>?;
         return Stack(
           children: [
             Positioned.fill(
@@ -1286,26 +1351,6 @@ class _TerminalCanvasState extends State<_TerminalCanvas> {
                   onAction: widget.onReconnect,
                 ),
               ),
-            if (prompt != null && !closed)
-              Positioned(
-                left: 12,
-                right: 12,
-                top: 12,
-                child: ConnectionPromptBanner(
-                  prompt: prompt,
-                  onAnswer: (accept, {username, password, text}) {
-                    widget.onAnswerPrompt(
-                      promptIdOf(screen!),
-                      accept: accept,
-                      username: username,
-                      password: password,
-                      text: text,
-                    );
-                  },
-                  onAnswerFiles: (files) =>
-                      widget.onAnswerFiles(promptIdOf(screen!), files),
-                ),
-              ),
           ],
         );
       },
@@ -1317,11 +1362,6 @@ String _displayError(BuildContext context, String error) =>
     error == NativeBridge.unavailableMessage()
     ? AppLanguage.tr(context, error)
     : error;
-
-int promptIdOf(Map<String, dynamic> screen) {
-  final prompt = screen['prompt'] as Map<String, dynamic>?;
-  return (prompt?['id'] as num?)?.toInt() ?? 0;
-}
 
 /// Encodes one key event into the bytes a PTY expects (xterm conventions).
 List<int> _encodeKey(KeyEvent event, bool applicationCursor) {

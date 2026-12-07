@@ -654,6 +654,9 @@ class _SftpViewState extends State<SftpView> with WidgetsBindingObserver {
 
   Widget _buildFileArea(BuildContext context, double width) {
     final sideBySide = width >= XtBreakpoints.medium;
+    // On a narrow window the folder drawer floats above the list: the list
+    // stays visible but must not keep the keyboard while the drawer is open.
+    final drawerOpen = !sideBySide && _treeOpen;
     final browser = _error != null
         ? XtEmptyState(
             icon: LucideIcons.triangleAlert,
@@ -668,7 +671,7 @@ class _SftpViewState extends State<SftpView> with WidgetsBindingObserver {
           )
         : SftpBrowser(
             snapshot: _snapshot,
-            active: widget.active,
+            active: widget.active && !drawerOpen,
             windowWidth: width,
             treeOpen: sideBySide ? _treeVisible : _treeOpen,
             onToggleTree: () {
@@ -971,8 +974,10 @@ class SftpBrowser extends StatefulWidget {
   final ValueChanged<String>? onCreateFolder;
   final ValueChanged<SftpEntry>? onDelete;
 
-  /// Whether the workspace is visible; only then does the file area take focus
-  /// for keyboard shortcuts. It never requests focus while hidden/offstage.
+  /// Whether the file area owns the keyboard, i.e. the workspace is visible and
+  /// not covered by the narrow-screen folder drawer. Only then does the list
+  /// take focus and react to shortcuts; when it turns false the list unfocuses
+  /// and ignores Enter/Backspace, and focus returns when it turns true again.
   final bool active;
 
   /// Whether the folder tree/drawer is currently shown (toolbar toggle state).
@@ -1008,6 +1013,15 @@ class SftpBrowser extends StatefulWidget {
 class _SftpBrowserState extends State<SftpBrowser> {
   final TextEditingController _folderName = TextEditingController();
   final FocusNode _listFocus = FocusNode(debugLabel: 'sftp-file-list');
+
+  /// Drives the file list directly so keyboard selection can keep the active
+  /// row inside the viewport instead of walking off the visible range.
+  final ScrollController _listScroll = ScrollController();
+
+  /// Height of one file row in the current layout ([_entryExtent], or
+  /// [_compactEntryExtent] below [XtBreakpoints.compact]). Tracked so the
+  /// arrow-key scroll math matches what the list actually renders.
+  double _rowExtent = _entryExtent;
 
   /// Selected path (not the entry object) so a poll that replaces the snapshot
   /// keeps the selection without touching the whole list.
@@ -1049,6 +1063,7 @@ class _SftpBrowserState extends State<SftpBrowser> {
   void dispose() {
     _folderName.dispose();
     _listFocus.dispose();
+    _listScroll.dispose();
     super.dispose();
   }
 
@@ -1058,6 +1073,13 @@ class _SftpBrowserState extends State<SftpBrowser> {
         _listFocus.requestFocus();
       }
     });
+  }
+
+  /// Takes the keyboard only while the browser actually owns it: an overlay
+  /// folder drawer [widget.active] is false, so a click behind it must not
+  /// steal focus back from the drawer.
+  void _focusList() {
+    if (widget.active) _listFocus.requestFocus();
   }
 
   /// Recomputes everything derived from the snapshot: path labels, formatted
@@ -1098,9 +1120,12 @@ class _SftpBrowserState extends State<SftpBrowser> {
     ];
   }
 
-  /// Parent of a remote path; the root stays put.
+  /// Parent of a remote path. The filesystem root stays at `/`; the core's
+  /// login-directory alias (`.`, also used for an empty path) stays `.`.
+  /// Returning `.` for `/` would navigate back into the login directory.
   static String _parentOf(String path) {
-    if (path.isEmpty || path == '.' || path == '/') return '.';
+    if (path == '/') return '/';
+    if (path.isEmpty || path == '.') return '.';
     final trimmed = path.endsWith('/')
         ? path.substring(0, path.length - 1)
         : path;
@@ -1116,7 +1141,7 @@ class _SftpBrowserState extends State<SftpBrowser> {
         _selectedEntry = entry;
       });
     }
-    _listFocus.requestFocus();
+    _focusList();
   }
 
   /// Double click / Enter: folders navigate, files download (existing callback).
@@ -1164,7 +1189,7 @@ class _SftpBrowserState extends State<SftpBrowser> {
 
   void _cancelCreate() {
     setState(() => _creating = false);
-    _listFocus.requestFocus();
+    _focusList();
   }
 
   void _submitCreate() {
@@ -1172,7 +1197,7 @@ class _SftpBrowserState extends State<SftpBrowser> {
     if (name.isEmpty) return;
     widget.onCreateFolder?.call(name);
     setState(() => _creating = false);
-    _listFocus.requestFocus();
+    _focusList();
   }
 
   Future<void> _copyPath(String path) async {
@@ -1190,16 +1215,52 @@ class _SftpBrowserState extends State<SftpBrowser> {
     final index = _selectedEntry == null
         ? -1
         : entries.indexWhere((entry) => entry.path == _selectedEntry!.path);
+    // First/last stay clamped; the list scroll follows the resulting index.
     final next = index < 0
         ? (delta > 0 ? 0 : entries.length - 1)
         : (index + delta).clamp(0, entries.length - 1);
     _select(entries[next]);
+    _revealIndex(next);
+  }
+
+  /// Scrolls the file list just enough to show row [index]. Uses the row extent
+  /// tracked from the current layout and stays inside the scrollable range, so
+  /// a selection at either end can never overscroll the list.
+  void _revealIndex(int index) {
+    if (!_listScroll.hasClients) return;
+    final position = _listScroll.position;
+    final top = index * _rowExtent;
+    final bottom = top + _rowExtent;
+    final offset = position.pixels;
+    final viewport = position.viewportDimension;
+    if (top < offset) {
+      _listScroll.jumpTo(math.max(0.0, top));
+    } else if (bottom > offset + viewport) {
+      _listScroll.jumpTo(
+        math.min(position.maxScrollExtent, bottom - viewport),
+      );
+    }
+  }
+
+  /// Escape while the inline new-folder field owns the keyboard. The field sits
+  /// in a sibling subtree of the list's [Focus], so the list's own Escape
+  /// handling never sees the event; the field cancels the bar itself. Only
+  /// Escape is intercepted, so text editing keys and list shortcuts are intact.
+  KeyEventResult _onNewFolderKey(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent ||
+        event.logicalKey != LogicalKeyboardKey.escape) {
+      return KeyEventResult.ignored;
+    }
+    _cancelCreate();
+    return KeyEventResult.handled;
   }
 
   /// Desktop shortcuts on the focused file area. Modifier chords are ignored so
   /// nothing shadows text editing (the new-folder field lives outside this
-  /// focus subtree).
+  /// focus subtree and handles its own Escape). When [SftpBrowser.active] is
+  /// false the overlay drawer owns the keyboard, so the list stays inert.
   KeyEventResult _onKey(FocusNode node, KeyEvent event) {
+    if (!widget.active) return KeyEventResult.ignored;
     if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
       return KeyEventResult.ignored;
     }
@@ -1503,14 +1564,21 @@ class _SftpBrowserState extends State<SftpBrowser> {
   Widget _buildNewFolderBar(BuildContext context) {
     return LayoutBuilder(
       builder: (context, constraints) {
-        final field = XtField(
-          key: const ValueKey('sftp-new-folder-name'),
-          controller: _folderName,
-          autofocus: true,
-          height: 32,
-          fontSize: 13,
-          placeholder: AppLanguage.tr(context, 'Folder name'),
-          onSubmitted: (_) => _submitCreate(),
+        final field = Focus(
+          // Never focusable itself; it exists purely to catch Escape bubbling
+          // up from the text field before it reaches the workspace.
+          canRequestFocus: false,
+          skipTraversal: true,
+          onKeyEvent: _onNewFolderKey,
+          child: XtField(
+            key: const ValueKey('sftp-new-folder-name'),
+            controller: _folderName,
+            autofocus: true,
+            height: 32,
+            fontSize: 13,
+            placeholder: AppLanguage.tr(context, 'Folder name'),
+            onSubmitted: (_) => _submitCreate(),
+          ),
         );
         final buttons = Row(
           mainAxisSize: MainAxisSize.min,
@@ -1652,6 +1720,9 @@ class _SftpBrowserState extends State<SftpBrowser> {
 
   Widget _buildList(BuildContext context, bool compact, _FileColumns columns) {
     final snapshot = widget.snapshot;
+    // Cached for [_revealIndex]: the arrow-key scroll math follows the row
+    // height this build actually renders.
+    _rowExtent = compact ? _compactEntryExtent : _entryExtent;
     // Right-clicking the empty background (or any non-row pixel) offers the
     // folder-level actions; rows install their own menu on top.
     final backgroundMenu = <XtMenuItem>[
@@ -1697,6 +1768,7 @@ class _SftpBrowserState extends State<SftpBrowser> {
       final views = _views;
       body = ListView.builder(
         key: const ValueKey('sftp-file-list'),
+        controller: _listScroll,
         padding: const EdgeInsets.only(bottom: 8),
         itemExtent: compact ? _compactEntryExtent : _entryExtent,
         itemCount: views.length,

@@ -117,9 +117,14 @@ class _TitleBarState extends State<TitleBar> with WindowListener {
         enabled: canClose && others.isNotEmpty,
         onSelected: canClose && others.isNotEmpty
             ? () {
+                // Closing every other tab can close the active one, which
+                // parks the shell on the rail screen. Activate the retained
+                // tab instead: the right-clicked tab is the one the user
+                // expects to stay in front.
                 for (final other in others) {
                   widget.onCloseHost!(other.id);
                 }
+                widget.onSelectHost?.call(host.id);
               }
             : null,
       ),
@@ -233,11 +238,15 @@ class _TitleBarState extends State<TitleBar> with WindowListener {
                     if (narrow) ...[
                       const SizedBox(width: 8),
                       // Horizontal scroll keeps every open tab reachable; the
-                      // + stays pinned at the end of the strip.
+                      // + stays pinned at the end of the strip. The viewport is
+                      // translucent so the blank space after the last tab still
+                      // falls through to the window drag/double-click surface
+                      // behind it; tabs and their horizontal drag keep working.
                       Expanded(
                         child: SingleChildScrollView(
                           key: const ValueKey('tab-scroll'),
                           scrollDirection: Axis.horizontal,
+                          hitTestBehavior: HitTestBehavior.translucent,
                           child: Row(
                             children: [
                               ...tabs,
@@ -386,7 +395,7 @@ class _SftpPillState extends State<_SftpPill> {
         : (widget.active || _hovering
               ? XtColors.textPrimary(context)
               : XtColors.textSecondary(context));
-    return MouseRegion(
+    Widget target = MouseRegion(
       cursor: enabled ? SystemMouseCursors.click : SystemMouseCursors.basic,
       onEnter: (_) => setState(() => _hovering = true),
       onExit: (_) => setState(() => _hovering = false),
@@ -424,6 +433,22 @@ class _SftpPillState extends State<_SftpPill> {
         ),
       ),
     );
+    // The compact (icon-only) pill hides the SFTP label, so expose the same
+    // text as a tooltip and an accessibility label. The full pill keeps its
+    // visible label and skips the duplicate semantics.
+    if (widget.compact) {
+      final label = AppLanguage.tr(context, 'SFTP');
+      target = Tooltip(
+        tooltip: (_) => Text(label),
+        child: Semantics(
+          label: label,
+          button: true,
+          enabled: enabled,
+          child: target,
+        ),
+      );
+    }
+    return target;
   }
 }
 

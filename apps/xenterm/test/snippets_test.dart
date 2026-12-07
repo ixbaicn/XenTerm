@@ -5,6 +5,7 @@ import 'package:shadcn_flutter/shadcn_flutter.dart';
 import 'package:xenterm_app/bridge/native_bridge.dart';
 import 'package:xenterm_app/screens/snippets/snippets_screen.dart';
 import 'package:xenterm_app/theme/app_theme.dart';
+import 'package:xenterm_app/widgets/primitives.dart';
 
 Widget _app(Widget child) => ShadcnApp(
   theme: ThemeData(colorScheme: xtDarkScheme()),
@@ -297,6 +298,81 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('snippet-0')));
     await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey('snippet-command')), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('the editor draft survives crossing the narrow breakpoint', (
+    tester,
+  ) async {
+    final saved = <Map<String, Object?>>[];
+    await _pumpAt(
+      tester,
+      SnippetsScreen(
+        loadSnippets: () async => const [_nginx, _deploy],
+        saveSnippet:
+            ({
+              required index,
+              required name,
+              required command,
+              required group,
+              required sendEnter,
+            }) async {
+              saved.add({
+                'index': index,
+                'name': name,
+                'command': command,
+                'group': group,
+                'sendEnter': sendEnter,
+              });
+              return const CoreWriteResult(ok: true);
+            },
+      ),
+      const Size(1400, 900),
+    );
+    await tester.tap(find.byKey(const ValueKey('snippet-0')));
+    await tester.pumpAndSettle();
+
+    Finder field(String key) => find.descendant(
+      of: find.byKey(ValueKey(key)),
+      matching: find.byType(EditableText),
+    );
+    String fieldText(String key) =>
+        tester.widget<EditableText>(field(key)).controller.text;
+    bool sendEnter() => tester
+        .widget<XtSwitch>(find.byKey(const ValueKey('snippet-send-enter')))
+        .value;
+
+    await tester.enterText(field('snippet-name'), 'Reload nginx (draft)');
+    await tester.enterText(field('snippet-command'), 'nginx -t');
+    await tester.enterText(field('snippet-group'), 'ops-draft');
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('snippet-send-enter')));
+    await tester.pumpAndSettle();
+    expect(sendEnter(), isFalse);
+
+    // Side drawer (>=720) -> full-page editor (<720): the mounted editor must
+    // be reparented, keeping the unsaved name / command / group / send-enter.
+    tester.view.physicalSize = const Size(600, 800);
+    await tester.pumpAndSettle();
+    expect(find.byType(SnippetEditor), findsOneWidget);
+    expect(fieldText('snippet-name'), 'Reload nginx (draft)');
+    expect(fieldText('snippet-command'), 'nginx -t');
+    expect(fieldText('snippet-group'), 'ops-draft');
+    expect(sendEnter(), isFalse);
+
+    // Full page -> side drawer: the same draft comes back, and saving then
+    // persists those values instead of the stored snippet.
+    tester.view.physicalSize = const Size(1400, 900);
+    await tester.pumpAndSettle();
+    expect(fieldText('snippet-name'), 'Reload nginx (draft)');
+    expect(sendEnter(), isFalse);
+    await tester.tap(find.byKey(const ValueKey('snippet-save')));
+    await tester.pumpAndSettle();
+    expect(saved.single['index'], 0);
+    expect(saved.single['name'], 'Reload nginx (draft)');
+    expect(saved.single['command'], 'nginx -t');
+    expect(saved.single['group'], 'ops-draft');
+    expect(saved.single['sendEnter'], isFalse);
     expect(tester.takeException(), isNull);
   });
 }

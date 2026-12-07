@@ -137,7 +137,7 @@ void main() {
   });
 
   testWidgets(
-    'a log row exposes Open/Copy path/Delete/Refresh on right click',
+    'a log row exposes Open/Copy file name/Delete/Refresh on right click',
     (tester) async {
       var logs = <SessionLogEntry>[_entry('a.jsonl')];
       final clipboard = _captureClipboard(tester);
@@ -157,11 +157,11 @@ void main() {
 
       await _rightClick(tester, find.byKey(const ValueKey('log-a.jsonl')));
       expect(find.text('Open'), findsOneWidget);
-      expect(find.text('Copy path'), findsOneWidget);
+      expect(find.text('Copy file name'), findsOneWidget);
       expect(find.text('Delete'), findsOneWidget);
       expect(find.text('Refresh'), findsOneWidget);
 
-      await tester.tap(find.text('Copy path'));
+      await tester.tap(find.text('Copy file name'));
       await tester.pumpAndSettle();
       expect(clipboard, ['a.jsonl']);
 
@@ -211,7 +211,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Refresh'), findsOneWidget);
     // The row menu must not leak into the blank area.
-    expect(find.text('Copy path'), findsNothing);
+    expect(find.text('Copy file name'), findsNothing);
     await tester.tap(find.text('Refresh'));
     await tester.pumpAndSettle();
     expect(loads, 2);
@@ -240,6 +240,61 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('log-back')));
     await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey('log-a.jsonl')), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('the narrow full-page viewer reports read failures and retries', (
+    tester,
+  ) async {
+    var attempts = 0;
+    await _pumpAt(
+      tester,
+      LogsScreen(
+        loadLogs: () async => [_entry('a.jsonl')],
+        readLog: (file) async {
+          attempts++;
+          if (attempts == 1) throw Exception('unreadable transcript');
+          return const SessionLogContent(text: 'hello transcript', meta: {});
+        },
+      ),
+      const Size(600, 800),
+    );
+    await tester.tap(find.byKey(const ValueKey('log-a.jsonl')));
+    await tester.pumpAndSettle();
+    // The list's error surface is behind the full-page viewer, so the viewer
+    // itself must carry the failure and the retry action.
+    expect(find.textContaining('unreadable transcript'), findsOneWidget);
+    expect(find.byKey(const ValueKey('log-retry')), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('log-retry')));
+    await tester.pumpAndSettle();
+    expect(attempts, 2);
+    expect(find.textContaining('hello transcript'), findsOneWidget);
+    expect(find.textContaining('unreadable transcript'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('a failed delete keeps the transcript and reports the error', (
+    tester,
+  ) async {
+    await _pumpAt(
+      tester,
+      LogsScreen(
+        loadLogs: () async => [_entry('a.jsonl')],
+        readLog: (file) async =>
+            const SessionLogContent(text: 'hello transcript', meta: {}),
+        deleteLog: (file) async =>
+            const CoreWriteResult(ok: false, error: 'file is locked'),
+      ),
+      const Size(600, 800),
+    );
+    await tester.tap(find.byKey(const ValueKey('log-a.jsonl')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('log-delete')));
+    await tester.pumpAndSettle();
+    expect(find.text('file is locked'), findsOneWidget);
+    // The failed delete must not blank the transcript that is still open.
+    expect(find.textContaining('hello transcript'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 }

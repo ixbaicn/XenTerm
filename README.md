@@ -208,7 +208,11 @@ if a key later changes.
 
 > **UI status.** Everything on this page is available in the Flutter desktop UI except
 > the colour-emoji rendering marked **(core)**: the core keeps the Twemoji
-> implementation, but the desktop UI intentionally draws system text for now.
+> implementation, but the desktop UI intentionally draws system text for now. One
+> connection feature is also core-only: the desktop bridge exposes a single
+> `jump_session_id`, so the explicit ordered `jump_session_ids` chains described
+> below cannot be edited in the desktop UI, and saving a host clears the stored
+> chain, so an imported chain loses that route.
 
 ### Sessions and connections
 
@@ -270,12 +274,13 @@ if a key later changes.
 - **Upload and download** single files or whole directory trees, with progress
   reported in a transfer strip.
 - **Directory management** — create and delete remote directories and files.
-- **ZMODEM** — `sz` on the remote downloads into your download folder (never
-  overwriting an existing file, with a size cap); `rz` opens a local file picker in
+- **ZMODEM** — `sz` on the remote asks for confirmation, then downloads into your
+  download folder (never overwriting an existing file, with a size cap); `rz` opens a local file picker in
   the desktop UI and uploads the selected files over the existing PTY, with transfer
   progress in the terminal status line.
 - **Download folder** — configurable in Settings, or enable "Always ask" to pick a
-  folder for every download.
+  folder for every SFTP download. ZMODEM `sz` downloads always use the download
+  folder.
 
 ### Monitoring
 

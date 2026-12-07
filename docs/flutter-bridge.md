@@ -32,7 +32,9 @@ crates/xenterm/
 - **字符串**：所有结构以 UTF-8 JSON 的 C 字符串跨边界；内存由调用方持有，Dart 侧读取后
   必须调用 `xenterm_string_free` 释放。入参同样由 Dart 分配并以 NUL 结尾。
 - **返回值**：写操作返回 `{"ok":true,"id":"…"}` 或 `{"ok":false,"error":"…"}`；Dart 侧
-  在 `ok` 为假时抛 `NativeBridgeError`，由页面显示错误与重试。
+  在 `ok` 为假时抛 `NativeBridgeError`，由页面显示错误与重试。例外是命令栏历史的
+  `xenterm_command_history_push` / `xenterm_command_history_clear`：它们返回 `i32`
+  状态码（见「终端会话流程」第 6 条）。
 - **凭据**：密码、私钥内容、代理凭据不跨桥；会话投影只包含 `has_password` 之类的布尔
   标记，密钥只投影路径、算法、指纹与用途。
 - **句柄**：活动会话用 `u64` 句柄标识，由 bridge 维护的映射表分配，Dart 不解释其含义。
@@ -53,17 +55,30 @@ crates/xenterm/
    `xenterm_session_paste` 由核心处理 bracketed-paste 与换行归一化；缩放同时调整
    rio-vt 屏幕和传输端（`xenterm_session_resize`）。远端应用请求鼠标上报时，快照的
    `mouseTracking` 为真，界面把按下/拖动/释放/滚轮经 `xenterm_session_mouse` 交给核心；
-   X10 / SGR / UTF-8 编码与 1000/1002/1003 模式过滤都在核心内完成（设置 → 终端可关闭转发）。
+   **右键是例外**：它被保留给桌面上下文菜单，不转发到远端（否则会同时弹出本地菜单并
+   按下远端 TUI 的按钮）。X10 / SGR / UTF-8 编码与 1000/1002/1003 模式过滤都在核心内
+   完成（设置 → 终端可关闭转发）。
 4. 主机密钥、账号密码、MFA 等连接期提示通过快照回传，界面作答后调用
    `xenterm_session_answer_prompt` 唤醒被暂停的认证流程。远端执行 `rz` 时快照会给出
    `kind="zmodem_files"` 的提示，界面选好本地文件后调用
-   `xenterm_session_answer_files` 把路径列表交回核心（空列表即取消）；`sz` 下载由核心
-   直接写入下载目录，进度通过终端状态栏显示。
+   `xenterm_session_answer_files` 把路径列表交回核心（空列表即取消）；远端 `sz` 发起接收
+   时快照给出 `kind="zmodem_receive"`（含 `name`、`size`），用户接受后才开始落盘，取消或
+   120 秒超时后该提示会从快照消失。下载进度通过终端状态栏显示。
 5. `xenterm_session_close(handle)` 结束会话并释放缓冲。
-6. 命令栏历史走 `xenterm_command_history_json` / `xenterm_command_history_push` /
-   `xenterm_command_history_clear`；WebDAV 手动同步走 `xenterm_webdav_sync`，更新检查走
-   `xenterm_check_update`。三者都在 Dart 的 `Isolate.run` 中调用（网络/磁盘慢操作），
-   结果以 JSON 返回。
+6. 命令栏历史走三个 C ABI 函数，返回类型不同：
+   - `xenterm_command_history_json() -> *mut c_char`：UTF-8 JSON 字符串（`List<String>`，
+     旧到新）；Dart 绑定为 `Pointer<Utf8> Function()`。
+   - `xenterm_command_history_push(json) -> i32`：入参为 `{"command":"…"}` JSON 字符串，
+     返回状态码，`1` 成功、`0` 失败；Dart 绑定为
+     `Int32 Function(Pointer<Utf8>)`。
+   - `xenterm_command_history_clear() -> i32`：返回状态码，`1` 成功、`0` 失败；Dart 绑定
+     为 `Int32 Function()`。
+   命令栏在 UI 线程**同步**调用 `commandHistory` / `pushCommandHistory` /
+   `clearCommandHistory`（核心侧是内存操作加一次落盘，耗时可接受），**没有**使用
+   `Isolate.run`；`push` 失败时命令栏在输入框下方单独提示，且不会重发命令；`clear`
+   失败时保留现有历史列表。
+   `Isolate.run` 只用于 WebDAV 手动同步（`xenterm_webdav_sync`）与更新检查
+   （`xenterm_check_update`）这类网络/磁盘慢操作，结果以 JSON 返回。
 
 SFTP 是同一模式的第二条通道：`xenterm_sftp_start/version/snapshot/list/refresh/
 download/upload/mkdir/delete/toggle_tree/close/answer_prompt`，目录树与传输进度都在
@@ -72,7 +87,9 @@ download/upload/mkdir/delete/toggle_tree/close/answer_prompt`，目录树与传�
 ## 线程与阻塞
 
 - `ConfigStore::load` 会触达系统钥匙串和 SQLite，所有会话库、设置、导入导出、已知主机、
-  密钥、日志等读写都在 `Isolate.run` 中执行，不阻塞 UI 线程。
+  密钥、日志等读写都在 `Isolate.run` 中执行，不阻塞 UI 线程。命令栏历史是例外：它由
+  命令栏在 UI 线程同步读写（见「终端会话流程」第 6 条），因为那一笔写入只是内存更新加
+  一次很小的落盘。
 - 会话的传输与泵线程运行在 bridge 持有的 tokio runtime 上（与核心使用同一 tokio 版本）。
 - 轮询只读取版本计数器（整屏与网格两个原子计数），界面刷新不产生跨线程回调风暴。
 

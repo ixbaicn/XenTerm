@@ -146,12 +146,7 @@ void main() {
       tester,
       HostsScreen(
         loadHosts: () async => const [
-          Host(
-            id: 'h1',
-            label: 'alpha',
-            address: '10.0.0.1',
-            group: longName,
-          ),
+          Host(id: 'h1', label: 'alpha', address: '10.0.0.1', group: longName),
         ],
         loadGroups: () async => const [
           HostGroup(name: longName, collapsed: false),
@@ -399,4 +394,142 @@ void main() {
     expect(find.byKey(const ValueKey('hosts-details-overlay')), findsOneWidget);
     expect(find.text('Host Details'), findsOneWidget);
   });
+
+  testWidgets('host card right-click Delete reports a core failure', (
+    tester,
+  ) async {
+    await _pumpAt(
+      tester,
+      HostsScreen(
+        loadHosts: () async => _hosts,
+        deleteSession: (id) async =>
+            const CoreWriteResult(ok: false, error: 'host is in use'),
+      ),
+    );
+    await _rightClick(tester, find.byKey(const ValueKey('host-card-h1')));
+    await tester.tap(find.text('Delete'));
+    await tester.pumpAndSettle();
+    // The menu must not swallow the Future: the screen's existing error state
+    // reports the failed core write.
+    expect(find.text('host is in use'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('the host editor draft survives crossing the split breakpoint', (
+    tester,
+  ) async {
+    await _pumpAt(tester, HostsScreen(loadHosts: () async => _hosts));
+    await tester.tap(find.byKey(const ValueKey('edit-h1')));
+    await tester.pumpAndSettle();
+    expect(find.byType(HostDetailsPanel), findsOneWidget);
+
+    String textOf(String key) => tester
+        .widget<EditableText>(
+          find.descendant(
+            of: find.byKey(ValueKey(key)),
+            matching: find.byType(EditableText),
+          ),
+        )
+        .controller
+        .text;
+    Future<void> type(String key, String value) => tester.enterText(
+      find.descendant(
+        of: find.byKey(ValueKey(key)),
+        matching: find.byType(EditableText),
+      ),
+      value,
+    );
+
+    await type('label-field', 'alpha (edited)');
+    await type('host-address', '10.9.9.9');
+    await type('host-password', 'secret-draft');
+    await tester.pumpAndSettle();
+
+    void expectDraft() {
+      expect(textOf('label-field'), 'alpha (edited)');
+      expect(textOf('host-address'), '10.9.9.9');
+      expect(textOf('host-password'), 'secret-draft');
+    }
+
+    // Split (>=1024) -> overlay (<1024): the panel is reparented, its draft
+    // state must not be disposed.
+    tester.view.physicalSize = const Size(800, 900);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('hosts-details-overlay')), findsOneWidget);
+    expectDraft();
+
+    // Overlay -> split: the same draft comes back with the panel.
+    tester.view.physicalSize = const Size(1400, 900);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('hosts-details-overlay')), findsNothing);
+    expectDraft();
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+    'the serial editor draft survives crossing the split breakpoint',
+    (tester) async {
+      const serial = Host(
+        id: 'serial-1',
+        label: 'console',
+        address: 'COM3',
+        protocol: 'serial',
+        baudRate: 115200,
+      );
+      await _pumpAt(
+        tester,
+        HostsScreen(
+          loadHosts: () async => [_hosts[0], serial],
+          loadSerialPorts: () async => const <SerialPortInfo>[],
+        ),
+      );
+      await tester.tap(find.byKey(const ValueKey('edit-serial-1')));
+      await tester.pumpAndSettle();
+      expect(find.text('Serial Details'), findsOneWidget);
+
+      String textOf(String key) => tester
+          .widget<EditableText>(
+            find.descendant(
+              of: find.byKey(ValueKey(key)),
+              matching: find.byType(EditableText),
+            ),
+          )
+          .controller
+          .text;
+      Future<void> type(String key, String value) => tester.enterText(
+        find.descendant(
+          of: find.byKey(ValueKey(key)),
+          matching: find.byType(EditableText),
+        ),
+        value,
+      );
+
+      await type('serial-label', 'console (edited)');
+      // Line parameters live under the advanced disclosure; expanding it also
+      // verifies that local editor UI state survives the breakpoint crossing.
+      await tester.tap(find.byKey(const ValueKey('serial-advanced')));
+      await tester.pumpAndSettle();
+      await type('serial-user', 'serial-draft');
+      await tester.pumpAndSettle();
+
+      void expectDraft() {
+        expect(textOf('serial-label'), 'console (edited)');
+        expect(textOf('serial-user'), 'serial-draft');
+      }
+
+      tester.view.physicalSize = const Size(800, 900);
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('hosts-details-overlay')),
+        findsOneWidget,
+      );
+      expectDraft();
+
+      tester.view.physicalSize = const Size(1400, 900);
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('hosts-details-overlay')), findsNothing);
+      expectDraft();
+      expect(tester.takeException(), isNull);
+    },
+  );
 }

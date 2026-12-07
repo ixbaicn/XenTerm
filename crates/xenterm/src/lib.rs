@@ -86,5 +86,5 @@ pub fn webdav_sync(
     let mut store = store
         .lock()
         .map_err(|_| "configuration store is unavailable".to_string())?;
-    Ok(run.status_line(&mut store))
+    run.status_line(&mut store)
 }

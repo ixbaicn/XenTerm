@@ -11,12 +11,15 @@ import 'package:xenterm_app/theme/app_theme.dart';
 /// Records the pointer reports the pane forwards to the core.
 class _FakeMouseSession implements TerminalSession {
   final List<String> events = [];
+  final List<String> answers = [];
   bool tracking;
+  Map<String, dynamic>? prompt;
+  int versionValue = 1;
 
-  _FakeMouseSession({required this.tracking});
+  _FakeMouseSession({required this.tracking, this.prompt});
 
   @override
-  int get version => 1;
+  int get version => versionValue;
 
   @override
   int get gridVersion => 1;
@@ -39,6 +42,7 @@ class _FakeMouseSession implements TerminalSession {
     'rowCount': 24,
     'cursor': [0, 4],
     'mouseTracking': tracking,
+    if (prompt != null) 'prompt': prompt,
   };
 
   @override
@@ -77,7 +81,10 @@ class _FakeMouseSession implements TerminalSession {
     String? username,
     String? password,
     String? text,
-  }) => true;
+  }) {
+    answers.add('$promptId:${accept ? 'accept' : 'cancel'}');
+    return true;
+  }
 
   @override
   bool answerTransferFiles(int promptId, List<String> files) => true;
@@ -128,8 +135,13 @@ void main() {
     // The initial pump pulls the first snapshot (mouseTracking: true).
     await tester.pump(const Duration(milliseconds: 20));
 
-    final center = tester.getCenter(find.byKey(const ValueKey('terminal-view')));
-    final gesture = await tester.startGesture(center, kind: PointerDeviceKind.mouse);
+    final center = tester.getCenter(
+      find.byKey(const ValueKey('terminal-view')),
+    );
+    final gesture = await tester.startGesture(
+      center,
+      kind: PointerDeviceKind.mouse,
+    );
     await gesture.moveBy(const Offset(24, 20));
     await gesture.up();
     await tester.pump();
@@ -150,8 +162,13 @@ void main() {
     );
     await tester.pump(const Duration(milliseconds: 20));
 
-    final center = tester.getCenter(find.byKey(const ValueKey('terminal-view')));
-    final gesture = await tester.startGesture(center, kind: PointerDeviceKind.mouse);
+    final center = tester.getCenter(
+      find.byKey(const ValueKey('terminal-view')),
+    );
+    final gesture = await tester.startGesture(
+      center,
+      kind: PointerDeviceKind.mouse,
+    );
     await gesture.moveBy(const Offset(24, 20));
     await gesture.up();
     await tester.pump();
@@ -170,12 +187,117 @@ void main() {
     );
     await tester.pump(const Duration(milliseconds: 20));
 
-    final center = tester.getCenter(find.byKey(const ValueKey('terminal-view')));
+    final center = tester.getCenter(
+      find.byKey(const ValueKey('terminal-view')),
+    );
     final pointer = TestPointer(1, PointerDeviceKind.mouse);
     await tester.sendEventToBinding(pointer.hover(center));
     await tester.sendEventToBinding(pointer.scroll(const Offset(0, 30)));
     await tester.pump();
 
     expect(session.events, contains('wheelDown:-1'));
+  });
+
+  testWidgets(
+    'clicks on the connection prompt are not forwarded to the remote',
+    (tester) async {
+      final session = _FakeMouseSession(
+        tracking: true,
+        prompt: const {
+          'id': 5,
+          'kind': 'zmodem_receive',
+          'name': 'report.zip',
+          'size': 2048,
+        },
+      );
+      final fonts = AppFonts();
+      addTearDown(fonts.dispose);
+      await tester.pumpWidget(
+        _app(session, _settings(mouseTracking: true), fonts),
+      );
+      await tester.pump(const Duration(milliseconds: 20));
+      expect(
+        find.textContaining('Remote wants to send report.zip'),
+        findsOneWidget,
+      );
+
+      await tester.tap(find.text('Accept'));
+      await tester.pump();
+
+      expect(session.answers, [
+        '5:accept',
+      ], reason: 'the prompt answer is sent');
+      expect(
+        session.events,
+        isEmpty,
+        reason: 'the banner is outside the mouse-forwarding listener',
+      );
+    },
+  );
+
+  testWidgets('a cancelled gesture releases the remote press', (tester) async {
+    final session = _FakeMouseSession(tracking: true);
+    final fonts = AppFonts();
+    addTearDown(fonts.dispose);
+    await tester.pumpWidget(
+      _app(session, _settings(mouseTracking: true), fonts),
+    );
+    await tester.pump(const Duration(milliseconds: 20));
+
+    final center = tester.getCenter(
+      find.byKey(const ValueKey('terminal-view')),
+    );
+    final gesture = await tester.startGesture(
+      center,
+      kind: PointerDeviceKind.mouse,
+    );
+    await tester.pump();
+    expect(session.events, contains('press:0'));
+
+    await gesture.cancel();
+    await tester.pump();
+
+    expect(
+      session.events.last,
+      'release:0',
+      reason: 'a cancelled drag must not leave the remote button held down',
+    );
+  });
+
+  testWidgets('a press is released after mouse tracking is turned off', (
+    tester,
+  ) async {
+    final session = _FakeMouseSession(tracking: true);
+    final fonts = AppFonts();
+    addTearDown(fonts.dispose);
+    await tester.pumpWidget(
+      _app(session, _settings(mouseTracking: true), fonts),
+    );
+    await tester.pump(const Duration(milliseconds: 20));
+
+    final center = tester.getCenter(
+      find.byKey(const ValueKey('terminal-view')),
+    );
+    final gesture = await tester.startGesture(
+      center,
+      kind: PointerDeviceKind.mouse,
+    );
+    await tester.pump();
+    expect(session.events, contains('press:0'));
+
+    // The remote application disables mouse tracking while the button is held.
+    session.tracking = false;
+    session.versionValue = 2;
+    await tester.pump(const Duration(milliseconds: 16));
+    expect(session.events, isNot(contains('release:0')));
+
+    await gesture.up();
+    await tester.pump();
+
+    expect(
+      session.events.last,
+      'release:0',
+      reason: 'the release follows the press that was actually forwarded',
+    );
   });
 }

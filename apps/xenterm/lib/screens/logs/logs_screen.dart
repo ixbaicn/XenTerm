@@ -71,6 +71,7 @@ class _LogsScreenState extends State<LogsScreen> {
       _open = entry;
       _content = null;
       _reading = true;
+      _error = null;
     });
     try {
       final content = await (widget.readLog ?? readSessionLogFromCore)(
@@ -80,6 +81,7 @@ class _LogsScreenState extends State<LogsScreen> {
       setState(() {
         _content = content;
         _reading = false;
+        _error = null;
       });
     } catch (error) {
       if (!mounted) return;
@@ -149,6 +151,10 @@ class _LogsScreenState extends State<LogsScreen> {
             entry: _open!,
             content: _content,
             reading: _reading,
+            // The full-page viewer replaces the list, so failures (bad read,
+            // failed delete) must be surfaced here or they would be invisible.
+            error: _error,
+            onRetry: _error == null ? null : () => _openLog(_open!),
             narrow: true,
             onDelete: () => _delete(_open!),
             onClose: closeViewer,
@@ -299,6 +305,8 @@ class _LogsScreenState extends State<LogsScreen> {
                   entry: _open!,
                   content: _content,
                   reading: _reading,
+                  error: _error,
+                  onRetry: _error == null ? null : () => _openLog(_open!),
                   onDelete: () => _delete(_open!),
                   onClose: closeViewer,
                 ),
@@ -578,7 +586,9 @@ class _LogRowState extends State<_LogRow> {
           onSelected: widget.onTap,
         ),
         XtMenuItem(
-          label: 'Copy path',
+          // The core only reports the transcript's file name here, so the menu
+          // must not claim to copy a full path.
+          label: 'Copy file name',
           icon: LucideIcons.copy,
           onSelected: () => Clipboard.setData(ClipboardData(text: entry.file)),
         ),
@@ -616,6 +626,12 @@ class _LogViewer extends StatelessWidget {
   final SessionLogEntry entry;
   final SessionLogContent? content;
   final bool reading;
+
+  /// Last failure (open/read/delete). Shown inside the viewer so the narrow
+  /// full-page mode still reports it; [content] stays visible when a delete
+  /// fails.
+  final String? error;
+  final VoidCallback? onRetry;
   final VoidCallback onDelete;
   final VoidCallback onClose;
   final bool narrow;
@@ -624,6 +640,8 @@ class _LogViewer extends StatelessWidget {
     required this.entry,
     required this.content,
     required this.reading,
+    this.error,
+    this.onRetry,
     required this.onDelete,
     required this.onClose,
     this.narrow = false,
@@ -723,6 +741,44 @@ class _LogViewer extends StatelessWidget {
               ],
             ),
           ),
+          if (error != null)
+            Container(
+              margin: const EdgeInsets.fromLTRB(16, 10, 16, 0),
+              padding: const EdgeInsets.fromLTRB(10, 8, 8, 8),
+              decoration: BoxDecoration(
+                color: XtColors.dangerTint(context),
+                borderRadius: BorderRadius.circular(XtRadius.field),
+              ),
+              child: Row(
+                children: [
+                  Icon(
+                    LucideIcons.circleAlert,
+                    size: 15,
+                    color: XtColors.dangerText(context),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      AppLanguage.tr(context, error!),
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: XtColors.dangerText(context),
+                      ),
+                    ),
+                  ),
+                  if (onRetry != null) ...[
+                    const SizedBox(width: 8),
+                    XtActionButton(
+                      key: const ValueKey('log-retry'),
+                      label: AppLanguage.tr(context, 'Retry'),
+                      variant: XtActionVariant.secondary,
+                      height: 26,
+                      onPressed: onRetry,
+                    ),
+                  ],
+                ],
+              ),
+            ),
           Expanded(
             child: Padding(
               padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
@@ -741,6 +797,9 @@ class _LogViewer extends StatelessWidget {
                           ),
                         ),
                       )
+                    : (content == null && error != null)
+                    // The banner above already carries the failure and Retry.
+                    ? const SizedBox.shrink()
                     : (content?.text.isEmpty ?? true)
                     ? Center(
                         child: Padding(

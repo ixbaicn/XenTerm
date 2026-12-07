@@ -2028,8 +2028,9 @@ async fn run_session(
                                     // the transfer instead of holding the
                                     // session forever.
                                     let (responder, selection) = tokio::sync::oneshot::channel();
+                                    let responder = ZmodemFilesResponder::new(responder);
                                     let _ = events.send(SessionEvent::ZmodemUploadPrompt {
-                                        responder: ZmodemFilesResponder::new(responder),
+                                        responder: responder.clone(),
                                     });
                                     let files = match tokio::time::timeout(
                                         std::time::Duration::from_secs(120),
@@ -2039,6 +2040,7 @@ async fn run_session(
                                     {
                                         Ok(Ok(Some(files))) if !files.is_empty() => files,
                                         _ => {
+                                            responder.cancel();
                                             let _ = channel.data(&ZMODEM_CANCEL[..]).await;
                                             let _ = events.send(SessionEvent::Output(format!(
                                                 "\r\n[xenterm] {}\r\n",

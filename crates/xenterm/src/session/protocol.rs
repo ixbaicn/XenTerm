@@ -141,6 +141,13 @@ pub enum SessionEvent {
     /// The remote ran `rz`, which wants to upload local files. The session is
     /// blocked until the frontend answers with a file selection (or cancels).
     ZmodemUploadPrompt { responder: ZmodemFilesResponder },
+    /// The remote started an unsolicited `sz` receive. Nothing has been
+    /// written yet; the session is blocked until the user accepts or declines.
+    ZmodemReceivePrompt {
+        name: String,
+        size: u64,
+        responder: ZmodemReceiveResponder,
+    },
     /// Remote machine resource sample (from the monitor channel).
     /// Memory/swap are in KiB (as reported by /proc/meminfo).
     ResourceStats {
@@ -372,11 +379,15 @@ impl std::fmt::Debug for MfaResponder {
 #[derive(Clone)]
 pub struct ZmodemFilesResponder(
     Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<Option<Vec<std::path::PathBuf>>>>>>,
+    Arc<std::sync::atomic::AtomicBool>,
 );
 
 impl ZmodemFilesResponder {
     pub fn new(tx: tokio::sync::oneshot::Sender<Option<Vec<std::path::PathBuf>>>) -> Self {
-        Self(Arc::new(std::sync::Mutex::new(Some(tx))))
+        Self(
+            Arc::new(std::sync::Mutex::new(Some(tx))),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
     }
 
     /// Deliver the selected files (`None` = cancelled). Idempotent.
@@ -387,11 +398,61 @@ impl ZmodemFilesResponder {
             }
         }
     }
+
+    /// Marks the prompt as no longer answerable after the sender timed out or
+    /// the session closed, so the frontend can drop it from its snapshot.
+    pub fn cancel(&self) {
+        self.1.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.respond(None);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.1.load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 impl std::fmt::Debug for ZmodemFilesResponder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("ZmodemFilesResponder")
+    }
+}
+
+/// The user's decision on an unsolicited `sz` receive: `true` = accept.
+#[derive(Clone)]
+pub struct ZmodemReceiveResponder(
+    Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<bool>>>>,
+    Arc<std::sync::atomic::AtomicBool>,
+);
+
+impl ZmodemReceiveResponder {
+    pub fn new(tx: tokio::sync::oneshot::Sender<bool>) -> Self {
+        Self(
+            Arc::new(std::sync::Mutex::new(Some(tx))),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+    }
+
+    pub fn respond(&self, accept: bool) {
+        if let Ok(mut guard) = self.0.lock() {
+            if let Some(tx) = guard.take() {
+                let _ = tx.send(accept);
+            }
+        }
+    }
+
+    pub fn cancel(&self) {
+        self.1.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.respond(false);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.1.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl std::fmt::Debug for ZmodemReceiveResponder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ZmodemReceiveResponder")
     }
 }
 

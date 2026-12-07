@@ -75,6 +75,13 @@ class _ForwardsScreenState extends State<ForwardsScreen> {
   ForwardRule? _editing;
   final TextEditingController _search = TextEditingController();
 
+  /// Stable identity for the mounted rule editor. Crossing the 720 breakpoint
+  /// moves the editor between the side drawer and the full-page branch; reusing
+  /// the same GlobalKey reparents the existing State (unsaved draft included)
+  /// instead of disposing it. The key is minted anew whenever the edited rule
+  /// changes, matching the old per-rule ValueKey behaviour.
+  GlobalKey _editorKey = GlobalKey();
+
   @override
   void initState() {
     super.initState();
@@ -208,6 +215,8 @@ class _ForwardsScreenState extends State<ForwardsScreen> {
     }
     setState(() => _notice = null);
     setState(() {
+      // A fresh draft must not inherit the previous editor's typed fields.
+      if (_editing != null || _drawerOpen) _editorKey = GlobalKey();
       _editing = null;
       _drawerOpen = true;
     });
@@ -215,6 +224,12 @@ class _ForwardsScreenState extends State<ForwardsScreen> {
 
   void _openEdit(ForwardRule rule) {
     setState(() {
+      final current = _editing;
+      if (current == null ||
+          current.sessionId != rule.sessionId ||
+          current.index != rule.index) {
+        _editorKey = GlobalKey();
+      }
       _editing = rule;
       _drawerOpen = true;
     });
@@ -380,7 +395,7 @@ class _ForwardsScreenState extends State<ForwardsScreen> {
         );
         if (!_drawerOpen) return list;
         final editor = ForwardEditor(
-          key: ValueKey('${_editing?.sessionId}-${_editing?.index}'),
+          key: _editorKey,
           rule: _editing,
           hosts: _sshHosts,
           onSave: _save,

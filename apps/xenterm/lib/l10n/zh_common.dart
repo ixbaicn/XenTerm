@@ -227,4 +227,9 @@ const Map<String, String> zhCommon = <String, String>{
   'Switch to card layout': '切换为卡片布局',
   'Switch to row layout': '切换为列表布局',
   'Paste': '粘贴',
+
+  'Accept': '接受',
+  'Remote wants to send {name} ({size}) via sz': '远端请求通过 sz 发送文件 {name}（{size}）',
+  'Command sent, but the history could not be saved': '命令已发送，但历史记录保存失败',
+  'Copy file name': '复制文件名',
 };

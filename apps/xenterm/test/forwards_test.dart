@@ -310,4 +310,47 @@ void main() {
     expect(find.byKey(const ValueKey('forward-name')), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('the editor draft survives crossing the narrow breakpoint', (
+    tester,
+  ) async {
+    await _pumpAt(
+      tester,
+      ForwardsScreen(
+        loadForwards: () async => const [_rule],
+        loadHosts: () async => const [_host],
+      ),
+      const Size(1400, 900),
+    );
+    await tester.tap(find.text('New rule'));
+    await tester.pumpAndSettle();
+
+    Finder field(String key) => find.descendant(
+      of: find.byKey(ValueKey(key)),
+      matching: find.byType(EditableText),
+    );
+    String fieldText(String key) =>
+        tester.widget<EditableText>(field(key)).controller.text;
+    await tester.enterText(field('forward-name'), 'draft rule');
+    await tester.enterText(field('forward-bind-port'), '15432');
+    await tester.enterText(field('forward-target-host'), '10.0.0.9');
+    await tester.pumpAndSettle();
+
+    // Side drawer (>=720) -> full-page editor (<720): the mounted editor must
+    // be reparented, keeping its unsaved name / port / target.
+    tester.view.physicalSize = const Size(600, 800);
+    await tester.pumpAndSettle();
+    expect(find.byType(ForwardEditor), findsOneWidget);
+    expect(fieldText('forward-name'), 'draft rule');
+    expect(fieldText('forward-bind-port'), '15432');
+    expect(fieldText('forward-target-host'), '10.0.0.9');
+
+    // Full page -> side drawer: the same draft comes back.
+    tester.view.physicalSize = const Size(1400, 900);
+    await tester.pumpAndSettle();
+    expect(fieldText('forward-name'), 'draft rule');
+    expect(fieldText('forward-bind-port'), '15432');
+    expect(fieldText('forward-target-host'), '10.0.0.9');
+    expect(tester.takeException(), isNull);
+  });
 }

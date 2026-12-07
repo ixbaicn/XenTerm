@@ -115,6 +115,14 @@ class _HostsScreenState extends State<HostsScreen> {
   double _panelWidth = _DetailsSplit.defaultWidth;
   String _query = '';
 
+  /// Stable identities for the two editor panels. Crossing the split↔overlay
+  /// breakpoint rebuilds the surrounding layout, but the same GlobalKey lets
+  /// Flutter reparent the mounted panel (and its unsaved draft) instead of
+  /// tearing its State down. Each key is only attached while that panel is
+  /// mounted, so closing and reopening still starts from the stored host.
+  final GlobalKey _hostPanelKey = GlobalKey();
+  final GlobalKey _serialPanelKey = GlobalKey();
+
   /// Debounced filter query. Typing updates the field itself (no rebuild);
   /// only the results area listens here, at most once per
   /// [_searchDebounceTime] — a keystroke burst must not rebuild the header,
@@ -790,7 +798,12 @@ class _HostsScreenState extends State<HostsScreen> {
       label: 'Delete',
       icon: LucideIcons.trash2,
       destructive: true,
-      onSelected: () => _deleteHostToCore(host),
+      // Deletion goes through the core: await it and surface a failure through
+      // the screen's existing error state instead of dropping the Future.
+      onSelected: () async {
+        final error = await _deleteHostToCore(host);
+        if (error != null && mounted) setState(() => _loadError = error);
+      },
     ),
   ];
 
@@ -1111,6 +1124,7 @@ class _HostsScreenState extends State<HostsScreen> {
         // dragged to trade width between the two sides.
         final panel = _serialPanelOpen
             ? SerialDetailsPanel(
+                key: _serialPanelKey,
                 host: _serialHost,
                 loadPorts: widget.loadSerialPorts,
                 error: _serialError,
@@ -1128,6 +1142,7 @@ class _HostsScreenState extends State<HostsScreen> {
             : _drawerHost == null
             ? const SizedBox.shrink()
             : HostDetailsPanel(
+                key: _hostPanelKey,
                 host: _drawerHost!,
                 hosts: _hosts,
                 onClose: _closeDrawer,

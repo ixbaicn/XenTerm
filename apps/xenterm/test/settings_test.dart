@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart';
@@ -5,6 +7,7 @@ import 'package:xenterm_app/bridge/native_bridge.dart';
 import 'package:xenterm_app/l10n/app_language.dart';
 import 'package:xenterm_app/screens/settings/settings_screen.dart';
 import 'package:xenterm_app/terminal/core_settings.dart';
+import 'package:xenterm_app/theme/app_field.dart';
 import 'package:xenterm_app/theme/app_fonts.dart';
 import 'package:xenterm_app/theme/app_theme.dart';
 import 'package:xenterm_app/widgets/primitives.dart';
@@ -173,9 +176,7 @@ void main() {
     expect(find.textContaining('app data folder'), findsOneWidget);
   });
 
-  testWidgets('MCP permissions save through the core callback', (
-    tester,
-  ) async {
+  testWidgets('MCP permissions save through the core callback', (tester) async {
     SharedPreferences.setMockInitialValues({});
     final fonts = AppFonts();
     addTearDown(fonts.dispose);
@@ -247,8 +248,11 @@ void main() {
     );
     await tester.tapAt(Offset(commandRow.right - 20, commandRow.center.dy));
     await tester.pumpAndSettle();
-    expect(fullSaved, isEmpty,
-        reason: 'Full access must not silently rewrite the stored gates');
+    expect(
+      fullSaved,
+      isEmpty,
+      reason: 'Full access must not silently rewrite the stored gates',
+    );
   });
 
   testWidgets('every tab fits the default 1280×720 window', (tester) async {
@@ -578,5 +582,365 @@ void main() {
     );
     expect(find.byType(SelectableText), findsOneWidget);
   });
-}
 
+  testWidgets('a password draft typed during the save is kept', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final fonts = AppFonts();
+    addTearDown(fonts.dispose);
+    final controller = CoreSettingsController()
+      ..settings = const CoreSettings()
+      ..loaded = true;
+    addTearDown(controller.dispose);
+    final saved = <Map<String, dynamic>>[];
+    final firstSave = Completer<String?>();
+    await _pumpAtWindow(
+      tester,
+      const Size(1280, 900),
+      fonts: fonts,
+      controller: controller,
+      saveSettings: (values) {
+        saved.add(values);
+        return saved.length == 1 ? firstSave.future : Future.value(null);
+      },
+    );
+
+    await tester.tap(find.text('Sync').last);
+    await tester.pumpAndSettle();
+    final passwordField = find.byKey(const ValueKey('setting-webdav-password'));
+    await tester.ensureVisible(passwordField);
+    await tester.pumpAndSettle();
+    await tester.enterText(passwordField, 'first-secret');
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await tester.pump();
+    expect(saved.single['webdav_password'], 'first-secret');
+
+    // Keep typing while the first secret is still being written.
+    await tester.enterText(passwordField, 'second-secret');
+    await tester.pump();
+    firstSave.complete(null);
+    await tester.pumpAndSettle();
+
+    expect(
+      tester.widget<XtField>(passwordField).controller!.text,
+      'second-secret',
+      reason: 'a draft typed during the save must survive the success handler',
+    );
+    expect(saved.last['webdav_password'], 'first-secret');
+
+    // The kept draft is still submittable, and clearing now applies to it.
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await tester.pumpAndSettle();
+    expect(saved.last['webdav_password'], 'second-secret');
+    expect(tester.widget<XtField>(passwordField).controller!.text, isEmpty);
+  });
+
+  testWidgets('a failed WebDAV field save keeps the draft retryable', (
+    tester,
+  ) async {
+    SharedPreferences.setMockInitialValues({});
+    final fonts = AppFonts();
+    addTearDown(fonts.dispose);
+    final controller = CoreSettingsController()
+      ..settings = const CoreSettings()
+      ..loaded = true;
+    addTearDown(controller.dispose);
+    final saved = <Map<String, dynamic>>[];
+    var calls = 0;
+    await _pumpAtWindow(
+      tester,
+      const Size(1280, 900),
+      fonts: fonts,
+      controller: controller,
+      saveSettings: (values) async {
+        saved.add(values);
+        calls++;
+        return calls == 1 ? 'could not save the settings' : null;
+      },
+    );
+
+    await tester.tap(find.text('Sync').last);
+    await tester.pumpAndSettle();
+    final urlField = find.byKey(const ValueKey('setting-webdav-url'));
+    await tester.ensureVisible(urlField);
+    await tester.pumpAndSettle();
+    await tester.enterText(urlField, 'https://dav.example.com/new');
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await tester.pumpAndSettle();
+    expect(saved, [
+      {'webdav_url': 'https://dav.example.com/new'},
+    ]);
+    expect(find.textContaining('could not save the settings'), findsWidgets);
+
+    // The failed value must not become the baseline: a new submit retries it.
+    await tester.enterText(urlField, 'https://dav.example.com/new');
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await tester.pumpAndSettle();
+    expect(saved, hasLength(2));
+    expect(saved.last, {'webdav_url': 'https://dav.example.com/new'});
+
+    // Once accepted, submitting the same value again is deduped.
+    await tester.enterText(urlField, 'https://dav.example.com/new');
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await tester.pumpAndSettle();
+    expect(saved, hasLength(2));
+  });
+
+  testWidgets('WebDAV sync waits for the pending field save to land', (
+    tester,
+  ) async {
+    SharedPreferences.setMockInitialValues({});
+    final fonts = AppFonts();
+    addTearDown(fonts.dispose);
+    final controller = CoreSettingsController()
+      ..settings = const CoreSettings()
+      ..loaded = true;
+    addTearDown(controller.dispose);
+    final saveCompleter = Completer<String?>();
+    final order = <String>[];
+    var saveCalls = 0;
+    await _pumpAtWindow(
+      tester,
+      const Size(1280, 900),
+      fonts: fonts,
+      controller: controller,
+      saveSettings: (values) {
+        saveCalls++;
+        if (saveCalls == 1) {
+          order.add('save-started');
+          return saveCompleter.future.then((error) {
+            order.add('save-finished');
+            return error;
+          });
+        }
+        return Future.value(null);
+      },
+      webdavSync: ({required upload}) async {
+        order.add(upload ? 'sync-upload' : 'sync-download');
+        return {'ok': true, 'message': 'uploaded connections 1'};
+      },
+    );
+
+    await tester.tap(find.text('Sync').last);
+    await tester.pumpAndSettle();
+    final urlField = find.byKey(const ValueKey('setting-webdav-url'));
+    await tester.ensureVisible(urlField);
+    await tester.pumpAndSettle();
+    await tester.enterText(urlField, 'https://dav.example.com/new');
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await tester.pump();
+    expect(order, ['save-started']);
+
+    // Click upload while the URL write is still blocked. The sync must not run
+    // until that write has landed, or it would read the previous URL.
+    final uploadButton = find.byKey(const ValueKey('setting-webdav-upload'));
+    await tester.ensureVisible(uploadButton);
+    await tester.pump();
+    await tester.tap(uploadButton);
+    await tester.pump();
+    expect(order, [
+      'save-started',
+    ], reason: 'the sync callback must not run before the save completes');
+
+    saveCompleter.complete(null);
+    await tester.pumpAndSettle();
+    expect(order, ['save-started', 'save-finished', 'sync-upload']);
+    expect(find.textContaining('uploaded connections 1'), findsOneWidget);
+  });
+
+  testWidgets('WebDAV sync stops when the pending field save fails', (
+    tester,
+  ) async {
+    SharedPreferences.setMockInitialValues({});
+    final fonts = AppFonts();
+    addTearDown(fonts.dispose);
+    final controller = CoreSettingsController()
+      ..settings = const CoreSettings()
+      ..loaded = true;
+    addTearDown(controller.dispose);
+    final saveCompleter = Completer<String?>();
+    final syncs = <String>[];
+    var saveCalls = 0;
+    await _pumpAtWindow(
+      tester,
+      const Size(1280, 900),
+      fonts: fonts,
+      controller: controller,
+      saveSettings: (values) {
+        saveCalls++;
+        return saveCalls == 1 ? saveCompleter.future : Future.value(null);
+      },
+      webdavSync: ({required upload}) async {
+        syncs.add(upload ? 'upload' : 'download');
+        return {'ok': true, 'message': 'uploaded connections 1'};
+      },
+    );
+
+    await tester.tap(find.text('Sync').last);
+    await tester.pumpAndSettle();
+    final urlField = find.byKey(const ValueKey('setting-webdav-url'));
+    await tester.ensureVisible(urlField);
+    await tester.pumpAndSettle();
+    await tester.enterText(urlField, 'https://dav.example.com/new');
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await tester.pump();
+
+    final uploadButton = find.byKey(const ValueKey('setting-webdav-upload'));
+    await tester.ensureVisible(uploadButton);
+    await tester.pump();
+    await tester.tap(uploadButton);
+    await tester.pump();
+    expect(syncs, isEmpty);
+
+    saveCompleter.complete('offline');
+    await tester.pumpAndSettle();
+    expect(syncs, isEmpty, reason: 'a failed save aborts the sync');
+    expect(find.textContaining('offline'), findsWidgets);
+  });
+
+  group('CoreSettingsController', () {
+    test('retention days clamp to the core 1..365 bounds', () async {
+      final saved = <Map<String, dynamic>>[];
+      final controller = CoreSettingsController(
+        loadSettings: () async =>
+            const CoreSettings(mcpExecutionLogEnabled: true),
+        saveSettings: (values) async {
+          saved.add(values);
+          return const CoreWriteResult(ok: true);
+        },
+      );
+      addTearDown(controller.dispose);
+      await controller.load();
+      expect(controller.settings.mcpExecutionLogRetentionDays, 7);
+
+      expect(
+        await controller.update({'mcp_execution_log_retention_days': 400}),
+        isNull,
+      );
+      expect(
+        controller.settings.mcpExecutionLogRetentionDays,
+        365,
+        reason: 'the core caps retention at 365 and the UI mirrors it',
+      );
+      expect(
+        saved.last['mcp_execution_log_retention_days'],
+        400,
+        reason: 'the UI clamps its optimistic copy, not the payload',
+      );
+
+      await controller.update({'mcp_execution_log_retention_days': 0});
+      expect(
+        controller.settings.mcpExecutionLogRetentionDays,
+        1,
+        reason: 'retention below one day is clamped to one',
+      );
+
+      await controller.update({'mcp_execution_log_retention_days': 30});
+      expect(
+        controller.settings.mcpExecutionLogRetentionDays,
+        30,
+        reason: 'a valid value is left alone',
+      );
+    });
+
+    test('switching back to restricted re-reads the effective gates', () async {
+      var accessMode = 'full';
+      var loads = 0;
+      final controller = CoreSettingsController(
+        loadSettings: () async {
+          loads++;
+          final full = accessMode == 'full';
+          return CoreSettings(
+            mcpEnabled: true,
+            mcpAccessMode: accessMode,
+            mcpUseSavedCredentials: full,
+            mcpAllowCommands: full,
+            mcpAllowFileTransfers: full,
+          );
+        },
+        saveSettings: (values) async {
+          accessMode = values['mcp_access_mode'] as String? ?? accessMode;
+          return const CoreWriteResult(ok: true);
+        },
+      );
+      addTearDown(controller.dispose);
+      await controller.load();
+      expect(
+        controller.settings.mcpAllowCommands,
+        isTrue,
+        reason: 'Full mode projects every capability as effectively granted',
+      );
+
+      expect(
+        await controller.update({'mcp_access_mode': 'restricted'}),
+        isNull,
+      );
+      expect(controller.settings.mcpAccessMode, 'restricted');
+      expect(
+        controller.settings.mcpAllowCommands,
+        isFalse,
+        reason: 'stale Full-mode effective bits are re-read from the core',
+      );
+      expect(controller.settings.mcpUseSavedCredentials, isFalse);
+      expect(controller.settings.mcpAllowFileTransfers, isFalse);
+      expect(loads, 2, reason: 'the save is followed by one effective re-read');
+
+      await controller.update({'mcp_enabled': false});
+      expect(
+        loads,
+        2,
+        reason: 'only an access-mode change triggers the re-read',
+      );
+    });
+
+    test('a rejected save rolls the optimistic values back', () async {
+      var loads = 0;
+      final controller = CoreSettingsController(
+        loadSettings: () async {
+          loads++;
+          return const CoreSettings(
+            mcpAccessMode: 'full',
+            mcpAllowCommands: true,
+          );
+        },
+        saveSettings: (_) async =>
+            const CoreWriteResult(ok: false, error: 'nope'),
+      );
+      addTearDown(controller.dispose);
+      await controller.load();
+
+      expect(
+        await controller.update({'mcp_access_mode': 'restricted'}),
+        'nope',
+      );
+      expect(controller.settings.mcpAccessMode, 'full');
+      expect(controller.settings.mcpAllowCommands, isTrue);
+      expect(loads, 1, reason: 'a failed save does not re-read the core');
+    });
+
+    test('a failed effective re-read keeps the accepted write', () async {
+      var loads = 0;
+      final controller = CoreSettingsController(
+        loadSettings: () async {
+          loads++;
+          if (loads > 1) throw const NativeBridgeError('core unavailable');
+          return const CoreSettings(
+            mcpAccessMode: 'full',
+            mcpAllowCommands: true,
+          );
+        },
+        saveSettings: (_) async => const CoreWriteResult(ok: true),
+      );
+      addTearDown(controller.dispose);
+      await controller.load();
+
+      expect(
+        await controller.update({'mcp_access_mode': 'restricted'}),
+        isNull,
+        reason:
+            'the write itself succeeded; the failed re-read is not an error',
+      );
+      expect(controller.settings.mcpAccessMode, 'restricted');
+      expect(loads, 2);
+    });
+  });
+}

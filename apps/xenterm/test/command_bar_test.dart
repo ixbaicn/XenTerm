@@ -25,6 +25,8 @@ class _FakeCommandSession implements TerminalSession {
   int historyLoads = 0;
   int clearCalls = 0;
   bool sendResult = true;
+  bool pushResult = true;
+  bool clearResult = true;
   List<String> _history;
 
   @override
@@ -36,6 +38,7 @@ class _FakeCommandSession implements TerminalSession {
   @override
   bool pushCommandHistory(String command) {
     pushed.add(command);
+    if (!pushResult) return false;
     _history = [..._history.where((entry) => entry != command), command];
     return true;
   }
@@ -43,6 +46,7 @@ class _FakeCommandSession implements TerminalSession {
   @override
   bool clearCommandHistory() {
     clearCalls++;
+    if (!clearResult) return false;
     _history = const [];
     return true;
   }
@@ -94,6 +98,7 @@ class _FakeCommandSession implements TerminalSession {
 
 const _fieldKey = ValueKey('terminal-command-field');
 const _historyKey = ValueKey('terminal-command-clear-history');
+const _errorKey = ValueKey('terminal-command-error');
 
 Widget _bar(TerminalSession session) => ShadcnApp(
   theme: ThemeData(colorScheme: xtDarkScheme()),
@@ -101,6 +106,22 @@ Widget _bar(TerminalSession session) => ShadcnApp(
     child: Column(
       children: [
         const Spacer(),
+        CommandBar(session: session),
+      ],
+    ),
+  ),
+);
+
+/// Two live bars over the same core store, the way two `Offstage`-kept terminal
+/// tabs see one shared persisted history.
+Widget _twoBars(TerminalSession session) => ShadcnApp(
+  theme: ThemeData(colorScheme: xtDarkScheme()),
+  home: Scaffold(
+    child: Column(
+      children: [
+        const Spacer(),
+        CommandBar(session: session),
+        const SizedBox(height: 8),
         CommandBar(session: session),
       ],
     ),
@@ -130,20 +151,41 @@ Widget _pane({
 );
 
 /// The field's live text. [EditableText] is what actually holds it, so this
-/// reads the same source the user sees.
-String _text(WidgetTester tester) => tester
+/// reads the same source the user sees. [field] selects one bar when several
+/// are mounted.
+String _text(WidgetTester tester, {Finder? field}) => tester
     .widget<EditableText>(
       find.descendant(
-        of: find.byKey(_fieldKey),
+        of: field ?? find.byKey(_fieldKey),
         matching: find.byType(EditableText),
       ),
     )
     .controller
     .text;
 
-Future<void> _submit(WidgetTester tester, String command) async {
-  await tester.enterText(find.byKey(_fieldKey), command);
+Future<void> _submit(
+  WidgetTester tester,
+  String command, {
+  Finder? field,
+}) async {
+  await tester.enterText(field ?? find.byKey(_fieldKey), command);
   await tester.testTextInput.receiveAction(TextInputAction.done);
+  await tester.pump();
+}
+
+Future<void> _arrowUp(WidgetTester tester, {Finder? field}) async {
+  // Submitting in the other bar or clearing the field may leave the primary
+  // focus elsewhere; point the key walk at the bar under test first.
+  await tester.tap(field ?? find.byKey(_fieldKey));
+  await tester.pump();
+  await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+  await tester.pump();
+}
+
+Future<void> _arrowDown(WidgetTester tester, {Finder? field}) async {
+  await tester.tap(field ?? find.byKey(_fieldKey));
+  await tester.pump();
+  await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
   await tester.pump();
 }
 
@@ -290,5 +332,148 @@ void main() {
 
     await tester.pumpWidget(const SizedBox());
     await tester.pump(const Duration(milliseconds: 1));
+  });
+
+  testWidgets('a push in one bar refreshes the other bar history', (
+    tester,
+  ) async {
+    final session = _FakeCommandSession();
+    await tester.pumpWidget(_twoBars(session));
+    await tester.pump();
+    expect(session.historyLoads, 2, reason: 'each mounted bar loads once');
+    final second = find.byKey(_fieldKey).at(1);
+
+    await _submit(tester, 'git status', field: find.byKey(_fieldKey).first);
+    expect(session.pushed, ['git status']);
+    expect(
+      session.historyLoads,
+      greaterThan(2),
+      reason: 'the revision bump makes the other bar re-read the store',
+    );
+
+    await tester.enterText(second, 'draft');
+    await _arrowUp(tester, field: second);
+    expect(
+      _text(tester, field: second),
+      'git status',
+      reason: 'the other bar recalls the command pushed elsewhere',
+    );
+  });
+
+  testWidgets('clearing history in one bar forgets recall in the other', (
+    tester,
+  ) async {
+    final session = _FakeCommandSession(history: ['ls']);
+    await tester.pumpWidget(_twoBars(session));
+    await tester.pump();
+    final second = find.byKey(_fieldKey).at(1);
+
+    await tester.tap(find.byKey(_historyKey).first);
+    await tester.pump();
+    expect(session.clearCalls, 1);
+
+    await tester.enterText(second, 'draft');
+    await _arrowUp(tester, field: second);
+    expect(
+      _text(tester, field: second),
+      'draft',
+      reason: 'the emptied history has nothing to recall in the other bar',
+    );
+  });
+
+  testWidgets('a cross-bar refresh keeps the unsent draft', (tester) async {
+    final session = _FakeCommandSession(history: ['ls']);
+    await tester.pumpWidget(_twoBars(session));
+    await tester.pump();
+    final second = find.byKey(_fieldKey).at(1);
+
+    await tester.enterText(second, 'half typed');
+    await _submit(tester, 'pwd', field: find.byKey(_fieldKey).first);
+
+    expect(
+      _text(tester, field: second),
+      'half typed',
+      reason: 'reloading another bar must not overwrite the draft',
+    );
+    await _arrowUp(tester, field: second);
+    expect(_text(tester, field: second), 'pwd');
+    await _arrowDown(tester, field: second);
+    expect(_text(tester, field: second), 'half typed');
+  });
+
+  testWidgets('a cross-bar refresh keeps the recalled slot', (tester) async {
+    final session = _FakeCommandSession(history: ['ls', 'pwd']);
+    await tester.pumpWidget(_twoBars(session));
+    await tester.pump();
+    final second = find.byKey(_fieldKey).at(1);
+
+    await tester.enterText(second, 'draft');
+    await _arrowUp(tester, field: second);
+    await _arrowUp(tester, field: second);
+    expect(_text(tester, field: second), 'ls');
+
+    await _submit(tester, 'git status', field: find.byKey(_fieldKey).first);
+    expect(
+      _text(tester, field: second),
+      'ls',
+      reason: 'the walk position survives a history refresh from another bar',
+    );
+
+    await _arrowDown(tester, field: second);
+    expect(_text(tester, field: second), 'pwd');
+    await _arrowDown(tester, field: second);
+    expect(_text(tester, field: second), 'git status');
+    await _arrowDown(tester, field: second);
+    expect(_text(tester, field: second), 'draft');
+  });
+
+  testWidgets('a rejected clear keeps the current history', (tester) async {
+    final session = _FakeCommandSession(history: ['ls'])..clearResult = false;
+    await tester.pumpWidget(_bar(session));
+    await tester.pump();
+
+    await tester.tap(find.byKey(_historyKey));
+    await tester.pump();
+    expect(session.clearCalls, 1);
+
+    await _arrowUp(tester);
+    expect(
+      _text(tester),
+      'ls',
+      reason: 'a failed clear leaves the persisted list walkable',
+    );
+  });
+
+  testWidgets('a failed history push shows an inline error, no resend', (
+    tester,
+  ) async {
+    final session = _FakeCommandSession(history: ['ls'])..pushResult = false;
+    await tester.pumpWidget(_bar(session));
+    await tester.pump();
+
+    await _submit(tester, 'git status');
+
+    expect(
+      session.sent,
+      [utf8.encode('git status\r')],
+      reason: 'the command is sent exactly once; the failed write must not retry it',
+    );
+    expect(find.byKey(_errorKey), findsOneWidget);
+    expect(
+      find.textContaining('history could not be saved'),
+      findsOneWidget,
+      reason: 'the bar reports the failure instead of silently dropping it',
+    );
+    expect(_text(tester), isEmpty, reason: 'the sent command still clears');
+
+    // The failed entry was not persisted, so recall falls back to the old list.
+    await _arrowUp(tester);
+    expect(_text(tester), 'ls');
+
+    // The error stays until a later history write succeeds.
+    session.pushResult = true;
+    await _submit(tester, 'pwd');
+    expect(find.byKey(_errorKey), findsNothing);
+    expect(_text(tester), isEmpty);
   });
 }

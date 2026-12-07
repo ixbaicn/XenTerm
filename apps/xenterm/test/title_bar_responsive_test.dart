@@ -1,6 +1,7 @@
 import 'package:flutter/gestures.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart';
+import 'package:window_manager/window_manager.dart';
 import 'package:xenterm_app/data/hosts.dart';
 import 'package:xenterm_app/shell/title_bar.dart';
 import 'package:xenterm_app/theme/app_theme.dart';
@@ -145,5 +146,108 @@ void main() {
     // The menu only offers Toggle SFTP on the active tab; h2 is inactive.
     expect(find.text('Close'), findsOneWidget);
     expect(find.text('Toggle SFTP'), findsOneWidget);
+  });
+
+  testWidgets('Close others activates the right-clicked surviving tab', (
+    tester,
+  ) async {
+    final closed = <String>[];
+    final selected = <String>[];
+    await _pumpBar(
+      tester,
+      width: 1400,
+      activeHostId: 'h1',
+      onCloseHost: closed.add,
+      onSelectHost: selected.add,
+    );
+
+    // h2 is inactive; closing the others also closes the active h1 tab.
+    await tester.tap(
+      find.byKey(const ValueKey('tab-h2')),
+      buttons: kSecondaryButton,
+    );
+    await tester.pumpAndSettle();
+    expect(selected, isEmpty, reason: 'opening the menu must not switch tabs');
+
+    await tester.tap(find.text('Close others'));
+    await tester.pumpAndSettle();
+    expect(closed, ['h1', 'h3']);
+    // The retained tab must be the one in front, not the rail screen that the
+    // shell falls back to when the active tab was among the closed ones.
+    expect(selected, ['h2']);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('the compact SFTP pill keeps a tooltip and semantic label', (
+    tester,
+  ) async {
+    await _pumpBar(tester, width: 800);
+    final pill = find.byKey(const ValueKey('sftp-tab'));
+    expect(pill, findsOneWidget);
+    // The label is hidden at this width; the same text is exposed on hover and
+    // to assistive tech instead of leaving an unlabelled folder icon.
+    expect(
+      find.ancestor(of: pill, matching: find.byType(Tooltip)),
+      findsOneWidget,
+    );
+    expect(find.text('SFTP'), findsNothing);
+
+    await _pumpBar(tester, width: 1400);
+    expect(
+      find.ancestor(of: pill, matching: find.byType(Tooltip)),
+      findsNothing,
+      reason: 'the full pill already reads out its visible SFTP label',
+    );
+    expect(find.text('SFTP'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('the blank tab strip passes the pointer to the drag surface', (
+    tester,
+  ) async {
+    final selected = <String>[];
+    await _pumpBar(
+      tester,
+      width: 700,
+      hosts: [_hosts[0]],
+      onSelectHost: selected.add,
+      onCloseHost: (_) {},
+    );
+    final strip = tester.getRect(find.byKey(const ValueKey('tab-scroll')));
+    final newTab = tester.getRect(find.byKey(const ValueKey('new-tab')));
+    final blank = Offset((newTab.right + strip.right) / 2, strip.center.dy);
+    expect(blank.dx, lessThan(strip.right));
+    expect(blank.dx, greaterThan(newTab.right));
+
+    // The window drag/double-click layer behind the strip is hit even though
+    // the scroll viewport covers that empty space.
+    final dragSurface = tester
+        .element(find.byType(DragToMoveArea))
+        .renderObject;
+    final hit = tester.hitTestOnBinding(blank);
+    expect(hit.path.map((entry) => entry.target), contains(dragSurface));
+
+    // A single click on that blank space must not select or close a tab.
+    await tester.tapAt(blank);
+    await tester.pumpAndSettle();
+    expect(selected, isEmpty);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('the scrollable strip still pans horizontally', (tester) async {
+    await _pumpBar(tester, width: 500);
+    final scrollable = find.descendant(
+      of: find.byKey(const ValueKey('tab-scroll')),
+      matching: find.byType(Scrollable),
+    );
+    final before = tester.state<ScrollableState>(scrollable).position.pixels;
+    await tester.drag(
+      find.byKey(const ValueKey('tab-h1')),
+      const Offset(-120, 0),
+    );
+    await tester.pumpAndSettle();
+    final after = tester.state<ScrollableState>(scrollable).position.pixels;
+    expect(after, greaterThan(before));
+    expect(tester.takeException(), isNull);
   });
 }
