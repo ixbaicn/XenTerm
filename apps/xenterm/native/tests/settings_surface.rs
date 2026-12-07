@@ -52,6 +52,10 @@ fn desktop_settings_round_trip_includes_mcp_mouse_and_download() {
     assert_eq!(initial["mcp_access_mode"], "restricted");
     assert_eq!(initial["mcp_use_saved_credentials"], false);
     assert_eq!(initial["mcp_execution_log_retention_days"], 7);
+    assert_eq!(initial["hide_cmd_bar"], false);
+    assert_eq!(initial["update_check_enabled"], true);
+    assert_eq!(initial["webdav_enabled"], false);
+    assert_eq!(initial["webdav_has_password"], false);
 
     apply(serde_json::json!({
         "mouse_tracking": false,
@@ -63,6 +67,14 @@ fn desktop_settings_round_trip_includes_mcp_mouse_and_download() {
         "mcp_allow_file_transfers": false,
         "mcp_execution_log_enabled": true,
         "mcp_execution_log_retention_days": 30,
+        "hide_cmd_bar": true,
+        "update_check_enabled": false,
+        "webdav_enabled": true,
+        "webdav_url": "https://dav.example.com/base/",
+        "webdav_username": "me",
+        "webdav_password": "test-password",
+        "webdav_remote_path": "/xenterm/connections.json",
+        "webdav_accept_invalid_certs": true,
     }));
     let stored = read();
     assert_eq!(stored["mouse_tracking"], false);
@@ -74,6 +86,30 @@ fn desktop_settings_round_trip_includes_mcp_mouse_and_download() {
     assert_eq!(stored["mcp_allow_file_transfers"], false);
     assert_eq!(stored["mcp_execution_log_enabled"], true);
     assert_eq!(stored["mcp_execution_log_retention_days"], 30);
+    assert_eq!(stored["hide_cmd_bar"], true);
+    assert_eq!(stored["update_check_enabled"], false);
+    assert_eq!(stored["webdav_enabled"], true);
+    assert_eq!(stored["webdav_url"], "https://dav.example.com/base");
+    assert_eq!(stored["webdav_username"], "me");
+    assert_eq!(stored["webdav_remote_path"], "xenterm/connections.json");
+    assert_eq!(stored["webdav_accept_invalid_certs"], true);
+    assert_eq!(stored["webdav_has_password"], true);
+
+    // Command-bar history is persisted through the same profile.
+    for command in ["ls -la", "git status"] {
+        let payload = CString::new(serde_json::json!({"command": command}).to_string()).unwrap();
+        assert_eq!(
+            xenterm_bridge::xenterm_command_history_push(payload.as_ptr()),
+            1
+        );
+    }
+    let history = json(xenterm_bridge::xenterm_command_history_json());
+    assert_eq!(history, serde_json::json!(["ls -la", "git status"]));
+    assert_eq!(xenterm_bridge::xenterm_command_history_clear(), 1);
+    assert_eq!(
+        json(xenterm_bridge::xenterm_command_history_json()),
+        serde_json::json!([])
+    );
 
     // Full access grants every capability without discarding the restricted
     // preferences the user already recorded.

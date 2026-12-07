@@ -46,6 +46,7 @@ import '../../terminal/core_settings.dart';
 import '../../terminal/terminal_command_bus.dart';
 import '../../theme/app_theme.dart';
 import '../../widgets/primitives.dart';
+import 'command_bar.dart';
 import 'connection_prompt.dart';
 import 'terminal_tools_panel.dart';
 
@@ -98,6 +99,15 @@ abstract interface class TerminalSession {
 
   bool send(List<int> bytes);
 
+  /// The persisted command-bar history, oldest first.
+  List<String> commandHistory();
+
+  /// Appends one command to the persisted command-bar history.
+  bool pushCommandHistory(String command);
+
+  /// Forgets every persisted command-bar entry.
+  bool clearCommandHistory();
+
   /// Reports one pointer gesture in grid cells. The core applies the remote
   /// application's xterm mouse encoding and ignores gestures its mode does not
   /// report (or when the application is not tracking the mouse).
@@ -117,6 +127,10 @@ abstract interface class TerminalSession {
     String? password,
     String? text,
   });
+
+  /// Answers a pending `rz` upload prompt with the local files to send.
+  /// An empty list cancels the transfer.
+  bool answerTransferFiles(int promptId, List<String> files);
 
   void close();
 }
@@ -147,6 +161,16 @@ class _NativeTerminalSession implements TerminalSession {
   @override
   bool send(List<int> bytes) =>
       _bridge.sendInput(_handle, Uint8List.fromList(bytes));
+
+  @override
+  List<String> commandHistory() => _bridge.commandHistory();
+
+  @override
+  bool pushCommandHistory(String command) =>
+      _bridge.pushCommandHistory(command);
+
+  @override
+  bool clearCommandHistory() => _bridge.clearCommandHistory();
 
   @override
   bool sendMouse({
@@ -180,6 +204,10 @@ class _NativeTerminalSession implements TerminalSession {
     password: password,
     text: text,
   );
+
+  @override
+  bool answerTransferFiles(int promptId, List<String> files) =>
+      _bridge.answerSessionFiles(_handle, promptId, files);
 
   @override
   void close() {
@@ -640,6 +668,14 @@ class _TerminalViewState extends State<TerminalView>
     _requestFastPoll();
   }
 
+  /// A command-bar submission already reached the PTY through the session;
+  /// pull the echo on the next frame and give typing back to the terminal.
+  void _onCommandBarSent() {
+    _requestFastPoll();
+    // A hidden pane must never take primary focus (see didUpdateWidget).
+    if (widget.active) _focus.requestFocus();
+  }
+
   /// The grid the layout is asking for; applied by [_applyPendingResize].
   int _pendingCols = 0;
   int _pendingRows = 0;
@@ -771,6 +807,11 @@ class _TerminalViewState extends State<TerminalView>
     _requestFastPoll();
   }
 
+  void _answerTransferFiles(int promptId, List<String> files) {
+    _session?.answerTransferFiles(promptId, files);
+    _requestFastPoll();
+  }
+
   void _reconnect() {
     _stopPump();
     _session?.close();
@@ -891,58 +932,70 @@ class _TerminalViewState extends State<TerminalView>
     final lineHeight = fontSize * 1.25 * core.lineSpacing;
     final inset = core.padding ? 12.0 : 0.0;
 
+    final terminal = Container(
+      key: const ValueKey('terminal-view'),
+      color: XtColors.terminal(context),
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final cols = ((constraints.maxWidth - inset * 2) / cellWidth)
+              .floor()
+              .clamp(2, 1000);
+          final rows = ((constraints.maxHeight - inset * 2) / lineHeight)
+              .floor()
+              .clamp(2, 1000);
+          _resize(cols, rows);
+          _pointerCellWidth = cellWidth;
+          _pointerLineHeight = lineHeight;
+          _pointerInset = inset;
+          return Focus(
+            focusNode: _focus,
+            autofocus: true,
+            child: Listener(
+              behavior: HitTestBehavior.opaque,
+              onPointerDown: _onPointerDown,
+              onPointerMove: _onPointerMove,
+              onPointerHover: _onPointerHover,
+              onPointerUp: _onPointerUp,
+              onPointerCancel: _onPointerCancel,
+              onPointerSignal: _onPointerSignal,
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: _focus.requestFocus,
+                child: _TerminalCanvas(
+                  frame: _frame,
+                  search: _search,
+                  starting: _starting,
+                  error: _error,
+                  bold: core.bold,
+                  cursorStyle: core.cursorStyle,
+                  fontFamily: fontFamily,
+                  fontSize: fontSize,
+                  cellWidth: cellWidth,
+                  lineHeight: lineHeight,
+                  inset: inset,
+                  onReconnect: _reconnect,
+                  onAnswerPrompt: _answerPrompt,
+                  onAnswerFiles: _answerTransferFiles,
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+
     return Row(
       children: [
         Expanded(
-          child: Container(
-            key: const ValueKey('terminal-view'),
-            color: XtColors.terminal(context),
-            child: LayoutBuilder(
-              builder: (context, constraints) {
-                final cols = ((constraints.maxWidth - inset * 2) / cellWidth)
-                    .floor()
-                    .clamp(2, 1000);
-                final rows = ((constraints.maxHeight - inset * 2) / lineHeight)
-                    .floor()
-                    .clamp(2, 1000);
-                _resize(cols, rows);
-                _pointerCellWidth = cellWidth;
-                _pointerLineHeight = lineHeight;
-                _pointerInset = inset;
-                return Focus(
-                  focusNode: _focus,
-                  autofocus: true,
-                  child: Listener(
-                    behavior: HitTestBehavior.opaque,
-                    onPointerDown: _onPointerDown,
-                    onPointerMove: _onPointerMove,
-                    onPointerHover: _onPointerHover,
-                    onPointerUp: _onPointerUp,
-                    onPointerCancel: _onPointerCancel,
-                    onPointerSignal: _onPointerSignal,
-                    child: GestureDetector(
-                      behavior: HitTestBehavior.opaque,
-                      onTap: _focus.requestFocus,
-                      child: _TerminalCanvas(
-                        frame: _frame,
-                        search: _search,
-                        starting: _starting,
-                        error: _error,
-                        bold: core.bold,
-                        cursorStyle: core.cursorStyle,
-                        fontFamily: fontFamily,
-                        fontSize: fontSize,
-                        cellWidth: cellWidth,
-                        lineHeight: lineHeight,
-                        inset: inset,
-                        onReconnect: _reconnect,
-                        onAnswerPrompt: _answerPrompt,
-                      ),
-                    ),
-                  ),
-                );
-              },
-            ),
+          child: Column(
+            children: [
+              Expanded(child: terminal),
+              // The old desktop UI's command bar. It sits below the canvas (not
+              // over it), so it never covers the grid or intercepts its
+              // pointer/key handling; Settings decides whether it shows.
+              if (!core.hideCmdBar)
+                CommandBar(session: _session, onSent: _onCommandBarSent),
+            ],
           ),
         ),
         SizedBox(
@@ -988,6 +1041,7 @@ class _TerminalCanvas extends StatefulWidget {
     String? text,
   })
   onAnswerPrompt;
+  final void Function(int promptId, List<String> files) onAnswerFiles;
 
   const _TerminalCanvas({
     required this.frame,
@@ -1003,6 +1057,7 @@ class _TerminalCanvas extends StatefulWidget {
     required this.inset,
     required this.onReconnect,
     required this.onAnswerPrompt,
+    required this.onAnswerFiles,
   });
 
   @override
@@ -1141,6 +1196,10 @@ class _TerminalCanvasState extends State<_TerminalCanvas> {
                       text: text,
                     );
                   },
+                  onAnswerFiles: (files) => widget.onAnswerFiles(
+                    promptIdOf(screen!),
+                    files,
+                  ),
                 ),
               ),
           ],

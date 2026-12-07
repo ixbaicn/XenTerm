@@ -39,6 +39,27 @@ void main() {
     expect(accepted, isTrue);
   });
 
+  testWidgets('rz upload prompt cancels through the shared answer callback', (
+    tester,
+  ) async {
+    bool? accepted;
+    await tester.pumpWidget(
+      _app(
+        ConnectionPromptBanner(
+          prompt: const {'kind': 'zmodem_files'},
+          onAnswer: (value, {username, password, text}) => accepted = value,
+          onAnswerFiles: (_) {},
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.textContaining('upload files through rz'), findsOneWidget);
+    expect(find.text('Choose files…'), findsOneWidget);
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(accepted, isFalse);
+  });
+
   testWidgets('credential prompt forwards the typed password', (tester) async {
     String? captured;
     await tester.pumpWidget(

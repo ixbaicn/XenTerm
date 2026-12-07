@@ -19,7 +19,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::config::{ConfigStore, SessionKind};
 use crate::session::protocol::{
     CredentialReply, CredentialResponder, HostKeyResponder, MfaResponder, ResourceMonitorState,
-    RuntimeTunnelInfo, SessionEvent, SessionHandle,
+    RuntimeTunnelInfo, SessionEvent, SessionHandle, ZmodemFilesResponder,
 };
 use crate::terminal::{
     encode_mouse_event, mouse_report, push_json_string, MouseEventKind, MouseProtocolMode,
@@ -49,6 +49,9 @@ enum PendingPrompt {
         prompt: String,
         echo: bool,
         responder: MfaResponder,
+    },
+    ZmodemFiles {
+        responder: ZmodemFilesResponder,
     },
 }
 
@@ -195,6 +198,10 @@ fn pending_prompt_json(entry: &PromptEntry) -> Value {
             "kind": "mfa",
             "prompt": prompt,
             "echo": echo,
+        }),
+        PendingPrompt::ZmodemFiles { .. } => json!({
+            "id": entry.id,
+            "kind": "zmodem_files",
         }),
     }
 }
@@ -395,6 +402,44 @@ impl TerminalSession {
                                 echo,
                                 responder,
                             });
+                        }
+                        SessionEvent::ZmodemUploadPrompt { responder } => {
+                            pump.set_prompt(PendingPrompt::ZmodemFiles { responder });
+                        }
+                        SessionEvent::SftpTransfer {
+                            name,
+                            is_upload,
+                            transferred,
+                            total,
+                            state,
+                            msg,
+                            ..
+                        } => {
+                            // ZMODEM transfers report through the same event
+                            // SFTP uses; the terminal has no transfer strip, so
+                            // project them into the status line the tools panel
+                            // already draws.
+                            let text = match state {
+                                1 => {
+                                    format!("{} {name}", if is_upload { "✓ ↑" } else { "✓ ↓" })
+                                }
+                                2 => format!("✗ {name}: {msg}"),
+                                _ => {
+                                    let percent = if total > 0 {
+                                        (transferred.saturating_mul(100) / total).min(100)
+                                    } else {
+                                        0
+                                    };
+                                    format!(
+                                        "{} {name} {percent}%",
+                                        if is_upload { "↑" } else { "↓" }
+                                    )
+                                }
+                            };
+                            if let Ok(mut slot) = pump.status.lock() {
+                                *slot = text;
+                            }
+                            pump.version.fetch_add(1, Ordering::SeqCst);
                         }
                         SessionEvent::ResourceStats {
                             cpu_sampled,
@@ -702,8 +747,41 @@ impl TerminalSession {
                     responder.respond(None);
                 }
             }
+            PendingPrompt::ZmodemFiles { responder } => {
+                // The generic prompt answer has no file list; treat it as a
+                // cancel so the blocked `rz` never waits for an answer that
+                // cannot arrive through this path.
+                responder.respond(None);
+            }
         }
         self.version.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Answers a pending `rz` upload prompt with the files the user picked.
+    /// `None` cancels the transfer. Returns false when the prompt id no longer
+    /// matches (missing prompt, already answered, or not a file prompt).
+    pub fn answer_transfer_files(&self, id: u64, files: Option<Vec<String>>) -> bool {
+        let entry = self
+            .prompt
+            .lock()
+            .ok()
+            .and_then(|mut slot| match slot.as_ref() {
+                Some(entry) if entry.id == id => slot.take(),
+                _ => None,
+            });
+        let Some(entry) = entry else { return false };
+        let PendingPrompt::ZmodemFiles { responder } = entry.prompt else {
+            return false;
+        };
+        let files = files.map(|paths| {
+            paths
+                .into_iter()
+                .map(std::path::PathBuf::from)
+                .collect::<Vec<_>>()
+        });
+        responder.respond(files);
+        self.version.fetch_add(1, Ordering::SeqCst);
+        true
     }
 }
 
@@ -1437,6 +1515,7 @@ impl SftpSession {
                     responder.respond(None);
                 }
             }
+            PendingPrompt::ZmodemFiles { responder } => responder.respond(None),
         }
         self.version.fetch_add(1, Ordering::SeqCst);
     }

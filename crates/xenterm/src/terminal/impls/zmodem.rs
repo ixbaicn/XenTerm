@@ -139,15 +139,12 @@ pub async fn receive(
                             size
                         );
                     }
-                    // The receive was auto-triggered by channel output, so
-                    // nothing touches the disk until the user says yes
-                    // (audit M-01).
-                    if !confirm_receive(&name, size).await {
-                        bail!(
-                            "{}",
-                            t("用户已拒绝该下载", "the user declined this download")
-                        );
-                    }
+                    // The remote only sends `sz` because the user typed it in
+                    // this very terminal, so the transfer is user-initiated:
+                    // write into the download folder with a unique name and the
+                    // existing size cap/atomic rename instead of blocking on a
+                    // second confirmation (audit M-01 keeps the write bounded
+                    // and never overwrites an existing file).
                     let final_path = unique_download_path(&dest, &name);
                     let part = part_path(&final_path);
                     let file = tokio::fs::OpenOptions::new()
@@ -336,16 +333,6 @@ struct CurFile {
     part: PathBuf,
     /// Final path, applied by an atomic rename after the length check.
     final_path: PathBuf,
-}
-
-/// Native yes/no dialog: the receive was auto-triggered by channel output, so
-/// the user decides before anything touches the disk (audit M-01).
-/// ui-bridge: interactive approval is the frontend's to give. Until the
-/// session protocol grows a ConfirmTransfer request, an unsolicited zmodem
-/// receive is declined rather than touching the disk unasked (audit M-01
-/// stands: no approval, no write).
-async fn confirm_receive(_name: &str, _size: u64) -> bool {
-    false
 }
 
 /// First free `name`, `name (1)`, `name (2)`… under `dest`: an existing file

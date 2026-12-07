@@ -150,4 +150,57 @@ const Map<String, String> zhCommon = <String, String>{
   'Personal history of CLI/MCP operations. Off by default; enabling history never grants access, and command output is not stored.':
       'CLI/MCP 操作的个人历史，默认关闭；启用历史不会授予任何访问权限，也不会保存命令输出。',
   'Retention (days)': '保留天数',
+
+  // ZMODEM upload prompt.
+  'The remote asked to upload files through rz. Choose the local files to send.':
+      '远端请求通过 rz 上传文件。请选择要发送的本地文件。',
+  'Choose files…': '选择文件…',
+  'Send': '发送',
+
+  // WebDAV sync settings.
+  'Sync': '同步',
+  'WebDAV sync': 'WebDAV 同步',
+  'Enable WebDAV sync': '启用 WebDAV 同步',
+  'Allow this profile to upload its saved sessions to a WebDAV server and import the copy stored there.':
+      '允许此配置把已保存的会话上传到 WebDAV 服务器，并从服务器导入副本。',
+  'Server URL': '服务器地址',
+  'https://dav.example.com/remote.php/dav/files/me': 'https://dav.example.com/remote.php/dav/files/me',
+  'WebDAV user name': 'WebDAV 用户名',
+  'Remote file': '远端文件',
+  'Accept invalid certificates': '接受无效证书',
+  'Skip TLS verification for this server. Only use it with a self-signed certificate you control.':
+      '跳过此服务器的 TLS 验证。仅用于你自己控制的自签名证书。',
+  'Password is saved — leave blank to keep it': '密码已保存——留空则保留',
+  'Password (stored encrypted by the core)': '密码（由核心加密保存）',
+  'A password is already saved for this profile. Leave the field blank to keep it, or type a new password to replace it. The saved password is never shown here.':
+      '此配置已保存密码。留空则保留，或输入新密码替换；已保存的密码不会显示。',
+  'Leave the password field blank to sync without one. A password you type is stored encrypted by the core and is never shown again.':
+      '密码留空则匿名同步；输入的密码由核心加密保存，之后不再显示。',
+  'Upload to server': '上传到服务器',
+  'Download from server': '从服务器下载',
+  'Upload writes every saved session to the remote file as JSON. Download imports the remote copy; existing sessions are kept and only new ones are added. A download applies immediately, so reopen or refresh the session list to see the imported hosts.':
+      '上传会把所有已保存会话以 JSON 写入远端文件；下载会导入远端副本，已有会话保留、只添加新会话。下载立即生效，请重新打开或刷新会话列表查看导入的主机。',
+  'The sync could not be completed': '同步未能完成',
+  'Upload finished.': '上传完成。',
+  'Reopen or refresh the session list to see the imported sessions.':
+      '重新打开或刷新会话列表以查看导入的会话。',
+  // Update check.
+  'Updates': '更新',
+  'Check for updates automatically': '自动检查更新',
+  'Look for newer releases on GitHub when the app starts. Manual checks always work, even when this is off.':
+      '启动时在 GitHub 查找新版本。关闭后仍可手动检查。',
+  'Check now': '立即检查',
+  'The update check could not be completed': '更新检查未能完成',
+  'The check reads release metadata from GitHub. When a newer build exists its release page is shown here; XenTerm does not download or install updates itself.':
+      '检查会读取 GitHub 的发布信息；发现新版本时在此显示发布页地址，XenTerm 不会自行下载或安装更新。',
+  'Current version: {current}': '当前版本：{current}',
+  'Current version: {current} · latest: {latest}': '当前版本：{current} · 最新版本：{latest}',
+  // Command bar.
+  'Show the command bar': '显示命令栏',
+  'Display the quick-command input row under the terminal. Turn this off to hide it.':
+      '在终端下方显示快速命令输入栏；关闭后隐藏。',
+  'Clear history': '清空历史',
+  // Startup update banner.
+  'A newer XenTerm build is available': 'XenTerm 有新版本可用',
+  'Dismiss': '忽略',
 };

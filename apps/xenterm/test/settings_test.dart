@@ -21,6 +21,9 @@ Future<void> _pumpAtWindow(
   Size window, {
   required AppFonts fonts,
   required CoreSettingsController controller,
+  Future<String?> Function(Map<String, dynamic>)? saveSettings,
+  Future<Map<String, dynamic>> Function({required bool upload})? webdavSync,
+  Future<Map<String, dynamic>> Function()? checkForUpdate,
 }) async {
   tester.view.physicalSize = window;
   tester.view.devicePixelRatio = 1.0;
@@ -35,7 +38,9 @@ Future<void> _pumpAtWindow(
           onThemeChanged: (_) {},
           fonts: fonts,
           settings: controller,
-          saveSettings: (_) async => null,
+          saveSettings: saveSettings ?? (_) async => null,
+          webdavSync: webdavSync,
+          checkForUpdate: checkForUpdate,
         ),
       ),
     ),
@@ -261,12 +266,13 @@ void main() {
       controller: controller,
     );
 
-    const tabs = ['Terminal', 'SFTP', 'Logs', 'MCP', 'Shortcuts'];
+    const tabs = ['Terminal', 'SFTP', 'Logs', 'MCP', 'Sync', 'Shortcuts'];
     const keysPerTab = <String, List<String>>{
       'Terminal': [
         'setting-padding',
         'setting-bold',
         'setting-mouse-tracking',
+        'setting-command-bar',
         'terminal-minus',
       ],
       'SFTP': ['setting-sftp-follow', 'setting-download-always-ask'],
@@ -275,6 +281,13 @@ void main() {
         'setting-mcp-enabled',
         'setting-mcp-access-mode',
         'setting-mcp-credentials',
+      ],
+      'Sync': [
+        'setting-webdav-enabled',
+        'setting-webdav-url',
+        'setting-webdav-invalid-certs',
+        'setting-webdav-upload',
+        'setting-webdav-download',
       ],
       'Shortcuts': [],
     };
@@ -319,9 +332,229 @@ void main() {
     expect(tester.takeException(), isNull);
     final row = tester.getRect(find.byKey(const ValueKey('setting-padding')));
     expect(row.right, lessThanOrEqualTo(940));
-    final plus = tester.getRect(find.byKey(const ValueKey('terminal-plus')));
+    // The Terminal tab now scrolls at the minimum height, so scroll the font
+    // card into view before checking the stepper's edges.
+    final plusFinder = find.byKey(const ValueKey('terminal-plus'));
+    await tester.scrollUntilVisible(
+      plusFinder,
+      100,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.pumpAndSettle();
+    final plus = tester.getRect(plusFinder);
     expect(plus.right, lessThanOrEqualTo(940));
     expect(plus.left, greaterThanOrEqualTo(0));
+  });
+
+  testWidgets('WebDAV sync settings save through the core callback', (
+    tester,
+  ) async {
+    SharedPreferences.setMockInitialValues({});
+    final fonts = AppFonts();
+    addTearDown(fonts.dispose);
+    final controller = CoreSettingsController()
+      ..settings = const CoreSettings(webdavHasPassword: true)
+      ..loaded = true;
+    addTearDown(controller.dispose);
+    final saved = <Map<String, dynamic>>[];
+    final syncs = <bool>[];
+    await _pumpAtWindow(
+      tester,
+      const Size(1280, 900),
+      fonts: fonts,
+      controller: controller,
+      saveSettings: (values) async {
+        saved.add(values);
+        return null;
+      },
+      webdavSync: ({required upload}) async {
+        syncs.add(upload);
+        return upload
+            ? {'ok': true, 'message': 'uploaded connections 3'}
+            : {'ok': true, 'message': 'imported 2 · skipped 1'};
+      },
+    );
+
+    await tester.tap(find.text('Sync').last);
+    await tester.pumpAndSettle();
+    expect(find.text('WebDAV sync'), findsOneWidget);
+    expect(
+      find.textContaining('A password is already saved'),
+      findsOneWidget,
+      reason: 'a stored secret is reported as saved without being prefilled',
+    );
+
+    final enableRow = tester.getRect(
+      find.byKey(const ValueKey('setting-webdav-enabled')),
+    );
+    await tester.tapAt(Offset(enableRow.right - 20, enableRow.center.dy));
+    await tester.pumpAndSettle();
+    expect(saved.last, {'webdav_enabled': true});
+
+    final urlField = find.byKey(const ValueKey('setting-webdav-url'));
+    await tester.ensureVisible(urlField);
+    await tester.pumpAndSettle();
+    await tester.enterText(urlField, 'https://dav.example.com/me');
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await tester.pumpAndSettle();
+    expect(saved.last, {'webdav_url': 'https://dav.example.com/me'});
+
+    final passwordField = find.byKey(const ValueKey('setting-webdav-password'));
+    await tester.ensureVisible(passwordField);
+    await tester.pumpAndSettle();
+    await tester.enterText(passwordField, 'synthetic-webdav-secret');
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await tester.pumpAndSettle();
+    expect(saved.last['webdav_password'], 'synthetic-webdav-secret');
+    expect(
+      saved.last['webdav_has_password'],
+      isTrue,
+      reason: 'the local hint flips to "saved" without the core echoing it',
+    );
+
+    // Leaving the password blank must not send an empty secret that replaces
+    // the stored one.
+    final beforeEmptyPassword = saved.length;
+    await tester.enterText(passwordField, '');
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await tester.pumpAndSettle();
+    expect(saved.length, beforeEmptyPassword);
+
+    final uploadButton = find.byKey(const ValueKey('setting-webdav-upload'));
+    await tester.ensureVisible(uploadButton);
+    await tester.pumpAndSettle();
+    await tester.tap(uploadButton);
+    await tester.pumpAndSettle();
+    expect(syncs.last, isTrue);
+    expect(find.textContaining('uploaded connections 3'), findsOneWidget);
+
+    final downloadButton = find.byKey(
+      const ValueKey('setting-webdav-download'),
+    );
+    await tester.ensureVisible(downloadButton);
+    await tester.pumpAndSettle();
+    await tester.tap(downloadButton);
+    await tester.pumpAndSettle();
+    expect(syncs.last, isFalse);
+    expect(find.textContaining('Reopen or refresh'), findsOneWidget);
+  });
+
+  testWidgets('command bar visibility writes the inverted hide_cmd_bar value', (
+    tester,
+  ) async {
+    SharedPreferences.setMockInitialValues({});
+    final fonts = AppFonts();
+    addTearDown(fonts.dispose);
+    final controller = CoreSettingsController()
+      ..settings = const CoreSettings()
+      ..loaded = true;
+    addTearDown(controller.dispose);
+    final saved = <Map<String, dynamic>>[];
+    await _pumpAtWindow(
+      tester,
+      const Size(1280, 900),
+      fonts: fonts,
+      controller: controller,
+      saveSettings: (values) async {
+        saved.add(values);
+        return null;
+      },
+    );
+
+    // The switch shows "command bar visible" (hide_cmd_bar is false), so
+    // turning it off stores hide_cmd_bar: true.
+    final visibleRow = tester.getRect(
+      find.byKey(const ValueKey('setting-command-bar')),
+    );
+    await tester.tapAt(Offset(visibleRow.right - 20, visibleRow.center.dy));
+    await tester.pumpAndSettle();
+    expect(saved.last, {'hide_cmd_bar': true});
+
+    final hidden = CoreSettingsController()
+      ..settings = const CoreSettings(hideCmdBar: true)
+      ..loaded = true;
+    addTearDown(hidden.dispose);
+    final hiddenSaved = <Map<String, dynamic>>[];
+    await _pumpAtWindow(
+      tester,
+      const Size(1280, 900),
+      fonts: fonts,
+      controller: hidden,
+      saveSettings: (values) async {
+        hiddenSaved.add(values);
+        return null;
+      },
+    );
+    // hide_cmd_bar was true, so the switch is off and turning it on writes false.
+    final hiddenRow = tester.getRect(
+      find.byKey(const ValueKey('setting-command-bar')),
+    );
+    await tester.tapAt(Offset(hiddenRow.right - 20, hiddenRow.center.dy));
+    await tester.pumpAndSettle();
+    expect(hiddenSaved.last, {'hide_cmd_bar': false});
+  });
+
+  testWidgets('update check saves the toggle and reports the version', (
+    tester,
+  ) async {
+    SharedPreferences.setMockInitialValues({});
+    final fonts = AppFonts();
+    addTearDown(fonts.dispose);
+    final controller = CoreSettingsController()
+      ..settings = const CoreSettings()
+      ..loaded = true;
+    addTearDown(controller.dispose);
+    final saved = <Map<String, dynamic>>[];
+    var checks = 0;
+    await _pumpAtWindow(
+      tester,
+      const Size(1280, 900),
+      fonts: fonts,
+      controller: controller,
+      saveSettings: (values) async {
+        saved.add(values);
+        return null;
+      },
+      checkForUpdate: () async {
+        checks++;
+        return {
+          'ok': true,
+          'current': '0.7.3',
+          'latest': '0.8.0',
+          'available': true,
+          'url': 'https://github.com/ixbaicn/XenTerm/releases/tag/v0.8.0',
+          'message': 'A newer version is available',
+        };
+      },
+    );
+
+    await tester.tap(find.text('About').last);
+    await tester.pumpAndSettle();
+    expect(find.text('Updates'), findsOneWidget);
+
+    final toggleRow = tester.getRect(
+      find.byKey(const ValueKey('setting-update-check-enabled')),
+    );
+    await tester.tapAt(Offset(toggleRow.right - 20, toggleRow.center.dy));
+    await tester.pumpAndSettle();
+    expect(saved.last, {'update_check_enabled': false});
+
+    final checkNow = find.byKey(const ValueKey('setting-update-check-now'));
+    await tester.ensureVisible(checkNow);
+    await tester.pumpAndSettle();
+    await tester.tap(checkNow);
+    await tester.pumpAndSettle();
+    expect(checks, 1);
+    expect(find.text('A newer version is available'), findsOneWidget);
+    expect(find.text('Current version: 0.7.3 · latest: 0.8.0'), findsOneWidget);
+    // The release URL is shown as selectable text (copyable, no new package).
+    expect(
+      find.textContaining(
+        'https://github.com/ixbaicn/XenTerm/releases/tag/v0.8.0',
+      ),
+      findsOneWidget,
+    );
+    expect(find.byType(SelectableText), findsOneWidget);
   });
 }
 

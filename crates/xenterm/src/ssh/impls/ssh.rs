@@ -27,6 +27,7 @@ use crate::i18n::t;
 use crate::session::protocol::{
     CredentialResponder, HostKeyResponder, MfaResponder, ProcInfo, ProcessKillResult,
     RuntimeTunnelInfo, SessionCommand, SessionEvent, SessionHandle, SystemDetails,
+    ZmodemFilesResponder,
 };
 
 struct RuntimeTrigger {
@@ -2021,23 +2022,32 @@ async fn run_session(
                                         .await
                                 }
                                 ZmodemDirection::Upload => {
-                                    // ui-bridge: the file pick is the
-                                    // frontend's to answer. Until the session
-                                    // protocol grows a PickFiles request, an
-                                    // rz upload from the core cancels with a
-                                    // clear reason rather than blocking on a
-                                    // dialog that is no longer here
-                                    // (docs/features.md §2).
-                                    let files: Vec<std::path::PathBuf> = Vec::new();
-                                    if files.is_empty() {
-                                        let _ = channel.data(&ZMODEM_CANCEL[..]).await;
-                                        let _ = events.send(SessionEvent::Output(format!(
-                                            "\r\n[xenterm] {}\r\n",
-                                            t("已取消 rz 上传", "rz upload cancelled")
-                                        )));
-                                        zmodem_done_at = Some(std::time::Instant::now());
-                                        continue;
-                                    }
+                                    // `rz` needs local files from the user. Ask
+                                    // the frontend and block this channel until
+                                    // it answers; a missing/slow answer cancels
+                                    // the transfer instead of holding the
+                                    // session forever.
+                                    let (responder, selection) = tokio::sync::oneshot::channel();
+                                    let _ = events.send(SessionEvent::ZmodemUploadPrompt {
+                                        responder: ZmodemFilesResponder::new(responder),
+                                    });
+                                    let files = match tokio::time::timeout(
+                                        std::time::Duration::from_secs(120),
+                                        selection,
+                                    )
+                                    .await
+                                    {
+                                        Ok(Ok(Some(files))) if !files.is_empty() => files,
+                                        _ => {
+                                            let _ = channel.data(&ZMODEM_CANCEL[..]).await;
+                                            let _ = events.send(SessionEvent::Output(format!(
+                                                "\r\n[xenterm] {}\r\n",
+                                                t("已取消 rz 上传", "rz upload cancelled")
+                                            )));
+                                            zmodem_done_at = Some(std::time::Instant::now());
+                                            continue;
+                                        }
+                                    };
                                     let _ = events.send(SessionEvent::Output(format!(
                                         "\r\n[xenterm] {} {}...\r\n",
                                         t("开始上传", "Uploading"),

@@ -3,6 +3,7 @@
 /// the paused auth flow.
 library;
 
+import 'package:file_selector/file_selector.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart';
 
 import '../../l10n/app_language.dart';
@@ -20,10 +21,15 @@ class ConnectionPromptBanner extends StatefulWidget {
   })
   onAnswer;
 
+  /// File selection for a remote `rz` upload; absent means the caller cannot
+  /// answer file prompts (the transfer is then cancelled).
+  final void Function(List<String> files)? onAnswerFiles;
+
   const ConnectionPromptBanner({
     super.key,
     required this.prompt,
     required this.onAnswer,
+    this.onAnswerFiles,
   });
 
   @override
@@ -50,7 +56,20 @@ class ConnectionPromptBannerState extends State<ConnectionPromptBanner> {
     final theme = Theme.of(context);
     final kind = widget.prompt['kind'] as String?;
     final fields = <Widget>[];
-    if (kind == 'host_key') {
+    if (kind == 'zmodem_files') {
+      fields.add(
+        Text(
+          AppLanguage.tr(
+            context,
+            'The remote asked to upload files through rz. Choose the local files to send.',
+          ),
+          style: theme.typography.medium.copyWith(
+            fontSize: 13,
+            color: XtColors.textPrimary(context),
+          ),
+        ),
+      );
+    } else if (kind == 'host_key') {
       fields.add(
         Text(
           widget.prompt['changed'] == true
@@ -133,19 +152,34 @@ class ConnectionPromptBannerState extends State<ConnectionPromptBanner> {
                 onPressed: () => widget.onAnswer(false),
               ),
               const SizedBox(width: 8),
-              XtActionButton(
-                label: AppLanguage.tr(
-                  context,
-                  kind == 'host_key' ? 'Trust' : 'Continue',
+              if (kind == 'zmodem_files')
+                XtActionButton(
+                  label: AppLanguage.tr(context, 'Choose files…'),
+                  variant: XtActionVariant.primary,
+                  onPressed: () async {
+                    final picked = await openFiles(
+                      confirmButtonText: AppLanguage.tr(context, 'Send'),
+                    );
+                    if (picked.isEmpty) return;
+                    widget.onAnswerFiles?.call(
+                      [for (final file in picked) file.path],
+                    );
+                  },
+                )
+              else
+                XtActionButton(
+                  label: AppLanguage.tr(
+                    context,
+                    kind == 'host_key' ? 'Trust' : 'Continue',
+                  ),
+                  variant: XtActionVariant.primary,
+                  onPressed: () => widget.onAnswer(
+                    true,
+                    username: _user.text,
+                    password: _password.text,
+                    text: _text.text,
+                  ),
                 ),
-                variant: XtActionVariant.primary,
-                onPressed: () => widget.onAnswer(
-                  true,
-                  username: _user.text,
-                  password: _password.text,
-                  text: _text.text,
-                ),
-              ),
             ],
           ),
         ],

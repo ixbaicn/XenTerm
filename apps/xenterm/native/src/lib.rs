@@ -836,6 +836,31 @@ pub extern "C" fn xenterm_session_answer_prompt(
     }
 }
 
+/// Answers a pending `rz` upload prompt with the local files the user picked.
+///
+/// `json` is a JSON array of absolute paths (`[]` cancels). Returns 1 when the
+/// prompt was consumed, 0 when it no longer exists.
+#[no_mangle]
+pub extern "C" fn xenterm_session_answer_files(
+    handle: u64,
+    prompt_id: u64,
+    json: *const c_char,
+) -> i32 {
+    let raw = unsafe { take_c(json) };
+    let files: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
+    let files = if files.is_empty() { None } else { Some(files) };
+    match session(handle) {
+        Some(session) => {
+            if session.answer_transfer_files(prompt_id, files) {
+                1
+            } else {
+                0
+            }
+        }
+        None => 0,
+    }
+}
+
 /// Import hosts from OpenSSH config text (`{"text": "..."}`); an empty text
 /// imports `~/.ssh/config`. Returns `{"ok", "added", "skipped", "message"}`.
 #[no_mangle]
@@ -1440,6 +1465,14 @@ pub extern "C" fn xenterm_settings_json() -> *mut c_char {
             "mcp_allow_file_transfers": store.mcp_allow_file_transfers(),
             "mcp_execution_log_enabled": store.mcp_execution_log_enabled(),
             "mcp_execution_log_retention_days": store.mcp_execution_log_retention_days(),
+            "hide_cmd_bar": store.cmd_bar_hidden(),
+            "update_check_enabled": store.update_check_enabled(),
+            "webdav_enabled": store.webdav_enabled(),
+            "webdav_url": store.webdav_url(),
+            "webdav_username": store.webdav_username(),
+            "webdav_remote_path": store.webdav_remote_path(),
+            "webdav_accept_invalid_certs": store.webdav_accept_invalid_certs(),
+            "webdav_has_password": !store.webdav_password().is_empty(),
         })
         .to_string())
     })();
@@ -1522,12 +1555,139 @@ pub extern "C" fn xenterm_settings_set(json: *const c_char) -> *mut c_char {
         {
             store.set_mcp_execution_log_retention_days(days);
         }
+        if let Some(hidden) = value.get("hide_cmd_bar").and_then(|v| v.as_bool()) {
+            store.set_cmd_bar_hidden(hidden);
+        }
+        if let Some(enabled) = value.get("update_check_enabled").and_then(|v| v.as_bool()) {
+            store.set_update_check_enabled(enabled);
+        }
+        let webdav_touched = [
+            "webdav_enabled",
+            "webdav_url",
+            "webdav_username",
+            "webdav_password",
+            "webdav_remote_path",
+            "webdav_accept_invalid_certs",
+        ]
+        .iter()
+        .any(|key| value.get(*key).is_some());
+        if webdav_touched {
+            let enabled = value
+                .get("webdav_enabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or_else(|| store.webdav_enabled());
+            let url = value
+                .get("webdav_url")
+                .and_then(|v| v.as_str())
+                .unwrap_or_else(|| store.webdav_url())
+                .to_string();
+            let username = value
+                .get("webdav_username")
+                .and_then(|v| v.as_str())
+                .unwrap_or_else(|| store.webdav_username())
+                .to_string();
+            let password = value
+                .get("webdav_password")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| store.webdav_password().to_string());
+            let remote_path = value
+                .get("webdav_remote_path")
+                .and_then(|v| v.as_str())
+                .unwrap_or_else(|| store.webdav_remote_path())
+                .to_string();
+            let accept = value
+                .get("webdav_accept_invalid_certs")
+                .and_then(|v| v.as_bool())
+                .unwrap_or_else(|| store.webdav_accept_invalid_certs());
+            store.set_webdav_settings(enabled, url, username, password, remote_path, accept);
+        }
         store.save().map_err(|e| format!("save failed: {e}"))?;
         Ok(())
     })();
     match result {
         Ok(()) => to_c(serde_json::json!({"ok": true}).to_string()),
         Err(error) => to_c(serde_json::json!({"ok": false, "error": error}).to_string()),
+    }
+}
+
+/// Runs one manual WebDAV sync. `upload` pushes the current configuration,
+/// otherwise the remote copy is fetched and imported.
+#[no_mangle]
+pub extern "C" fn xenterm_webdav_sync(upload: i32) -> *mut c_char {
+    let result = (|| -> Result<String, String> {
+        let store = store()?;
+        xenterm::webdav_sync(&store, upload != 0)
+    })();
+    match result {
+        Ok(message) => to_c(serde_json::json!({"ok": true, "message": message}).to_string()),
+        Err(error) => to_c(serde_json::json!({"ok": false, "error": error}).to_string()),
+    }
+}
+
+/// Checks GitHub Releases for a build newer than the running one.
+#[no_mangle]
+pub extern "C" fn xenterm_check_update() -> *mut c_char {
+    match xenterm::update::check_for_update() {
+        Ok(report) => to_c(
+            serde_json::json!({
+                "ok": true,
+                "current": report.current,
+                "latest": report.latest,
+                "available": report.available,
+                "url": report.url,
+                "message": report.message,
+            })
+            .to_string(),
+        ),
+        Err(error) => to_c(serde_json::json!({"ok": false, "error": error}).to_string()),
+    }
+}
+
+/// Reads the persisted command-bar history, oldest first.
+#[no_mangle]
+pub extern "C" fn xenterm_command_history_json() -> *mut c_char {
+    let result = (|| -> Result<String, String> {
+        let store = store()?;
+        let store = store.lock().unwrap_or_else(|p| p.into_inner());
+        serde_json::to_string(store.command_history()).map_err(|e| e.to_string())
+    })();
+    match result {
+        Ok(json) => to_c(json),
+        Err(error) => to_c(serde_json::json!({"ok": false, "error": error}).to_string()),
+    }
+}
+
+/// Appends one command to the persisted history (`{"command": "..."}`).
+#[no_mangle]
+pub extern "C" fn xenterm_command_history_push(json: *const c_char) -> i32 {
+    let raw = unsafe { take_c(json) };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return 0;
+    };
+    let Some(command) = value.get("command").and_then(|v| v.as_str()) else {
+        return 0;
+    };
+    let Ok(store) = store() else { return 0 };
+    let mut store = store.lock().unwrap_or_else(|p| p.into_inner());
+    store.push_command_history(command.to_string());
+    if store.save().is_ok() {
+        1
+    } else {
+        0
+    }
+}
+
+/// Clears the persisted command-bar history.
+#[no_mangle]
+pub extern "C" fn xenterm_command_history_clear() -> i32 {
+    let Ok(store) = store() else { return 0 };
+    let mut store = store.lock().unwrap_or_else(|p| p.into_inner());
+    store.clear_command_history();
+    if store.save().is_ok() {
+        1
+    } else {
+        0
     }
 }
 

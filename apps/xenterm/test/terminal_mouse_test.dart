@@ -45,6 +45,15 @@ class _FakeMouseSession implements TerminalSession {
   bool send(List<int> bytes) => true;
 
   @override
+  List<String> commandHistory() => const [];
+
+  @override
+  bool pushCommandHistory(String command) => true;
+
+  @override
+  bool clearCommandHistory() => true;
+
+  @override
   bool sendMouse({
     required String kind,
     int button = -1,
@@ -66,6 +75,9 @@ class _FakeMouseSession implements TerminalSession {
     String? password,
     String? text,
   }) => true;
+
+  @override
+  bool answerTransferFiles(int promptId, List<String> files) => true;
 
   @override
   void close() {}

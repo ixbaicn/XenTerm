@@ -54,8 +54,8 @@ only one server list to maintain.
 | --- | --- |
 | **Sessions** | SSH, local shell, Telnet and serial |
 | **Jump hosts** | Ordered SSH bastion chains, with independent credentials per hop |
-| **Terminal** | Full VT/ANSI emulation, DEC line drawing and per-session encoding; mouse tracking and colour emoji live in the core |
-| **Files** | SFTP panel with upload/download and a transfer strip; ZMODEM lives in the core |
+| **Terminal** | Full VT/ANSI emulation, DEC line drawing and per-session encoding; mouse tracking and a command bar in the desktop UI, colour emoji in the core (not used by the UI yet) |
+| **Files** | SFTP panel with upload/download and a transfer strip; ZMODEM downloads/uploads (with a file picker); manual WebDAV sync of connections |
 | **Monitoring** | Live local and remote CPU, memory, swap, disk, network and GPU readings |
 | **Automation** | `xenterm cli` for scripts and CI, an MCP server for AI clients |
 | **Interface** | Flutter desktop UI on shadcn-style components, neutral monochrome theme, light and dark |
@@ -206,9 +206,9 @@ if a key later changes.
 
 ## Features
 
-> **UI status.** The Rust core is feature-complete; the Flutter desktop UI is being
-> brought to parity. Items marked **(core)** are available today through the core, the
-> CLI and MCP, but are not exposed in the desktop UI yet.
+> **UI status.** Everything on this page is available in the Flutter desktop UI except
+> the colour-emoji rendering marked **(core)**: the core keeps the Twemoji
+> implementation, but the desktop UI intentionally draws system text for now.
 
 ### Sessions and connections
 
@@ -240,6 +240,8 @@ if a key later changes.
 
 - **Full VT/ANSI emulation** — `htop`, `btop`, `vim`, `tmux` and friends render
   correctly full-screen, over a 100,000-line scrollback.
+- **Command bar** — an optional bottom bar for sending whole commands, with a
+  persisted history (↑/↓ to recall, clear on demand) and a Settings → Terminal toggle.
 - **Mouse tracking** — when an application asks for mouse reports (xterm
   1000/1002/1003), clicks, drags and wheel scrolls are forwarded to TUI programs
   such as `htop` and `mc`; forwarding can be switched off in Settings → Terminal.
@@ -264,9 +266,10 @@ if a key later changes.
 - **Upload and download** single files or whole directory trees, with progress
   reported in a transfer strip.
 - **Directory management** — create and delete remote directories and files.
-- **ZMODEM (core)** — `sz` on the remote downloads to your download folder and `rz`
-  uploads over the existing PTY; the core handles the transfer, the desktop UI does
-  not offer the dialogs yet.
+- **ZMODEM** — `sz` on the remote downloads into your download folder (never
+  overwriting an existing file, with a size cap); `rz` opens a local file picker in
+  the desktop UI and uploads the selected files over the existing PTY, with transfer
+  progress in the terminal status line.
 - **Download folder** — configurable in Settings, or enable "Always ask" to pick a
   folder for every download.
 
@@ -280,6 +283,9 @@ if a key later changes.
   a local shell samples the local machine.
 
 ### Interface and theme
+
+- **Update check** — Settings → About can check GitHub Releases on demand;
+  with automatic checks enabled, a newer build is announced at startup.
 
 - **One window, one working set** — a navigation rail with Home, Keychain, Tunnels,
   Snippets, Known Hosts and Logs, a settings page, and title-bar tabs for every open

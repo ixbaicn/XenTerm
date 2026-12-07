@@ -48,6 +48,7 @@ pub mod ssh;
 
 #[allow(dead_code)]
 pub mod terminal;
+pub mod update;
 
 #[allow(dead_code)]
 pub mod tunnel;
@@ -63,3 +64,27 @@ pub mod wallpaper;
 
 #[cfg(test)]
 mod arch_guards;
+
+/// Runs one manual WebDAV sync against the configured server and returns the
+/// status line for the UI.
+///
+/// `upload = true` pushes the current configuration, `false` fetches and
+/// imports it. The network request runs without the store lock held so the UI
+/// keeps reading settings while the server is slow; the returned status line
+/// may save the imported sessions.
+pub fn webdav_sync(
+    store: &std::sync::Mutex<crate::config::ConfigStore>,
+    upload: bool,
+) -> Result<String, String> {
+    let task = {
+        let store = store
+            .lock()
+            .map_err(|_| "configuration store is unavailable".to_string())?;
+        crate::app::webdav::WebdavSync::prepare(&store, upload)?
+    };
+    let run = task.run();
+    let mut store = store
+        .lock()
+        .map_err(|_| "configuration store is unavailable".to_string())?;
+    Ok(run.status_line(&mut store))
+}

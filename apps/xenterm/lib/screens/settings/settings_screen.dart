@@ -10,15 +10,23 @@ library;
 
 import 'dart:async';
 import 'dart:io';
+import 'dart:isolate';
 
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/services.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart';
 
 import '../../bridge/native_bridge.dart'
-    show CoreSettings, coreVersionSync, exportProfileFromCore, importProfileToCore;
+    show
+        CoreSettings,
+        NativeBridge,
+        NativeBridgeError,
+        coreVersionSync,
+        exportProfileFromCore,
+        importProfileToCore;
 import '../../l10n/app_language.dart';
 import '../../terminal/core_settings.dart';
+import '../../theme/app_field.dart';
 import '../../theme/app_fonts.dart';
 import '../../theme/app_theme.dart';
 import '../../widgets/primitives.dart';
@@ -32,6 +40,12 @@ class SettingsScreen extends StatefulWidget {
   /// Test/alternate persistence hook; defaults to the shared controller.
   final Future<String?> Function(Map<String, dynamic> values)? saveSettings;
 
+  /// Test/alternate hooks for the blocking WebDAV / update-check calls. The
+  /// defaults run the real bridge on a background isolate.
+  final Future<Map<String, dynamic>> Function({required bool upload})?
+  webdavSync;
+  final Future<Map<String, dynamic>> Function()? checkForUpdate;
+
   const SettingsScreen({
     super.key,
     required this.lightTheme,
@@ -39,6 +53,8 @@ class SettingsScreen extends StatefulWidget {
     required this.fonts,
     required this.settings,
     this.saveSettings,
+    this.webdavSync,
+    this.checkForUpdate,
   });
 
   @override
@@ -135,6 +151,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     'SFTP',
     'Logs',
     'MCP',
+    'Sync',
     'Shortcuts',
     'About',
   ];
@@ -145,10 +162,31 @@ class _SettingsScreenState extends State<SettingsScreen> {
   String? _copiedLink;
   Timer? _copyReset;
 
+  // WebDAV: text fields are saved on submit/blur, never on every keystroke, so
+  // a typing session is one core write instead of one per character.
+  final _webdavUrl = TextEditingController();
+  final _webdavUsername = TextEditingController();
+  final _webdavPassword = TextEditingController();
+  final _webdavRemotePath = TextEditingController();
+  bool _webdavFieldsSynced = false;
+  bool _webdavBusy = false;
+  bool _webdavError = false;
+  String? _webdavStatus;
+
+  // Update check: the last report from the core, kept so the card can keep
+  // showing versions and the download URL after the check finishes.
+  bool _updateBusy = false;
+  bool _updateError = false;
+  String? _updateStatus;
+  Map<String, dynamic>? _updateResult;
+
+  static const _defaultRemotePath = 'xenterm-connections.json';
+
   @override
   void initState() {
     super.initState();
     widget.settings.addListener(_changed);
+    _syncWebdavFields();
     if (!widget.settings.loaded) widget.settings.load();
   }
 
@@ -156,11 +194,30 @@ class _SettingsScreenState extends State<SettingsScreen> {
   void dispose() {
     _copyReset?.cancel();
     widget.settings.removeListener(_changed);
+    _webdavUrl.dispose();
+    _webdavUsername.dispose();
+    _webdavPassword.dispose();
+    _webdavRemotePath.dispose();
     super.dispose();
   }
 
   void _changed() {
+    _syncWebdavFields();
     if (mounted) setState(() {});
+  }
+
+  /// Fills the WebDAV inputs once the core settings are available. A secret is
+  /// never prefilled: the password field starts empty and stays empty after a
+  /// save, and the core only reports whether one is stored.
+  void _syncWebdavFields() {
+    if (_webdavFieldsSynced || !widget.settings.loaded) return;
+    _webdavFieldsSynced = true;
+    final core = _core;
+    _webdavUrl.text = core.webdavUrl;
+    _webdavUsername.text = core.webdavUsername;
+    _webdavRemotePath.text = core.webdavRemotePath.isEmpty
+        ? _defaultRemotePath
+        : core.webdavRemotePath;
   }
 
   CoreSettings get _core => widget.settings.settings;
@@ -184,6 +241,171 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final directory = await getDirectoryPath();
     if (directory == null || directory.isEmpty) return;
     await _save({'download_dir': directory});
+  }
+
+  /// Commits one WebDAV text field. Empty values are meaningful for the URL,
+  /// username and remote path; the password is only written when non-empty so
+  /// clearing the box never wipes the saved secret. The write-only password is
+  /// mirrored locally as `has_password`, which the core ignores on save.
+  Future<void> _saveWebdavField(String key, String value) async {
+    if (key == 'webdav_password' && value.isEmpty) return;
+    final core = _core;
+    final current = switch (key) {
+      'webdav_url' => core.webdavUrl,
+      'webdav_username' => core.webdavUsername,
+      'webdav_remote_path' => core.webdavRemotePath,
+      _ => null,
+    };
+    if (current != null && current == value) return;
+    await _save({
+      key: value,
+      if (key == 'webdav_password') 'webdav_has_password': true,
+    });
+    if (!mounted) return;
+    if (key == 'webdav_password' && _saveError == null) {
+      _webdavPassword.clear();
+    }
+  }
+
+  Future<void> _runWebdavSync({required bool upload}) async {
+    setState(() {
+      _webdavBusy = true;
+      _webdavStatus = null;
+      _webdavError = false;
+    });
+    try {
+      final result = await (widget.webdavSync ?? _webdavSyncFromCore)(
+        upload: upload,
+      );
+      if (!mounted) return;
+      if (result['ok'] != true) {
+        setState(() {
+          _webdavBusy = false;
+          _webdavError = true;
+          _webdavStatus =
+              (result['error'] as String?) ??
+              AppLanguage.tr(context, 'The sync could not be completed');
+        });
+        return;
+      }
+      final message = (result['message'] as String?) ?? '';
+      final hint = upload
+          ? AppLanguage.tr(context, 'Upload finished.')
+          : AppLanguage.tr(
+              context,
+              'Reopen or refresh the session list to see the imported sessions.',
+            );
+      setState(() {
+        _webdavBusy = false;
+        _webdavError = false;
+        _webdavStatus = message.isEmpty ? hint : '$message · $hint';
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _webdavBusy = false;
+        _webdavError = true;
+        _webdavStatus = '$error';
+      });
+    }
+  }
+
+  Future<void> _runUpdateCheck() async {
+    setState(() {
+      _updateBusy = true;
+      _updateError = false;
+      _updateStatus = null;
+      _updateResult = null;
+    });
+    try {
+      final result = await (widget.checkForUpdate ?? _checkForUpdateFromCore)();
+      if (!mounted) return;
+      if (result['ok'] != true) {
+        setState(() {
+          _updateBusy = false;
+          _updateError = true;
+          _updateStatus =
+              (result['error'] as String?) ??
+              AppLanguage.tr(context, 'The update check could not be completed');
+        });
+        return;
+      }
+      setState(() {
+        _updateBusy = false;
+        _updateResult = result;
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _updateBusy = false;
+        _updateError = true;
+        _updateStatus = '$error';
+      });
+    }
+  }
+
+  /// The lines under "Check now": the core's message, the version pair and,
+  /// when a newer build exists, the release URL as selectable text (copying is
+  /// the only link affordance the app has — it ships without a URL launcher).
+  List<Widget> _updateDetails() {
+    final result = _updateResult;
+    if (result == null) return const [];
+    final theme = Theme.of(context);
+    final current = (result['current'] as String?) ?? '';
+    final latest = (result['latest'] as String?) ?? '';
+    final message = (result['message'] as String?) ?? '';
+    final available = result['available'] == true;
+    final url = (result['url'] as String?) ?? '';
+    return [
+      if (message.isNotEmpty) _SettingsText(message),
+      if (current.isNotEmpty || latest.isNotEmpty)
+        _SettingsText(
+          latest.isEmpty
+              ? AppLanguage.tr(context, 'Current version: {current}', {
+                  'current': current,
+                })
+              : AppLanguage.tr(
+                  context,
+                  'Current version: {current} · latest: {latest}',
+                  {'current': current, 'latest': latest},
+                ),
+        ),
+      if (available && url.isNotEmpty)
+        Padding(
+          padding: const EdgeInsets.only(top: 10),
+          child: SelectableText(
+            url,
+            style: theme.typography.mono.copyWith(
+              fontSize: 12,
+              color: XtColors.accent(context),
+            ),
+          ),
+        ),
+    ];
+  }
+
+  /// Runs the blocking core sync off the UI thread. The bridge call opens a
+  /// network request, so it must never run on the frame that drew the button.
+  static Future<Map<String, dynamic>> _webdavSyncFromCore({
+    required bool upload,
+  }) {
+    return Isolate.run(() {
+      final bridge = NativeBridge.tryLoad();
+      if (bridge == null) {
+        throw NativeBridgeError(NativeBridge.unavailableMessage());
+      }
+      return bridge.webdavSync(upload: upload);
+    });
+  }
+
+  static Future<Map<String, dynamic>> _checkForUpdateFromCore() {
+    return Isolate.run(() {
+      final bridge = NativeBridge.tryLoad();
+      if (bridge == null) {
+        throw NativeBridgeError(NativeBridge.unavailableMessage());
+      }
+      return bridge.checkForUpdate();
+    });
   }
 
   @override
@@ -394,6 +616,54 @@ class _SettingsScreenState extends State<SettingsScreen> {
         ],
       ),
       _SectionCard(
+        title: 'Updates',
+        children: [
+          XtSwitchRow(
+            key: const ValueKey('setting-update-check-enabled'),
+            label: 'Check for updates automatically',
+            description:
+                'Look for newer releases on GitHub when the app starts. Manual '
+                'checks always work, even when this is off.',
+            value: _core.updateCheckEnabled,
+            onChanged: (value) => _save({'update_check_enabled': value}),
+          ),
+          Padding(
+            padding: const EdgeInsets.only(top: 20),
+            child: Row(
+              children: [
+                XtActionButton(
+                  key: const ValueKey('setting-update-check-now'),
+                  label: AppLanguage.tr(context, 'Check now'),
+                  icon: LucideIcons.refreshCw,
+                  variant: XtActionVariant.secondary,
+                  onPressed: _updateBusy ? null : _runUpdateCheck,
+                ),
+                if (_updateBusy) ...[
+                  const SizedBox(width: 12),
+                  const SizedBox(
+                    width: 14,
+                    height: 14,
+                    child: CircularProgressIndicator(strokeWidth: 1.5),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          ..._updateDetails(),
+          if (_updateStatus != null)
+            _SettingsText(
+              _updateStatus!,
+              color: _updateError ? XtColors.danger(context) : null,
+            )
+          else if (_updateResult == null)
+            const _SettingsText(
+              'The check reads release metadata from GitHub. When a newer build '
+              'exists its release page is shown here; XenTerm does not download '
+              'or install updates itself.',
+            ),
+        ],
+      ),
+      _SectionCard(
         title: 'Features',
         children: [
           const SizedBox(height: 2),
@@ -469,7 +739,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
     1 => _sftpTab(),
     2 => _logsTab(),
     3 => _mcpTab(),
-    4 => _shortcutsTab(),
+    4 => _syncTab(),
+    5 => _shortcutsTab(),
     _ => _aboutTab(),
   };
 
@@ -553,6 +824,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 'event in the desktop UI.',
             value: core.mouseTracking,
             onChanged: (value) => _save({'mouse_tracking': value}),
+          ),
+          XtSwitchRow(
+            key: const ValueKey('setting-command-bar'),
+            label: 'Show the command bar',
+            description:
+                'Display the quick-command input row under the terminal. Turn '
+                'this off to hide it.',
+            value: !core.hideCmdBar,
+            onChanged: (value) => _save({'hide_cmd_bar': !value}),
           ),
         ],
       ),
@@ -780,6 +1060,125 @@ class _SettingsScreenState extends State<SettingsScreen> {
               min: 1,
               max: 365,
             ),
+        ],
+      ),
+    ];
+  }
+
+  /// WebDAV sync. The core owns the network request and the import; this page
+  /// only selects the endpoint and triggers one manual upload or download.
+  List<Widget> _syncTab() {
+    final core = _core;
+    final hasPassword = core.webdavHasPassword;
+    return [
+      _SectionCard(
+        title: 'WebDAV sync',
+        children: [
+          XtSwitchRow(
+            key: const ValueKey('setting-webdav-enabled'),
+            label: 'Enable WebDAV sync',
+            description:
+                'Allow this profile to upload its saved sessions to a WebDAV '
+                'server and import the copy stored there.',
+            value: core.webdavEnabled,
+            onChanged: (value) => _save({'webdav_enabled': value}),
+          ),
+          _SettingsFieldRow(
+            fieldKey: 'setting-webdav-url',
+            label: 'Server URL',
+            hint: 'https://dav.example.com/remote.php/dav/files/me',
+            controller: _webdavUrl,
+            onCommit: (value) => _saveWebdavField('webdav_url', value),
+          ),
+          _SettingsFieldRow(
+            fieldKey: 'setting-webdav-username',
+            label: 'Username',
+            hint: 'WebDAV user name',
+            controller: _webdavUsername,
+            onCommit: (value) => _saveWebdavField('webdav_username', value),
+          ),
+          _SettingsFieldRow(
+            fieldKey: 'setting-webdav-password',
+            label: 'Password',
+            hint: hasPassword
+                ? 'Password is saved — leave blank to keep it'
+                : 'Password (stored encrypted by the core)',
+            obscure: true,
+            controller: _webdavPassword,
+            onCommit: (value) => _saveWebdavField('webdav_password', value),
+          ),
+          _SettingsText(
+            hasPassword
+                ? 'A password is already saved for this profile. Leave the '
+                      'field blank to keep it, or type a new password to '
+                      'replace it. The saved password is never shown here.'
+                : 'Leave the password field blank to sync without one. A '
+                      'password you type is stored encrypted by the core and is '
+                      'never shown again.',
+          ),
+          _SettingsFieldRow(
+            fieldKey: 'setting-webdav-remote-path',
+            label: 'Remote file',
+            hint: _defaultRemotePath,
+            controller: _webdavRemotePath,
+            onCommit: (value) =>
+                _saveWebdavField('webdav_remote_path', value),
+          ),
+          XtSwitchRow(
+            key: const ValueKey('setting-webdav-invalid-certs'),
+            label: 'Accept invalid certificates',
+            description:
+                'Skip TLS verification for this server. Only use it with a '
+                'self-signed certificate you control.',
+            value: core.webdavAcceptInvalidCerts,
+            onChanged: (value) =>
+                _save({'webdav_accept_invalid_certs': value}),
+          ),
+          Padding(
+            padding: const EdgeInsets.only(top: 20),
+            child: Row(
+              children: [
+                XtActionButton(
+                  key: const ValueKey('setting-webdav-upload'),
+                  label: AppLanguage.tr(context, 'Upload to server'),
+                  icon: LucideIcons.upload,
+                  variant: XtActionVariant.secondary,
+                  onPressed: _webdavBusy
+                      ? null
+                      : () => _runWebdavSync(upload: true),
+                ),
+                const SizedBox(width: 10),
+                XtActionButton(
+                  key: const ValueKey('setting-webdav-download'),
+                  label: AppLanguage.tr(context, 'Download from server'),
+                  icon: LucideIcons.download,
+                  variant: XtActionVariant.secondary,
+                  onPressed: _webdavBusy
+                      ? null
+                      : () => _runWebdavSync(upload: false),
+                ),
+                if (_webdavBusy) ...[
+                  const SizedBox(width: 12),
+                  const SizedBox(
+                    width: 14,
+                    height: 14,
+                    child: CircularProgressIndicator(strokeWidth: 1.5),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          if (_webdavStatus != null)
+            _SettingsText(
+              _webdavStatus!,
+              color: _webdavError ? XtColors.danger(context) : null,
+            ),
+          const _SettingsText(
+            'Upload writes every saved session to the remote file as JSON. '
+            'Download imports the remote copy; existing sessions are kept and '
+            'only new ones are added. A download applies immediately, so reopen '
+            'or refresh the session list to see the imported hosts.',
+          ),
         ],
       ),
     ];
@@ -1313,6 +1712,97 @@ class _LinkRow extends StatelessWidget {
             color: copied
                 ? XtColors.accent(context)
                 : XtColors.textTertiary(context),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// A labelled settings text field. It commits on Enter and when the field loses
+/// focus, so one edit becomes one core write instead of one per keystroke; text
+/// pushed in from outside the field (settings load, a cleared password) becomes
+/// the new baseline and is never echoed back as a save.
+class _SettingsFieldRow extends StatefulWidget {
+  final String fieldKey;
+  final String label;
+  final String hint;
+  final TextEditingController controller;
+  final ValueChanged<String> onCommit;
+  final bool obscure;
+
+  const _SettingsFieldRow({
+    required this.fieldKey,
+    required this.label,
+    required this.hint,
+    required this.controller,
+    required this.onCommit,
+    this.obscure = false,
+  });
+
+  @override
+  State<_SettingsFieldRow> createState() => _SettingsFieldRowState();
+}
+
+class _SettingsFieldRowState extends State<_SettingsFieldRow> {
+  late final FocusNode _focus = FocusNode();
+
+  /// Text last seen from the core, set eagerly in [initState].
+  String _committed = '';
+
+  @override
+  void initState() {
+    super.initState();
+    _committed = widget.controller.text;
+    _focus.addListener(_onFocusChanged);
+    widget.controller.addListener(_onTextChanged);
+  }
+
+  @override
+  void dispose() {
+    widget.controller.removeListener(_onTextChanged);
+    _focus.dispose();
+    super.dispose();
+  }
+
+  void _onFocusChanged() {
+    if (!_focus.hasFocus) _commit();
+  }
+
+  void _onTextChanged() {
+    if (!_focus.hasFocus) _committed = widget.controller.text;
+  }
+
+  void _commit() {
+    final text = widget.controller.text;
+    if (text == _committed) return;
+    _committed = text;
+    widget.onCommit(text);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Padding(
+      padding: const EdgeInsets.only(top: 20),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(
+            AppLanguage.tr(context, widget.label),
+            style: theme.typography.medium.copyWith(
+              fontSize: 13,
+              color: XtColors.textPrimary(context),
+            ),
+          ),
+          const SizedBox(height: 6),
+          XtField(
+            key: ValueKey(widget.fieldKey),
+            controller: widget.controller,
+            focusNode: _focus,
+            placeholder: AppLanguage.tr(context, widget.hint),
+            obscure: widget.obscure,
+            onSubmitted: (_) => _commit(),
           ),
         ],
       ),

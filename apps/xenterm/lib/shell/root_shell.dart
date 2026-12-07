@@ -3,6 +3,8 @@
 /// bottom, keeping app-wide actions apart from navigation.
 library;
 
+import 'dart:isolate';
+
 import 'package:flutter/material.dart' as material;
 import 'package:shadcn_flutter/shadcn_flutter.dart';
 
@@ -19,6 +21,7 @@ import '../screens/keychain/keychain_screen.dart';
 import '../screens/logs/logs_screen.dart';
 import '../screens/settings/settings_screen.dart';
 import '../screens/terminal/terminal_screen.dart';
+import '../bridge/native_bridge.dart';
 import '../data/hosts.dart';
 import '../terminal/core_settings.dart';
 import '../terminal/terminal_command_bus.dart';
@@ -66,6 +69,44 @@ class _RootShellState extends State<RootShell> {
   final TerminalCommandBus _commands = TerminalCommandBus();
   final ValueNotifier<int> _newHostRequest = ValueNotifier<int>(0);
 
+  /// GitHub's latest release, when the startup check found a newer build.
+  Map<String, dynamic>? _updateReport;
+  bool _updateCheckStarted = false;
+  bool _updateDismissed = false;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.settings.addListener(_onSettingsLoaded);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _maybeCheckUpdates());
+  }
+
+  void _onSettingsLoaded() {
+    if (widget.settings.loaded) _maybeCheckUpdates();
+  }
+
+  /// Runs at most once per app session when update checks are enabled. The
+  /// network call lives in an isolate; no bridge (tests, unsupported hosts)
+  /// or a failed request simply leaves the banner hidden.
+  Future<void> _maybeCheckUpdates() async {
+    if (_updateCheckStarted || !mounted || !widget.settings.loaded) return;
+    if (!widget.settings.settings.updateCheckEnabled) return;
+    _updateCheckStarted = true;
+    try {
+      final report = await Isolate.run(() {
+        final bridge = NativeBridge.tryLoad();
+        return bridge?.checkForUpdate();
+      });
+      if (!mounted || report == null) return;
+      if (report['ok'] == true && report['available'] == true) {
+        setState(() => _updateReport = report);
+      }
+    } catch (_) {
+      // Update checks are best-effort; startup must never fail because GitHub
+      // is unreachable or rate-limited.
+    }
+  }
+
   void _openHost(Host host) {
     setState(() {
       if (!_openHosts.any((h) => h.id == host.id)) _openHosts.add(host);
@@ -90,10 +131,12 @@ class _RootShellState extends State<RootShell> {
 
   @override
   void dispose() {
+    widget.settings.removeListener(_onSettingsLoaded);
     _newHostRequest.dispose();
     _commands.dispose();
     super.dispose();
   }
+
 
   void _closeHost(String id) {
     setState(() {
@@ -139,7 +182,33 @@ class _RootShellState extends State<RootShell> {
               onToggleSidebar: () => setState(() => _railOpen = !_railOpen),
             ),
           ),
-          Expanded(
+          if (_updateReport != null && !_updateDismissed)
+            Container(
+              color: XtColors.sunken(context),
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+              child: Row(
+                children: [
+                  Icon(LucideIcons.download, size: 16, color: XtColors.accent(context)),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      '${AppLanguage.tr(context, 'A newer XenTerm build is available')}'
+                      ': ${_updateReport!['latest'] ?? ''} — '
+                      '${_updateReport!['url'] ?? ''}',
+                      style: Theme.of(context).typography.normal.copyWith(
+                        fontSize: 12,
+                        color: XtColors.textPrimary(context),
+                      ),
+                    ),
+                  ),
+                  XtActionButton(
+                    label: AppLanguage.tr(context, 'Dismiss'),
+                    onPressed: () => setState(() => _updateDismissed = true),
+                  ),
+                ],
+              ),
+            ),
+                    Expanded(
             child: Row(
               children: [
                 // Collapsible rail: fixed-width content clipped by an

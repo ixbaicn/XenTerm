@@ -54,8 +54,15 @@ crates/xenterm/
    `mouseTracking` 为真，界面把按下/拖动/释放/滚轮经 `xenterm_session_mouse` 交给核心；
    X10 / SGR / UTF-8 编码与 1000/1002/1003 模式过滤都在核心内完成（设置 → 终端可关闭转发）。
 4. 主机密钥、账号密码、MFA 等连接期提示通过快照回传，界面作答后调用
-   `xenterm_session_answer_prompt` 唤醒被暂停的认证流程。
+   `xenterm_session_answer_prompt` 唤醒被暂停的认证流程。远端执行 `rz` 时快照会给出
+   `kind="zmodem_files"` 的提示，界面选好本地文件后调用
+   `xenterm_session_answer_files` 把路径列表交回核心（空列表即取消）；`sz` 下载由核心
+   直接写入下载目录，进度通过终端状态栏显示。
 5. `xenterm_session_close(handle)` 结束会话并释放缓冲。
+6. 命令栏历史走 `xenterm_command_history_json` / `xenterm_command_history_push` /
+   `xenterm_command_history_clear`；WebDAV 手动同步走 `xenterm_webdav_sync`，更新检查走
+   `xenterm_check_update`。三者都在 Dart 的 `Isolate.run` 中调用（网络/磁盘慢操作），
+   结果以 JSON 返回。
 
 SFTP 是同一模式的第二条通道：`xenterm_sftp_start/version/snapshot/list/refresh/
 download/upload/mkdir/delete/toggle_tree/close/answer_prompt`，目录树与传输进度都在

@@ -85,6 +85,21 @@ class CoreSettingsController extends ChangeNotifier {
       mcpExecutionLogRetentionDays:
           (values['mcp_execution_log_retention_days'] as num?)?.toInt() ??
               current.mcpExecutionLogRetentionDays,
+      hideCmdBar: values['hide_cmd_bar'] as bool? ?? current.hideCmdBar,
+      updateCheckEnabled:
+          values['update_check_enabled'] as bool? ?? current.updateCheckEnabled,
+      webdavEnabled:
+          values['webdav_enabled'] as bool? ?? current.webdavEnabled,
+      webdavUrl: values['webdav_url'] as String? ?? current.webdavUrl,
+      webdavUsername:
+          values['webdav_username'] as String? ?? current.webdavUsername,
+      webdavRemotePath:
+          values['webdav_remote_path'] as String? ?? current.webdavRemotePath,
+      webdavAcceptInvalidCerts:
+          values['webdav_accept_invalid_certs'] as bool? ??
+              current.webdavAcceptInvalidCerts,
+      webdavHasPassword:
+          values['webdav_has_password'] as bool? ?? current.webdavHasPassword,
     );
   }
 }

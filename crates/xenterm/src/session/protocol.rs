@@ -138,6 +138,9 @@ pub enum SessionEvent {
         echo: bool,
         responder: MfaResponder,
     },
+    /// The remote ran `rz`, which wants to upload local files. The session is
+    /// blocked until the frontend answers with a file selection (or cancels).
+    ZmodemUploadPrompt { responder: ZmodemFilesResponder },
     /// Remote machine resource sample (from the monitor channel).
     /// Memory/swap are in KiB (as reported by /proc/meminfo).
     ResourceStats {
@@ -360,6 +363,35 @@ impl MfaResponder {
 impl std::fmt::Debug for MfaResponder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("MfaResponder")
+    }
+}
+
+/// Carries the frontend's local-file selection back to the blocked `rz`
+/// upload. `None` = the user cancelled. `Arc<Mutex<Option<…>>>` so the
+/// enclosing [`SessionEvent`] stays `Clone`.
+#[derive(Clone)]
+pub struct ZmodemFilesResponder(
+    Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<Option<Vec<std::path::PathBuf>>>>>>,
+);
+
+impl ZmodemFilesResponder {
+    pub fn new(tx: tokio::sync::oneshot::Sender<Option<Vec<std::path::PathBuf>>>) -> Self {
+        Self(Arc::new(std::sync::Mutex::new(Some(tx))))
+    }
+
+    /// Deliver the selected files (`None` = cancelled). Idempotent.
+    pub fn respond(&self, files: Option<Vec<std::path::PathBuf>>) {
+        if let Ok(mut guard) = self.0.lock() {
+            if let Some(tx) = guard.take() {
+                let _ = tx.send(files);
+            }
+        }
+    }
+}
+
+impl std::fmt::Debug for ZmodemFilesResponder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ZmodemFilesResponder")
     }
 }
 
