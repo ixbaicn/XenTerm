@@ -57,6 +57,8 @@ const Map<String, String> zhScreens = <String, String>{
   'This session produced no terminal output.': '该会话没有产生终端输出。',
   'Session closed: {reason}': '会话已关闭：{reason}',
   'Could not delete the log': '无法删除日志',
+  'Only the most recent output is shown; earlier lines were dropped.':
+      '仅显示最近输出，较早的行已被省略。',
 
   // Snippets screen.
   'New snippet': '新建片段',

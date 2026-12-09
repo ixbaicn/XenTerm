@@ -287,6 +287,34 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('a truncated transcript warns and builds only visible lines', (
+    tester,
+  ) async {
+    // 2000 lines is what a real transcript tail looks like; the viewer must
+    // virtualise it instead of laying out one giant Text.
+    final text = List.generate(2000, (i) => 'line $i').join('\n');
+    await _pumpAt(
+      tester,
+      LogsScreen(
+        loadLogs: () async => [_entry('big.jsonl')],
+        readLog: (file) async => SessionLogContent(
+          text: text,
+          meta: const {},
+          truncated: true,
+        ),
+      ),
+      const Size(1400, 900),
+    );
+    await tester.tap(find.byKey(const ValueKey('log-big.jsonl')));
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const ValueKey('log-truncated')), findsOneWidget);
+    // The list is lazy: the top line is built, the last one is far off screen.
+    expect(find.text('line 0'), findsOneWidget);
+    expect(find.text('line 1999'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('a failed delete keeps the transcript and reports the error', (
     tester,
   ) async {

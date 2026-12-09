@@ -356,25 +356,28 @@ class _LogsScreenState extends State<LogsScreen> {
         ),
       );
     }
-    return ListView(
+    // Lazily built: the list used to instantiate every transcript row on the
+    // first frame, however many sessions had been recorded.
+    return ListView.builder(
       padding: const EdgeInsets.symmetric(horizontal: 34, vertical: 4),
-      children: [
-        for (final entry in _logs)
-          // Each row repaints on its own hover; keep that out of the list's
-          // layer so mousing over one row never repaints the whole transcript
-          // list.
-          RepaintBoundary(
-            child: _LogRow(
-              key: ValueKey('log-${entry.file}'),
-              entry: entry,
-              selected: _open?.file == entry.file,
-              onTap: () => _openLog(entry),
-              onDelete: () => _delete(entry),
-              onRefresh: () => _reload(silent: true),
-              compact: narrow,
-            ),
+      itemCount: _logs.length,
+      itemBuilder: (context, index) {
+        final entry = _logs[index];
+        // Each row repaints on its own hover; keep that out of the list's
+        // layer so mousing over one row never repaints the whole transcript
+        // list.
+        return RepaintBoundary(
+          child: _LogRow(
+            key: ValueKey('log-${entry.file}'),
+            entry: entry,
+            selected: _open?.file == entry.file,
+            onTap: () => _openLog(entry),
+            onDelete: () => _delete(entry),
+            onRefresh: () => _reload(silent: true),
+            compact: narrow,
           ),
-      ],
+        );
+      },
     );
   }
 }
@@ -590,6 +593,10 @@ class _LogViewer extends StatelessWidget {
   final VoidCallback onClose;
   final bool narrow;
 
+  /// The transcript split once per build: the list builder must not re-split a
+  /// multi-megabyte string for every row it builds.
+  List<String> get _lines => content?.text.split('\n') ?? const <String>[];
+
   const _LogViewer({
     required this.entry,
     required this.content,
@@ -778,18 +785,53 @@ class _LogViewer extends StatelessWidget {
                           ),
                         ),
                       )
-                    : SingleChildScrollView(
-                        padding: const EdgeInsets.all(16),
-                        child: Text(
-                          content!.text,
-                          style: TextStyle(
-                            fontFamily: 'Consolas',
-                            fontFamilyFallback: const ['Menlo', 'Courier New'],
-                            fontSize: 12.5,
-                            height: 1.5,
-                            color: XtColors.textPrimary(context),
+                    : Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          if (content!.truncated)
+                            Container(
+                              key: const ValueKey('log-truncated'),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 16,
+                                vertical: 8,
+                              ),
+                              color: XtColors.sunken(context),
+                              child: Text(
+                                AppLanguage.tr(
+                                  context,
+                                  'Only the most recent output is shown; '
+                                  'earlier lines were dropped.',
+                                ),
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  color: XtColors.textTertiary(context),
+                                ),
+                              ),
+                            ),
+                          // A transcript is the one payload that can reach
+                          // megabytes: render it line by line so only the
+                          // visible rows are laid out, instead of one Text
+                          // holding the whole session.
+                          Expanded(
+                            child: ListView.builder(
+                              padding: const EdgeInsets.all(16),
+                              itemCount: _lines.length,
+                              itemBuilder: (context, index) => Text(
+                                _lines[index],
+                                style: TextStyle(
+                                  fontFamily: 'Consolas',
+                                  fontFamilyFallback: const [
+                                    'Menlo',
+                                    'Courier New',
+                                  ],
+                                  fontSize: 12.5,
+                                  height: 1.5,
+                                  color: XtColors.textPrimary(context),
+                                ),
+                              ),
+                            ),
                           ),
-                        ),
+                        ],
                       ),
               ),
             ),

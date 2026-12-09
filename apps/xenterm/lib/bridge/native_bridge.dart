@@ -1117,11 +1117,15 @@ class SessionLogContent {
   final int? endedMs;
   final String? closeReason;
 
+  /// Whether the core dropped older output to keep the payload bounded.
+  final bool truncated;
+
   const SessionLogContent({
     required this.text,
     required this.meta,
     this.endedMs,
     this.closeReason,
+    this.truncated = false,
   });
 }
 
@@ -1161,6 +1165,7 @@ Future<SessionLogContent> readSessionLogFromCore(String file) {
           const <String, dynamic>{},
       endedMs: (result['ended_ms'] as num?)?.toInt(),
       closeReason: result['close_reason'] as String?,
+      truncated: result['truncated'] == true,
     );
   });
 }
