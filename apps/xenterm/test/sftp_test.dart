@@ -868,6 +868,9 @@ class _DownloadFakeSession implements SftpSession {
   SftpSnapshot? snapshot() => current;
 
   @override
+  String? rawSnapshot() => null;
+
+  @override
   bool list(String path) {
     listed.add(path);
     return true;

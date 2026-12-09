@@ -154,17 +154,22 @@ class _HostCardState extends State<HostCard> {
                 ],
               ),
             ),
-            // The edit pencil is the per-card quick action, revealed on hover.
-            AnimatedOpacity(
-              duration: XtMotion.micro,
-              curve: XtMotion.easeOut,
-              opacity: _hovering ? 1 : 0,
-              child: XtIconButton(
-                key: ValueKey('edit-${host.id}'),
-                icon: LucideIcons.pencil,
-                onPressed: widget.onEdit,
-                size: 28,
-                iconSize: 13,
+            // The edit pencil is the per-card quick action, revealed on
+            // hover. While transparent it must not answer clicks: the card
+            // itself is the connect target underneath it.
+            IgnorePointer(
+              ignoring: !_hovering,
+              child: AnimatedOpacity(
+                duration: XtMotion.micro,
+                curve: XtMotion.easeOut,
+                opacity: _hovering ? 1 : 0,
+                child: XtIconButton(
+                  key: ValueKey('edit-${host.id}'),
+                  icon: LucideIcons.pencil,
+                  onPressed: widget.onEdit,
+                  size: 28,
+                  iconSize: 13,
+                ),
               ),
             ),
           ],

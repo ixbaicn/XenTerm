@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/services.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart';
 
@@ -21,7 +22,15 @@ enum TerminalSessionStatus { connecting, connected, disconnected }
 class TerminalToolsPanel extends StatelessWidget {
   final AppFonts fonts;
   final TerminalSessionStatus status;
+
+  /// Search text captured when the panel widget was built. The terminal view
+  /// caches the panel, so live updates come through [searchQuery]; this value
+  /// is the snapshot for callers that do not pass one (tests, standalone use).
   final String search;
+
+  /// Reactive search text for the hint line under the field. When present, only
+  /// that line rebuilds on a keystroke — the panel and its fields stay put.
+  final ValueListenable<String>? searchQuery;
   final FocusNode? searchFocus;
   final int matchCount;
 
@@ -40,6 +49,7 @@ class TerminalToolsPanel extends StatelessWidget {
     required this.fonts,
     required this.status,
     required this.search,
+    this.searchQuery,
     this.searchFocus,
     required this.matchCount,
     this.resourceState,
@@ -51,6 +61,20 @@ class TerminalToolsPanel extends StatelessWidget {
     this.snippets = const [],
     this.onRunSnippet,
   });
+
+  Widget _matchHint(BuildContext context, String query) {
+    return Text(
+      query.trim().isEmpty
+          // Shortcuts are not translated: they name literal keys.
+          ? 'Ctrl+Shift+F'
+          : matchCount == 1
+          ? AppLanguage.tr(context, '1 match in view')
+          : AppLanguage.tr(context, '{count} matches in view', {
+              'count': matchCount,
+            }),
+      style: TextStyle(fontSize: 11, color: XtColors.textTertiary(context)),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -92,20 +116,13 @@ class TerminalToolsPanel extends StatelessWidget {
               ),
             ),
             const SizedBox(height: 6),
-            Text(
-              search.trim().isEmpty
-                  // Shortcuts are not translated: they name literal keys.
-                  ? 'Ctrl+Shift+F'
-                  : matchCount == 1
-                  ? AppLanguage.tr(context, '1 match in view')
-                  : AppLanguage.tr(context, '{count} matches in view', {
-                      'count': matchCount,
-                    }),
-              style: TextStyle(
-                fontSize: 11,
-                color: XtColors.textTertiary(context),
-              ),
-            ),
+            if (searchQuery != null)
+              ValueListenableBuilder<String>(
+                valueListenable: searchQuery!,
+                builder: (context, query, _) => _matchHint(context, query),
+              )
+            else
+              _matchHint(context, search),
             const SizedBox(height: 18),
             _PanelLabel(AppLanguage.tr(context, 'SESSION')),
             const SizedBox(height: 8),

@@ -138,6 +138,9 @@ class _FakeSftpSession implements SftpSession {
   }
 
   @override
+  String? rawSnapshot() => null;
+
+  @override
   bool list(String path) => true;
 
   @override

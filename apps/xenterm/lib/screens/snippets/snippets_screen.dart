@@ -11,8 +11,10 @@ import '../../bridge/native_bridge.dart';
 import '../../l10n/app_language.dart';
 import '../../theme/app_field.dart';
 import '../../theme/app_theme.dart';
+import '../../widgets/debounced_query.dart';
 import '../../widgets/primitives.dart';
 import '../../widgets/toolbar.dart';
+import '../../widgets/xt_slide_panel.dart';
 
 typedef SnippetLoader = Future<List<QuickCommand>> Function();
 typedef SnippetSaver = Future<CoreWriteResult> Function({
@@ -47,7 +49,8 @@ class _SnippetsScreenState extends State<SnippetsScreen> {
   bool _loading = true;
   String? _error;
   String? _notice;
-  String _query = '';
+  /// Debounced filter query; only the results area listens to it.
+  final DebouncedQuery _query = DebouncedQuery();
   bool _searching = false;
   QuickCommand? _editing; // null with _drawerOpen => new snippet
   bool _drawerOpen = false;
@@ -68,6 +71,7 @@ class _SnippetsScreenState extends State<SnippetsScreen> {
 
   @override
   void dispose() {
+    _query.dispose();
     _search.dispose();
     super.dispose();
   }
@@ -97,8 +101,8 @@ class _SnippetsScreenState extends State<SnippetsScreen> {
     }
   }
 
-  List<QuickCommand> get _filtered {
-    final query = _query.trim().toLowerCase();
+  List<QuickCommand> _filteredFor(String raw) {
+    final query = raw.trim().toLowerCase();
     if (query.isEmpty) return _snippets;
     return _snippets
         .where(
@@ -203,7 +207,7 @@ class _SnippetsScreenState extends State<SnippetsScreen> {
                           _searching = !_searching;
                           if (!_searching) {
                             _search.clear();
-                            _query = '';
+                            _query.clear();
                           }
                         }),
                       ),
@@ -225,7 +229,7 @@ class _SnippetsScreenState extends State<SnippetsScreen> {
                   key: const ValueKey('snippet-search'),
                   controller: _search,
                   autofocus: true,
-                  onChanged: (value) => setState(() => _query = value),
+                  onChanged: _query.update,
                   placeholder: AppLanguage.tr(context, 'Search snippets'),
                 ),
               ),
@@ -268,14 +272,11 @@ class _SnippetsScreenState extends State<SnippetsScreen> {
                 ],
                 child: GestureDetector(
                   behavior: HitTestBehavior.opaque,
-                  child: SingleChildScrollView(
-                    padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-                    child: Center(
-                      child: ConstrainedBox(
-                        constraints: const BoxConstraints(maxWidth: 1120),
-                        child: _body(theme, narrow: narrow),
-                      ),
-                    ),
+                  // Only the results rebuild while typing; the header stays.
+                  child: ValueListenableBuilder<String>(
+                    valueListenable: _query,
+                    builder: (context, query, _) =>
+                        _body(theme, narrow: narrow, query: query),
                   ),
                 ),
               ),
@@ -293,23 +294,21 @@ class _SnippetsScreenState extends State<SnippetsScreen> {
         // Narrow windows show the editor as a full-page panel: a 340px drawer
         // beside a 260px list would leave neither pane usable.
         if (narrow) return editor;
+        // The editor is a fixed-width panel slid in by a composited
+        // transform: the old width animation relaid out the list on every
+        // frame of the slide.
         return Row(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             Expanded(child: list),
-            ClipRect(
-              child: AnimatedContainer(
-                duration: XtMotion.micro,
-                curve: XtMotion.easeOut,
-                width: _drawerOpen ? 340 : 0,
-                child: _drawerOpen
-                    ? OverflowBox(
-                        alignment: Alignment.centerRight,
-                        minWidth: 340,
-                        maxWidth: 340,
-                        child: editor,
-                      )
-                    : const SizedBox.shrink(),
+            XtSlidePanel(
+              open: _drawerOpen,
+              width: 340,
+              child: OverflowBox(
+                alignment: Alignment.centerRight,
+                minWidth: 340,
+                maxWidth: 340,
+                child: editor,
               ),
             ),
           ],
@@ -318,7 +317,11 @@ class _SnippetsScreenState extends State<SnippetsScreen> {
     );
   }
 
-  Widget _body(ThemeData theme, {required bool narrow}) {
+  Widget _body(
+    ThemeData theme, {
+    required bool narrow,
+    required String query,
+  }) {
     if (_loading) {
       return Padding(
         padding: const EdgeInsets.all(32),
@@ -350,7 +353,7 @@ class _SnippetsScreenState extends State<SnippetsScreen> {
         ),
       );
     }
-    final snippets = _filtered;
+    final snippets = _filteredFor(query);
     if (snippets.isEmpty) {
       return XtEmptyState(
         icon: LucideIcons.braces,
@@ -366,41 +369,50 @@ class _SnippetsScreenState extends State<SnippetsScreen> {
         ),
       );
     }
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final width = constraints.maxWidth.isFinite
-            ? constraints.maxWidth
-            : 760.0;
-        // One column below ~760px of content, two or three on wide desktop
-        // windows: the card count follows the available width instead of a
-        // hard-coded single column.
-        final columns = narrow ? 1 : (width / 380).floor().clamp(1, 3);
-        const gap = 8.0;
-        final cardWidth = columns == 1
-            ? width
-            : (width - gap * (columns - 1)) / columns;
-        return Wrap(
-          spacing: gap,
-          runSpacing: gap,
-          children: [
-            for (final snippet in snippets)
-              SizedBox(
-                width: cardWidth,
-                child: RepaintBoundary(
+    // A lazily built grid instead of a wrap: the old `Wrap` instantiated
+    // every card on the first frame, however many pages of snippets existed.
+    return Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 1120),
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final width = constraints.maxWidth.isFinite
+                ? constraints.maxWidth
+                : 760.0;
+            // One column below ~760px of content, two or three on wide
+            // desktop windows.
+            final columns = narrow ? 1 : (width / 380).floor().clamp(1, 3);
+            return GridView.builder(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+              gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                crossAxisCount: columns,
+                mainAxisSpacing: 8,
+                crossAxisSpacing: 8,
+                // The card is a fixed 76px row; the gap is the grid spacing.
+                mainAxisExtent: _snippetCardExtent,
+              ),
+              itemCount: snippets.length,
+              itemBuilder: (context, index) {
+                final snippet = snippets[index];
+                return RepaintBoundary(
                   child: _SnippetCard(
                     snippet: snippet,
                     compact: narrow,
                     onEdit: () => _openEdit(snippet),
                     onDelete: () => _delete(snippet),
                   ),
-                ),
-              ),
-          ],
-        );
-      },
+                );
+              },
+            );
+          },
+        ),
+      ),
     );
   }
 }
+
+/// Height of one snippet card; also the grid's fixed main-axis extent.
+const double _snippetCardExtent = 76;
 
 class _SnippetCard extends StatefulWidget {
   final QuickCommand snippet;

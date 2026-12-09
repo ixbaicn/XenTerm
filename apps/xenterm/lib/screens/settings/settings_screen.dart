@@ -185,12 +185,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
   String? _updateStatus;
   Map<String, dynamic>? _updateResult;
 
+  /// The core's canonical version string, resolved once.
+  ///
+  /// `coreVersionSync()` crosses the FFI bridge; calling it from `build` made
+  /// every Settings rebuild (tab switch, save spinner) pay for a native call.
+  String? _coreVersion;
+
   static const _defaultRemotePath = 'xenterm-connections.json';
 
   @override
   void initState() {
     super.initState();
     widget.settings.addListener(_changed);
+    _coreVersion = coreVersionSync();
     _syncWebdavFields();
     if (!widget.settings.loaded) widget.settings.load();
   }
@@ -606,7 +613,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   List<Widget> _aboutTab() {
     final theme = Theme.of(context);
-    final version = coreVersionSync();
+    final version = _coreVersion;
     const repo = 'https://github.com/ixbaicn/XenTerm';
     final links = <(String, String, IconData)>[
       ('Source code', repo, LucideIcons.github),

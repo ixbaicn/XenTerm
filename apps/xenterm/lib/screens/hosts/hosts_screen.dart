@@ -1405,63 +1405,146 @@ class _HostsScreenState extends State<HostsScreen> {
     ];
   }
 
+  /// Column count for the card grid at [available] width.
+  static int _gridColumnsFor(double available) {
+    const gap = 10.0;
+    // Keep cards wide enough to read when the window shrinks; a fixed column
+    // count squeezes them down to an unusable width instead.
+    const minCardWidth = 260.0;
+    if (!available.isFinite) return 3;
+    // Below 600px the grid is a single readable column even if two narrow
+    // cards would technically fit.
+    if (available < 600) return 1;
+    return ((available + gap) / (minCardWidth + gap)).floor().clamp(1, 6);
+  }
+
   Widget _groupedList(ThemeData theme) {
     final sections = _sections;
-    return ListView(
-      // Blank space between/after the sections falls through to the screen's
-      // blank-area context menu.
-      hitTestBehavior: HitTestBehavior.translucent,
-      padding: EdgeInsets.zero,
-      children: [
-        for (final section in sections) ...[
-          if (section.name == null)
-            _sectionTitle('Home')
-          else
-            _deletingGroup == section.name
-                ? _deleteGroupBar(section.name!, theme)
-                : _GroupHeader(
-                    key: ValueKey('group-header-${section.name}'),
-                    name: section.name!,
-                    count: section.hosts.length,
-                    collapsed: section.collapsed,
-                    theme: theme,
-                    menuItems: _groupMenuItems(section.name!),
-                    onToggle: () => _toggleGroup(
-                      HostGroup(
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final fullWidth = constraints.maxWidth;
+        return CustomScrollView(
+          // Blank space between/after the sections falls through to the
+          // screen's blank-area context menu.
+          hitTestBehavior: HitTestBehavior.translucent,
+          slivers: [
+            for (final section in sections) ...[
+              SliverToBoxAdapter(
+                child:
+                    section.name == null
+                    ? _sectionTitle('Home')
+                    : _deletingGroup == section.name
+                    ? _deleteGroupBar(section.name!, theme)
+                    : _GroupHeader(
+                        key: ValueKey('group-header-${section.name}'),
                         name: section.name!,
+                        count: section.hosts.length,
                         collapsed: section.collapsed,
-                      ),
-                    ),
-                    onRename: () => _openGroupEditor(rename: section.name),
-                    onDelete: () =>
-                        setState(() => _deletingGroup = section.name),
-                    onAdd: () => _newHostInGroup(section.name!),
-                  ),
-          if (section.name == null || !section.collapsed)
-            Padding(
-              padding: EdgeInsets.fromLTRB(
-                section.name == null ? 0 : 12,
-                0,
-                0,
-                section.name == null ? 0 : 14,
-              ),
-              child: section.hosts.isEmpty
-                  ? Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 8),
-                      child: Text(
-                        AppLanguage.tr(context, 'No hosts in this group yet.'),
-                        style: theme.typography.normal.copyWith(
-                          fontSize: 12,
-                          color: XtColors.textTertiary(context),
+                        theme: theme,
+                        menuItems: _groupMenuItems(section.name!),
+                        onToggle: () => _toggleGroup(
+                          HostGroup(
+                            name: section.name!,
+                            collapsed: section.collapsed,
+                          ),
                         ),
+                        onRename: () => _openGroupEditor(rename: section.name),
+                        onDelete: () =>
+                            setState(() => _deletingGroup = section.name),
+                        onAdd: () => _newHostInGroup(section.name!),
                       ),
-                    )
-                  : _layout == HostsLayout.cards
-                  ? _cardGrid(section.hosts, shrinkWrap: true)
-                  : _rowList(section.hosts, shrinkWrap: true),
-            ),
-        ],
-      ],
+              ),
+              if (section.name == null || !section.collapsed)
+                SliverPadding(
+                  padding: EdgeInsets.fromLTRB(
+                    section.name == null ? 0 : 12,
+                    0,
+                    0,
+                    section.name == null ? 0 : 14,
+                  ),
+                  // One sliver per group instead of a shrink-wrapped grid: the
+                  // old nested `GridView(shrinkWrap: true)` laid out its whole
+                  // group as soon as the header scrolled into view, and a
+                  // shrink-wrapped `ListView` measured every row the same way.
+                  sliver: section.hosts.isEmpty
+                      ? SliverToBoxAdapter(
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 8),
+                            child: Text(
+                              AppLanguage.tr(
+                                context,
+                                'No hosts in this group yet.',
+                              ),
+                              style: theme.typography.normal.copyWith(
+                                fontSize: 12,
+                                color: XtColors.textTertiary(context),
+                              ),
+                            ),
+                          ),
+                        )
+                      : _layout == HostsLayout.cards
+                      ? _hostGridSliver(
+                          section.hosts,
+                          _gridColumnsFor(
+                            section.name == null
+                                ? fullWidth
+                                : fullWidth - 12,
+                          ),
+                        )
+                      : _hostRowSliver(section.hosts),
+                ),
+            ],
+          ],
+        );
+      },
+    );
+  }
+
+  /// Lazily built card grid for one group.
+  SliverGrid _hostGridSliver(List<Host> hosts, int columns) {
+    const gap = 10.0;
+    return SliverGrid(
+      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+        crossAxisCount: columns,
+        mainAxisSpacing: gap,
+        crossAxisSpacing: gap,
+        mainAxisExtent: 60,
+      ),
+      delegate: SliverChildBuilderDelegate((context, index) {
+        final host = hosts[index];
+        return HostCard.grid(
+          key: ValueKey('host-card-${host.id}'),
+          host: host,
+          selected: _drawerOpen && _drawerHost?.id == host.id,
+          onTap: () => _onCardTap(host),
+          onEdit: () => _onEditHost(host),
+          menuItems: _hostMenuItems(host),
+        );
+      }, childCount: hosts.length),
+    );
+  }
+
+  /// Lazily built row list for one group.
+  ///
+  /// A row is a fixed 60px card plus an 8px gap, so a fixed extent keeps the
+  /// sliver from measuring children it never shows.
+  SliverFixedExtentList _hostRowSliver(List<Host> hosts) {
+    return SliverFixedExtentList(
+      itemExtent: _rowExtent,
+      delegate: SliverChildBuilderDelegate((context, index) {
+        final host = hosts[index];
+        return Padding(
+          padding: const EdgeInsets.only(bottom: 8),
+          child: HostCard.row(
+            key: ValueKey('host-row-${host.id}'),
+            host: host,
+            selected: _drawerOpen && _drawerHost?.id == host.id,
+            onTap: () => _onCardTap(host),
+            onEdit: () => _onEditHost(host),
+            menuItems: _hostMenuItems(host),
+          ),
+        );
+      }, childCount: hosts.length),
     );
   }
 
@@ -1537,10 +1620,6 @@ class _HostsScreenState extends State<HostsScreen> {
     );
   }
 
-  /// Applies the OS detected on the last connection without touching the
-  /// stored session.
-  Host _displayed(Host host) => host.copyWith(os: hostOsRegistry.of(host.id));
-
   /// The empty Home placeholder: the core returned no hosts to show.
   Widget get _emptyState => XtEmptyState(
     icon: LucideIcons.server,
@@ -1551,47 +1630,34 @@ class _HostsScreenState extends State<HostsScreen> {
     ),
   );
 
-  Widget _cardGrid(List<Host> hosts, {bool shrinkWrap = false}) {
+  /// Fixed height of one row in the row layout: the 60px card plus its gap.
+  static const double _rowExtent = 68;
+
+  Widget _cardGrid(List<Host> hosts) {
     return LayoutBuilder(
       builder: (context, constraints) {
-        const gap = 10.0;
-        // Keep cards wide enough to read when the window shrinks; a fixed
-        // column count squeezes them down to an unusable width instead. Below
-        // 600px the grid is a single readable column even if two narrow cards
-        // would technically fit.
-        const minCardWidth = 260.0;
-        final available = constraints.maxWidth;
-        final columns = available.isFinite
-            ? (available < 600
-                  ? 1
-                  : ((available + gap) / (minCardWidth + gap)).floor().clamp(
-                      1,
-                      6,
-                    ))
-            : 3;
+        final columns = _gridColumnsFor(constraints.maxWidth);
         return GridView.builder(
-          shrinkWrap: shrinkWrap,
-          physics: shrinkWrap ? const NeverScrollableScrollPhysics() : null,
           // Blank rows fall through to the screen's blank-area context menu;
           // cards themselves still consume the pointer with their own menu.
           hitTestBehavior: HitTestBehavior.translucent,
           padding: EdgeInsets.zero,
           gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
             crossAxisCount: columns,
-            mainAxisSpacing: gap,
-            crossAxisSpacing: gap,
+            mainAxisSpacing: 10,
+            crossAxisSpacing: 10,
             mainAxisExtent: 60,
           ),
           itemCount: hosts.length,
           itemBuilder: (context, index) {
-            final host = _displayed(hosts[index]);
+            final host = hosts[index];
             return HostCard.grid(
-              key: ValueKey('host-card-${hosts[index].id}'),
+              key: ValueKey('host-card-${host.id}'),
               host: host,
               selected: _drawerOpen && _drawerHost?.id == host.id,
-              onTap: () => _onCardTap(hosts[index]),
-              onEdit: () => _onEditHost(hosts[index]),
-              menuItems: _hostMenuItems(hosts[index]),
+              onTap: () => _onCardTap(host),
+              onEdit: () => _onEditHost(host),
+              menuItems: _hostMenuItems(host),
             );
           },
         );
@@ -1599,24 +1665,25 @@ class _HostsScreenState extends State<HostsScreen> {
     );
   }
 
-  Widget _rowList(List<Host> hosts, {bool shrinkWrap = false}) {
+  Widget _rowList(List<Host> hosts) {
     return ListView.builder(
-      shrinkWrap: shrinkWrap,
-      physics: shrinkWrap ? const NeverScrollableScrollPhysics() : null,
+      // Fixed extent: the sliver can extrapolate scroll offsets instead of
+      // laying out an extra row to learn its height.
+      itemExtent: _rowExtent,
       hitTestBehavior: HitTestBehavior.translucent,
       padding: EdgeInsets.zero,
       itemCount: hosts.length,
       itemBuilder: (context, index) {
-        final host = _displayed(hosts[index]);
+        final host = hosts[index];
         return Padding(
           padding: const EdgeInsets.only(bottom: 8),
           child: HostCard.row(
-            key: ValueKey('host-row-${hosts[index].id}'),
+            key: ValueKey('host-row-${host.id}'),
             host: host,
             selected: _drawerOpen && _drawerHost?.id == host.id,
-            onTap: () => _onCardTap(hosts[index]),
-            onEdit: () => _onEditHost(hosts[index]),
-            menuItems: _hostMenuItems(hosts[index]),
+            onTap: () => _onCardTap(host),
+            onEdit: () => _onEditHost(host),
+            menuItems: _hostMenuItems(host),
           ),
         );
       },
@@ -1723,35 +1790,40 @@ class _GroupHeaderState extends State<_GroupHeader> {
                 ),
               ),
               const Spacer(),
-              AnimatedOpacity(
-                opacity: _hovering ? 1 : 0,
-                duration: XtMotion.micro,
-                child: Row(
-                  children: [
-                    XtIconButton(
-                      key: ValueKey('group-add-${widget.name}'),
-                      icon: LucideIcons.plus,
-                      tooltip: AppLanguage.tr(context, 'New host in {group}', {
-                        'group': widget.name,
-                      }),
-                      onPressed: widget.onAdd,
-                      size: 28,
-                    ),
-                    XtIconButton(
-                      key: ValueKey('group-rename-${widget.name}'),
-                      icon: LucideIcons.pencil,
-                      tooltip: AppLanguage.tr(context, 'Rename group'),
-                      onPressed: widget.onRename,
-                      size: 28,
-                    ),
-                    XtIconButton(
-                      key: ValueKey('group-delete-${widget.name}'),
-                      icon: LucideIcons.trash2,
-                      tooltip: AppLanguage.tr(context, 'Delete group'),
-                      onPressed: widget.onDelete,
-                      size: 28,
-                    ),
-                  ],
+              IgnorePointer(
+                ignoring: !_hovering,
+                child: AnimatedOpacity(
+                  opacity: _hovering ? 1 : 0,
+                  duration: XtMotion.micro,
+                  child: Row(
+                    children: [
+                      XtIconButton(
+                        key: ValueKey('group-add-${widget.name}'),
+                        icon: LucideIcons.plus,
+                        tooltip: AppLanguage.tr(
+                          context,
+                          'New host in {group}',
+                          {'group': widget.name},
+                        ),
+                        onPressed: widget.onAdd,
+                        size: 28,
+                      ),
+                      XtIconButton(
+                        key: ValueKey('group-rename-${widget.name}'),
+                        icon: LucideIcons.pencil,
+                        tooltip: AppLanguage.tr(context, 'Rename group'),
+                        onPressed: widget.onRename,
+                        size: 28,
+                      ),
+                      XtIconButton(
+                        key: ValueKey('group-delete-${widget.name}'),
+                        icon: LucideIcons.trash2,
+                        tooltip: AppLanguage.tr(context, 'Delete group'),
+                        onPressed: widget.onDelete,
+                        size: 28,
+                      ),
+                    ],
+                  ),
                 ),
               ),
             ],
@@ -1791,13 +1863,14 @@ class _DetailsOverlayState extends State<_DetailsOverlay>
     duration: XtMotion.micro,
   )..forward();
 
-  late final Animation<double> _progress = CurvedAnimation(
+  late final CurvedAnimation _progress = CurvedAnimation(
     parent: _controller,
     curve: XtMotion.easeOut,
   );
 
   @override
   void dispose() {
+    _progress.dispose();
     _controller.dispose();
     super.dispose();
   }
@@ -1901,7 +1974,7 @@ class _DetailsSplitState extends State<_DetailsSplit>
     reverseDuration: XtMotion.micro,
     value: widget.open ? 1 : 0,
   );
-  late final Animation<double> _slide = CurvedAnimation(
+  late final CurvedAnimation _slide = CurvedAnimation(
     parent: _controller,
     curve: XtMotion.easeOut,
   );
@@ -1924,6 +1997,7 @@ class _DetailsSplitState extends State<_DetailsSplit>
 
   @override
   void dispose() {
+    _slide.dispose();
     _controller.dispose();
     super.dispose();
   }

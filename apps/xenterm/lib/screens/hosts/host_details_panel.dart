@@ -1,4 +1,4 @@
-﻿/// The host details drawer:
+/// The host details drawer:
 ///
 /// - a split pane beside the host grid: 340px by default, 300-560px when the
 ///   divider is dragged, slid in with a 200ms composited transform;
@@ -100,6 +100,19 @@ class _HostDetailsPanelState extends State<HostDetailsPanel> {
   final TextEditingController _password = TextEditingController();
   final TextEditingController _keyContent = TextEditingController();
 
+  /// Whether the private-key box is empty (or whitespace only).
+  ///
+  /// The Clear button and the "a key is stored" hint depend on this, not on
+  /// the text itself: mirroring it into state lets a paste of a multi-KB key
+  /// rebuild the panel once (empty → filled) instead of once per character.
+  bool _keyContentEmpty = true;
+
+  void _onKeyContentChanged() {
+    final empty = _keyContent.text.trim().isEmpty;
+    if (empty == _keyContentEmpty) return;
+    if (mounted) setState(() => _keyContentEmpty = empty);
+  }
+
   /// 'password' | 'key' — drives which credential fields render.
   late String _auth = widget.host.hasKey ? 'key' : 'password';
   bool _clearKey = false;
@@ -109,6 +122,13 @@ class _HostDetailsPanelState extends State<HostDetailsPanel> {
   late List<SessionTriggerRule> _triggers = List.of(widget.host.triggers);
   bool _saving = false;
   String? _saveError;
+
+  @override
+  void initState() {
+    super.initState();
+    _keyContentEmpty = _keyContent.text.trim().isEmpty;
+    _keyContent.addListener(_onKeyContentChanged);
+  }
 
   @override
   void didUpdateWidget(HostDetailsPanel oldWidget) {
@@ -130,7 +150,10 @@ class _HostDetailsPanelState extends State<HostDetailsPanel> {
       // auth choice: that would save one host's password onto another (and
       // could clear its stored key). Same-host rebuilds keep these inputs.
       _password.clear();
+      _keyContent.removeListener(_onKeyContentChanged);
       _keyContent.clear();
+      _keyContentEmpty = true;
+      _keyContent.addListener(_onKeyContentChanged);
       _auth = widget.host.hasKey ? 'key' : 'password';
       _clearKey = false;
       _saving = false;
@@ -145,6 +168,7 @@ class _HostDetailsPanelState extends State<HostDetailsPanel> {
     _port.dispose();
     _username.dispose();
     _password.dispose();
+    _keyContent.removeListener(_onKeyContentChanged);
     _keyContent.dispose();
     super.dispose();
   }
@@ -463,7 +487,7 @@ class _HostDetailsPanelState extends State<HostDetailsPanel> {
                                   ),
                                 ),
                                 if (widget.host.hasKey &&
-                                    _keyContent.text.trim().isEmpty &&
+                                    _keyContentEmpty &&
                                     !_clearKey) ...[
                                   const SizedBox(width: 8),
                                   XtActionButton(
@@ -495,7 +519,7 @@ class _HostDetailsPanelState extends State<HostDetailsPanel> {
                                 ),
                               )
                             else if (widget.host.hasKey &&
-                                _keyContent.text.trim().isEmpty)
+                                _keyContentEmpty)
                               Padding(
                                 padding: const EdgeInsets.only(bottom: 8),
                                 child: Text(
@@ -521,7 +545,6 @@ class _HostDetailsPanelState extends State<HostDetailsPanel> {
                                 context,
                                 '…or paste the private key content here',
                               ),
-                              onChanged: (_) => setState(() {}),
                             ),
                           ],
                           ],

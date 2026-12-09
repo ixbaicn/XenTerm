@@ -156,6 +156,14 @@ class _NativeTerminalSession implements TerminalSession {
   @override
   int get gridVersion => _bridge.sessionGridVersion(_handle);
 
+  /// Decoded on the UI isolate on purpose.
+  ///
+  /// The payload is the VISIBLE grid only (the core serialises
+  /// `snapshot_rows_json`, not the scrollback) and #143 established that typed
+  /// echo has to appear in the same vsync, which an isolate round-trip cannot
+  /// guarantee. Off-thread decoding would be a latency regression here; the
+  /// SFTP snapshot — potentially megabytes of directory listing — is the one
+  /// that offloads (see sftp_view.dart).
   @override
   Map<String, dynamic>? snapshot() {
     final raw = _bridge.sessionSnapshot(_handle);
@@ -318,7 +326,14 @@ class _TerminalViewState extends State<TerminalView>
   int _lastVersion = 0;
   int _lastGridVersion = 0;
   DateTime _lastPanelPublish = DateTime.fromMillisecondsSinceEpoch(0);
+
+  /// Raw search text, read when the throttled panel snapshot is derived.
   String _search = '';
+
+  /// Published search text for the terminal canvas highlight and the tools
+  /// panel hint. Only those two widgets subscribe, so typing no longer
+  /// rebuilds the pane, its LayoutBuilder and the whole tools panel.
+  final ValueNotifier<String> _searchQuery = ValueNotifier<String>('');
   List<QuickCommand> _snippets = const [];
   int _lastCommand = 0;
 
@@ -328,7 +343,6 @@ class _TerminalViewState extends State<TerminalView>
   Widget? _panel;
   TerminalPanelData? _panelData;
   TerminalSessionStatus? _panelStatus;
-  String? _panelSearch;
   List<QuickCommand>? _panelSnippets;
   AppFonts? _panelFonts;
 
@@ -601,7 +615,10 @@ class _TerminalViewState extends State<TerminalView>
   }
 
   void _onSearch(String value) {
-    setState(() => _search = value);
+    _search = value;
+    _searchQuery.value = value;
+    // Refresh the derived match count now; the hint text itself listens to
+    // [_searchQuery], so this stays a throttled publish.
     _publishPanel(force: true);
   }
 
@@ -686,9 +703,11 @@ class _TerminalViewState extends State<TerminalView>
     windowActivity.idle.removeListener(_onWindowActivity);
     _stopPump();
     _pump?.dispose();
+    _resizeTimer?.cancel();
     _session?.close();
     _frame.dispose();
     _tools.dispose();
+    _searchQuery.dispose();
     _focus.dispose();
     _searchFocus.dispose();
     super.dispose();
@@ -724,14 +743,33 @@ class _TerminalViewState extends State<TerminalView>
   /// the pane is laid out on every animation frame — reflowing rio-vt and
   /// sending an SSH window-change for each of those frames competes with the
   /// animation itself. Both defer to the next safe moment instead.
+  /// How long layout requests are folded together before reaching the PTY.
+  static const Duration _resizeCoalesce = Duration(milliseconds: 90);
+  Timer? _resizeTimer;
+
   void _resize(int cols, int rows) {
     if (cols <= 0 || rows <= 0) return;
     _pendingCols = cols;
     _pendingRows = rows;
-    _applyPendingResize();
+    // A hidden tab or a native window transition applies its grid when it
+    // becomes safe again (see [_applyPendingResize]).
+    if (!widget.active || !windowActivity.isIdle) return;
+    if (_cols == 0 || _rows == 0) {
+      // First layout or a fresh session: apply at once so the PTY does not
+      // linger on its provisional 80x24.
+      _applyPendingResize();
+      return;
+    }
+    // Layout runs on every frame of the nav-rail width animation, of a
+    // splitter drag and of a live resize. One PTY window-change per burst is
+    // enough — the core reflows the whole screen on each one.
+    _resizeTimer?.cancel();
+    _resizeTimer = Timer(_resizeCoalesce, _applyPendingResize);
   }
 
   void _applyPendingResize() {
+    _resizeTimer?.cancel();
+    _resizeTimer = null;
     if (!widget.active || !windowActivity.isIdle) return;
     if (_pendingCols <= 0 || _pendingRows <= 0) return;
     if (_pendingCols == _cols && _pendingRows == _rows) return;
@@ -1017,7 +1055,6 @@ class _TerminalViewState extends State<TerminalView>
     if (cached != null &&
         identical(data, _panelData) &&
         _panelStatus == _status &&
-        _panelSearch == _search &&
         identical(_panelSnippets, _snippets) &&
         identical(_panelFonts, widget.fonts) &&
         _panelTerminalSize == widget.fonts.terminalSize) {
@@ -1025,7 +1062,6 @@ class _TerminalViewState extends State<TerminalView>
     }
     _panelData = data;
     _panelStatus = _status;
-    _panelSearch = _search;
     _panelSnippets = _snippets;
     _panelFonts = widget.fonts;
     _panelTerminalSize = widget.fonts.terminalSize;
@@ -1033,6 +1069,7 @@ class _TerminalViewState extends State<TerminalView>
       fonts: widget.fonts,
       status: _status,
       search: _search,
+      searchQuery: _searchQuery,
       searchFocus: _searchFocus,
       matchCount: data.matchCount,
       resourceState: data.resourceState,
@@ -1175,7 +1212,7 @@ class _TerminalViewState extends State<TerminalView>
                         onTap: _focus.requestFocus,
                         child: _TerminalCanvas(
                           frame: _frame,
-                          search: _search,
+                          search: _searchQuery,
                           starting: _starting,
                           error: _error,
                           bold: core.bold,
@@ -1283,7 +1320,7 @@ class _TerminalViewState extends State<TerminalView>
 /// outside) the pointer listener; see `_promptOverlay`.
 class _TerminalCanvas extends StatefulWidget {
   final ValueListenable<Map<String, dynamic>?> frame;
-  final String search;
+  final ValueListenable<String> search;
   final bool starting;
   final String? error;
   final bool bold;
@@ -1364,19 +1401,25 @@ class _TerminalCanvasState extends State<_TerminalCanvas> {
                 // clip is cheap (no save layer).
                 child: RepaintBoundary(
                   child: ClipRect(
-                    child: CustomPaint(
-                      key: const ValueKey('terminal-canvas'),
-                      painter: TerminalPainter(
-                        screen: screen,
-                        search: widget.search,
-                        bold: widget.bold,
-                        cursorStyle: widget.cursorStyle,
-                        fontFamily: widget.fontFamily,
-                        fontSize: widget.fontSize,
-                        cellWidth: widget.cellWidth,
-                        lineHeight: widget.lineHeight,
-                        textCache: _textCache,
-                        pictureCache: _pictureCache,
+                    // Only the highlight depends on the query; subscribing
+                    // here keeps a keystroke from rebuilding the pane around
+                    // this painter.
+                    child: ValueListenableBuilder<String>(
+                      valueListenable: widget.search,
+                      builder: (context, query, _) => CustomPaint(
+                        key: const ValueKey('terminal-canvas'),
+                        painter: TerminalPainter(
+                          screen: screen,
+                          search: query,
+                          bold: widget.bold,
+                          cursorStyle: widget.cursorStyle,
+                          fontFamily: widget.fontFamily,
+                          fontSize: widget.fontSize,
+                          cellWidth: widget.cellWidth,
+                          lineHeight: widget.lineHeight,
+                          textCache: _textCache,
+                          pictureCache: _pictureCache,
+                        ),
                       ),
                     ),
                   ),

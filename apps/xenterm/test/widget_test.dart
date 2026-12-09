@@ -1,4 +1,4 @@
-import 'package:flutter/gestures.dart' show kSecondaryButton;
+import 'package:flutter/gestures.dart' show PointerDeviceKind, kSecondaryButton;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart'
@@ -90,7 +90,7 @@ void main() {
       );
       await tester.pumpAndSettle();
       // The hover pencil opens the details split (edit path).
-      await tester.tap(find.byKey(const ValueKey('edit-gw2')));
+      await _hoverTap(tester, find.byKey(const ValueKey('edit-gw2')));
       await tester.pumpAndSettle();
       expect(find.text('Host Details'), findsOneWidget);
       // The split keeps the cards visible beside the panel; a card click is the
@@ -268,4 +268,24 @@ void main() {
       greaterThan(0),
     );
   });
+}
+
+/// Hover-only actions (edit pencils, group buttons) are wrapped in
+/// `IgnorePointer` while transparent so a click meant for the row underneath
+/// cannot hit them. A test that wants to use one must hover first, exactly like
+/// a real pointer.
+Future<void> _hoverTap(WidgetTester tester, Finder finder) async {
+  final gesture = await tester.createGesture(kind: PointerDeviceKind.mouse);
+  await gesture.addPointer(location: Offset.zero);
+  try {
+    await gesture.moveTo(tester.getCenter(finder));
+    await tester.pumpAndSettle();
+    await tester.tap(finder);
+    await tester.pumpAndSettle();
+  } finally {
+    // Detach immediately: a second hover in the same test must add a fresh
+    // pointer, and the mouse tracker asserts that the last event for the
+    // device was a removal.
+    await gesture.removePointer();
+  }
 }
