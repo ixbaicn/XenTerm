@@ -3,6 +3,8 @@
 /// bottom, keeping app-wide actions apart from navigation.
 library;
 
+import 'dart:isolate';
+
 import 'package:flutter/material.dart' as material;
 import 'package:shadcn_flutter/shadcn_flutter.dart';
 
@@ -19,6 +21,7 @@ import '../screens/keychain/keychain_screen.dart';
 import '../screens/logs/logs_screen.dart';
 import '../screens/settings/settings_screen.dart';
 import '../screens/terminal/terminal_screen.dart';
+import '../bridge/native_bridge.dart';
 import '../data/hosts.dart';
 import '../terminal/core_settings.dart';
 import '../terminal/terminal_command_bus.dart';
@@ -44,6 +47,10 @@ class RootShell extends StatefulWidget {
   final CoreSettingsController settings;
   final Future<List<Host>> Function()? hostsLoader;
 
+  /// Test/alternate hook for the startup update check. The default runs the
+  /// real bridge call on a background isolate.
+  final Future<Map<String, dynamic>?> Function()? checkForUpdate;
+
   const RootShell({
     super.key,
     required this.lightTheme,
@@ -51,6 +58,7 @@ class RootShell extends StatefulWidget {
     required this.fonts,
     required this.settings,
     this.hostsLoader,
+    this.checkForUpdate,
   });
 
   @override
@@ -62,17 +70,73 @@ class _RootShellState extends State<RootShell> {
   final List<Host> _openHosts = <Host>[];
   String? _activeHostId;
   bool _terminalSftp = false;
-  bool _railOpen = true;
+
+  /// Rail visibility: null = follow the window width (collapsed below the
+  /// medium breakpoint), true/false = the user's explicit choice for this
+  /// session. Nothing is persisted.
+  bool? _railUserChoice;
   final TerminalCommandBus _commands = TerminalCommandBus();
   final ValueNotifier<int> _newHostRequest = ValueNotifier<int>(0);
+
+  /// GitHub's latest release, when the startup check found a newer build.
+  Map<String, dynamic>? _updateReport;
+  bool _updateCheckStarted = false;
+  bool _updateDismissed = false;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.settings.addListener(_onSettingsLoaded);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _maybeCheckUpdates());
+  }
+
+  void _onSettingsLoaded() {
+    if (widget.settings.loaded) _maybeCheckUpdates();
+  }
+
+  /// Runs at most once per app session when update checks are enabled. The
+  /// network call lives in an isolate; no bridge (tests, unsupported hosts)
+  /// or a failed request simply leaves the banner hidden.
+  Future<void> _maybeCheckUpdates() async {
+    if (_updateCheckStarted || !mounted || !widget.settings.loaded) return;
+    if (!widget.settings.settings.updateCheckEnabled) return;
+    _updateCheckStarted = true;
+    try {
+      final report = await (widget.checkForUpdate ?? _checkForUpdateFromCore)();
+      if (!mounted || report == null) return;
+      if (report['ok'] == true && report['available'] == true) {
+        setState(() => _updateReport = report);
+      }
+    } catch (_) {
+      // Update checks are best-effort; startup must never fail because GitHub
+      // is unreachable or rate-limited.
+    }
+  }
+
+  /// Runs the blocking update check off the UI thread.
+  static Future<Map<String, dynamic>?> _checkForUpdateFromCore() {
+    return Isolate.run(() {
+      final bridge = NativeBridge.tryLoad();
+      return bridge?.checkForUpdate();
+    });
+  }
 
   void _openHost(Host host) {
     setState(() {
       if (!_openHosts.any((h) => h.id == host.id)) _openHosts.add(host);
       _activeHostId = host.id;
       // The terminal gets the full width; the hamburger brings the rail back.
-      _railOpen = false;
+      _railUserChoice = false;
     });
+  }
+
+  bool _railOpen(BuildContext context) =>
+      _railUserChoice ??
+      MediaQuery.sizeOf(context).width >= XtBreakpoints.medium;
+
+  void _toggleRail(BuildContext context) {
+    final open = _railOpen(context);
+    setState(() => _railUserChoice = !open);
   }
 
   /// The title bar's + opens a fresh editor on the Hosts screen.
@@ -90,6 +154,7 @@ class _RootShellState extends State<RootShell> {
 
   @override
   void dispose() {
+    widget.settings.removeListener(_onSettingsLoaded);
     _newHostRequest.dispose();
     _commands.dispose();
     super.dispose();
@@ -101,8 +166,11 @@ class _RootShellState extends State<RootShell> {
       if (_activeHostId == id) {
         _activeHostId = null;
         _terminalSftp = false;
-        if (_openHosts.isEmpty) _railOpen = true;
       }
+      // Restore the automatic rail state whenever the workspace becomes empty.
+      // A batch close (Close all) can clear the active tab first, so the last
+      // close must not depend on it still matching [id].
+      if (_openHosts.isEmpty) _railUserChoice = null;
     });
   }
 
@@ -117,6 +185,7 @@ class _RootShellState extends State<RootShell> {
 
   @override
   Widget build(BuildContext context) {
+    final railOpen = _railOpen(context);
     return Scaffold(
       backgroundColor: XtColors.page(context),
       child: Column(
@@ -135,10 +204,43 @@ class _RootShellState extends State<RootShell> {
               onCloseHost: _closeHost,
               onNewTab: _requestNewHost,
               showSftp: _terminalSftp,
-              onToggleSftp: () => setState(() => _terminalSftp = !_terminalSftp),
-              onToggleSidebar: () => setState(() => _railOpen = !_railOpen),
+              onToggleSftp: () =>
+                  setState(() => _terminalSftp = !_terminalSftp),
+              onToggleSidebar: () => _toggleRail(context),
             ),
           ),
+          if (_updateReport != null && !_updateDismissed)
+            Container(
+              color: XtColors.sunken(context),
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+              child: Row(
+                children: [
+                  Icon(
+                    LucideIcons.download,
+                    size: 16,
+                    color: XtColors.accent(context),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    // Selectable so the release URL can be copied out of the
+                    // banner; the app ships without a URL launcher.
+                    child: SelectableText(
+                      '${AppLanguage.tr(context, 'A newer XenTerm build is available')}'
+                      ': ${_updateReport!['latest'] ?? ''} — '
+                      '${_updateReport!['url'] ?? ''}',
+                      style: Theme.of(context).typography.normal.copyWith(
+                        fontSize: 12,
+                        color: XtColors.textPrimary(context),
+                      ),
+                    ),
+                  ),
+                  XtActionButton(
+                    label: AppLanguage.tr(context, 'Dismiss'),
+                    onPressed: () => setState(() => _updateDismissed = true),
+                  ),
+                ],
+              ),
+            ),
           Expanded(
             child: Row(
               children: [
@@ -149,9 +251,10 @@ class _RootShellState extends State<RootShell> {
                 RepaintBoundary(
                   child: ClipRect(
                     child: AnimatedContainer(
+                      key: const ValueKey('nav-rail'),
                       duration: XtMotion.micro,
                       curve: XtMotion.easeOut,
-                      width: _railOpen ? XtMetrics.navRailWidth : 0,
+                      width: railOpen ? XtMetrics.navRailWidth : 0,
                       child: OverflowBox(
                         alignment: Alignment.centerLeft,
                         minWidth: XtMetrics.navRailWidth,

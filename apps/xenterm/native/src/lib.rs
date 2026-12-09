@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use xenterm::frontend::TerminalSession;
+use xenterm::terminal::MouseEventKind;
 
 /// The core, initialized exactly once per process (the bridge outlives
 /// individual screens; ConfigStore::load is cheap after the first). The
@@ -700,6 +701,13 @@ pub extern "C" fn xenterm_session_version(handle: u64) -> u64 {
     session(handle).map(|s| s.version()).unwrap_or(0)
 }
 
+/// Cheap screen-change counter: advances on PTY output and resize only, so a
+/// frontend can tell interactive output from metadata-only version bumps.
+#[no_mangle]
+pub extern "C" fn xenterm_session_grid_version(handle: u64) -> u64 {
+    session(handle).map(|s| s.grid_version()).unwrap_or(0)
+}
+
 /// Compact JSON screen snapshot (rows/runs/cursor/modes/prompt), or null when
 /// the handle is unknown.
 #[no_mangle]
@@ -721,6 +729,87 @@ pub extern "C" fn xenterm_session_input(handle: u64, bytes: *const u8, len: usiz
         Some(session) => {
             session.send_input(slice);
             1
+        }
+        None => 0,
+    }
+}
+
+/// Forwards one pointer gesture to the session's remote application.
+///
+/// `json` is `{"kind":"press|release|move|wheelUp|wheelDown","button":0..2
+/// (or -1 for bare motion),"col":<grid column>,"row":<grid row>}`. The core
+/// owns the xterm encoding and the per-mode filtering; returns 1 when bytes
+/// were sent and 0 when the application is not tracking the mouse.
+#[no_mangle]
+pub extern "C" fn xenterm_session_mouse(handle: u64, json: *const c_char) -> i32 {
+    let raw = unsafe { take_c(json) };
+    let value: serde_json::Value = match serde_json::from_str(&raw) {
+        Ok(value) => value,
+        Err(_) => return 0,
+    };
+    let kind = match value.get("kind").and_then(|v| v.as_str()) {
+        Some("press") => MouseEventKind::Press,
+        Some("release") => MouseEventKind::Release,
+        Some("move") => MouseEventKind::Move,
+        Some("wheelUp") => MouseEventKind::WheelUp,
+        Some("wheelDown") => MouseEventKind::WheelDown,
+        _ => return 0,
+    };
+    let button = value
+        .get("button")
+        .and_then(|v| v.as_i64())
+        .and_then(|v| i32::try_from(v).ok())
+        .unwrap_or(-1);
+    let col = value
+        .get("col")
+        .and_then(|v| v.as_i64())
+        .and_then(|v| i32::try_from(v).ok())
+        .unwrap_or(0);
+    let row = value
+        .get("row")
+        .and_then(|v| v.as_i64())
+        .and_then(|v| i32::try_from(v).ok())
+        .unwrap_or(0);
+    match session(handle) {
+        Some(session) => {
+            if session.send_mouse(kind, button, col, row) {
+                1
+            } else {
+                0
+            }
+        }
+        None => 0,
+    }
+}
+
+/// Scrolls the terminal viewport, e.g. from the wheel or Shift+PageUp.
+///
+/// `json` is `{"lines": <i32>}`: positive scrolls back into the scrollback,
+/// negative returns toward the live prompt. The core clamps to the available
+/// history, does nothing on the alternate screen, and returns 1 when the
+/// visible grid moved (0 for an unknown handle, malformed JSON, or no move).
+#[no_mangle]
+pub extern "C" fn xenterm_session_scroll(handle: u64, json: *const c_char) -> i32 {
+    let raw = unsafe { take_c(json) };
+    let value: serde_json::Value = match serde_json::from_str(&raw) {
+        Ok(value) => value,
+        Err(_) => return 0,
+    };
+    let lines = match value
+        .get("lines")
+        .and_then(|v| v.as_i64())
+        .and_then(|v| i32::try_from(v).ok())
+    {
+        Some(lines) => lines,
+        None => return 0,
+    };
+    match session(handle) {
+        Some(session) => {
+            if session.scroll_lines(lines) {
+                1
+            } else {
+                0
+            }
         }
         None => 0,
     }
@@ -774,6 +863,51 @@ pub extern "C" fn xenterm_session_answer_prompt(
     match session(handle) {
         Some(session) => {
             session.answer_prompt(prompt_id, accept != 0, user, pass, text);
+            1
+        }
+        None => 0,
+    }
+}
+
+/// Answers a pending `rz` upload prompt with the local files the user picked.
+///
+/// `json` is a JSON array of absolute paths (`[]` cancels). Returns 1 when the
+/// prompt was consumed, 0 when it no longer exists.
+#[no_mangle]
+pub extern "C" fn xenterm_session_answer_files(
+    handle: u64,
+    prompt_id: u64,
+    json: *const c_char,
+) -> i32 {
+    let raw = unsafe { take_c(json) };
+    let files: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
+    let files = if files.is_empty() { None } else { Some(files) };
+    match session(handle) {
+        Some(session) => {
+            if session.answer_transfer_files(prompt_id, files) {
+                1
+            } else {
+                0
+            }
+        }
+        None => 0,
+    }
+}
+
+/// Pastes clipboard text into the session, honouring bracketed-paste mode.
+/// `json` is `{"text": "..."}`; empty text is a no-op that still returns 1.
+#[no_mangle]
+pub extern "C" fn xenterm_session_paste(handle: u64, json: *const c_char) -> i32 {
+    let raw = unsafe { take_c(json) };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return 0;
+    };
+    let Some(text) = value.get("text").and_then(|v| v.as_str()) else {
+        return 0;
+    };
+    match session(handle) {
+        Some(session) => {
+            session.paste(text);
             1
         }
         None => 0,
@@ -1373,8 +1507,25 @@ pub extern "C" fn xenterm_settings_json() -> *mut c_char {
             "line_spacing": store.terminal_line_spacing(),
             "padding": store.terminal_padding(),
             "bold": store.terminal_bold(),
+            "mouse_tracking": store.terminal_mouse_tracking(),
             "sftp_follow_cd": store.sftp_follow_cd(),
             "download_dir": store.download_dir(),
+            "download_always_ask": store.download_always_ask(),
+            "mcp_enabled": store.mcp_enabled(),
+            "mcp_access_mode": store.mcp_access_mode().as_str(),
+            "mcp_use_saved_credentials": store.mcp_use_saved_credentials(),
+            "mcp_allow_commands": store.mcp_allow_commands(),
+            "mcp_allow_file_transfers": store.mcp_allow_file_transfers(),
+            "mcp_execution_log_enabled": store.mcp_execution_log_enabled(),
+            "mcp_execution_log_retention_days": store.mcp_execution_log_retention_days(),
+            "hide_cmd_bar": store.cmd_bar_hidden(),
+            "update_check_enabled": store.update_check_enabled(),
+            "webdav_enabled": store.webdav_enabled(),
+            "webdav_url": store.webdav_url(),
+            "webdav_username": store.webdav_username(),
+            "webdav_remote_path": store.webdav_remote_path(),
+            "webdav_accept_invalid_certs": store.webdav_accept_invalid_certs(),
+            "webdav_has_password": !store.webdav_password().is_empty(),
         })
         .to_string())
     })();
@@ -1414,12 +1565,182 @@ pub extern "C" fn xenterm_settings_set(json: *const c_char) -> *mut c_char {
         if let Some(dir) = value.get("download_dir").and_then(|v| v.as_str()) {
             store.set_download_dir(dir.to_string());
         }
+        if let Some(tracking) = value.get("mouse_tracking").and_then(|v| v.as_bool()) {
+            store.set_terminal_mouse_tracking(tracking);
+        }
+        if let Some(ask) = value.get("download_always_ask").and_then(|v| v.as_bool()) {
+            store.set_download_always_ask(ask);
+        }
+        if let Some(enabled) = value.get("mcp_enabled").and_then(|v| v.as_bool()) {
+            store.set_mcp_enabled(enabled);
+        }
+        if let Some(mode) = value
+            .get("mcp_access_mode")
+            .and_then(|v| v.as_str())
+            .and_then(xenterm::config::McpAccessMode::parse)
+        {
+            store.set_mcp_access_mode(mode);
+        }
+        if let Some(enabled) = value
+            .get("mcp_use_saved_credentials")
+            .and_then(|v| v.as_bool())
+        {
+            store.set_mcp_use_saved_credentials(enabled);
+        }
+        if let Some(enabled) = value.get("mcp_allow_commands").and_then(|v| v.as_bool()) {
+            store.set_mcp_allow_commands(enabled);
+        }
+        if let Some(enabled) = value
+            .get("mcp_allow_file_transfers")
+            .and_then(|v| v.as_bool())
+        {
+            store.set_mcp_allow_file_transfers(enabled);
+        }
+        if let Some(enabled) = value
+            .get("mcp_execution_log_enabled")
+            .and_then(|v| v.as_bool())
+        {
+            store.set_mcp_execution_log_enabled(enabled);
+        }
+        if let Some(days) = value
+            .get("mcp_execution_log_retention_days")
+            .and_then(|v| v.as_u64())
+        {
+            store.set_mcp_execution_log_retention_days(days);
+        }
+        if let Some(hidden) = value.get("hide_cmd_bar").and_then(|v| v.as_bool()) {
+            store.set_cmd_bar_hidden(hidden);
+        }
+        if let Some(enabled) = value.get("update_check_enabled").and_then(|v| v.as_bool()) {
+            store.set_update_check_enabled(enabled);
+        }
+        let webdav_touched = [
+            "webdav_enabled",
+            "webdav_url",
+            "webdav_username",
+            "webdav_password",
+            "webdav_remote_path",
+            "webdav_accept_invalid_certs",
+        ]
+        .iter()
+        .any(|key| value.get(*key).is_some());
+        if webdav_touched {
+            let enabled = value
+                .get("webdav_enabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or_else(|| store.webdav_enabled());
+            let url = value
+                .get("webdav_url")
+                .and_then(|v| v.as_str())
+                .unwrap_or_else(|| store.webdav_url())
+                .to_string();
+            let username = value
+                .get("webdav_username")
+                .and_then(|v| v.as_str())
+                .unwrap_or_else(|| store.webdav_username())
+                .to_string();
+            let password = value
+                .get("webdav_password")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| store.webdav_password().to_string());
+            let remote_path = value
+                .get("webdav_remote_path")
+                .and_then(|v| v.as_str())
+                .unwrap_or_else(|| store.webdav_remote_path())
+                .to_string();
+            let accept = value
+                .get("webdav_accept_invalid_certs")
+                .and_then(|v| v.as_bool())
+                .unwrap_or_else(|| store.webdav_accept_invalid_certs());
+            store.set_webdav_settings(enabled, url, username, password, remote_path, accept);
+        }
         store.save().map_err(|e| format!("save failed: {e}"))?;
         Ok(())
     })();
     match result {
         Ok(()) => to_c(serde_json::json!({"ok": true}).to_string()),
         Err(error) => to_c(serde_json::json!({"ok": false, "error": error}).to_string()),
+    }
+}
+
+/// Runs one manual WebDAV sync. `upload` pushes the current configuration,
+/// otherwise the remote copy is fetched and imported.
+#[no_mangle]
+pub extern "C" fn xenterm_webdav_sync(upload: i32) -> *mut c_char {
+    let result = (|| -> Result<String, String> {
+        let store = store()?;
+        xenterm::webdav_sync(&store, upload != 0)
+    })();
+    match result {
+        Ok(message) => to_c(serde_json::json!({"ok": true, "message": message}).to_string()),
+        Err(error) => to_c(serde_json::json!({"ok": false, "error": error}).to_string()),
+    }
+}
+
+/// Checks GitHub Releases for a build newer than the running one.
+#[no_mangle]
+pub extern "C" fn xenterm_check_update() -> *mut c_char {
+    match xenterm::update::check_for_update() {
+        Ok(report) => to_c(
+            serde_json::json!({
+                "ok": true,
+                "current": report.current,
+                "latest": report.latest,
+                "available": report.available,
+                "url": report.url,
+                "message": report.message,
+            })
+            .to_string(),
+        ),
+        Err(error) => to_c(serde_json::json!({"ok": false, "error": error}).to_string()),
+    }
+}
+
+/// Reads the persisted command-bar history, oldest first.
+#[no_mangle]
+pub extern "C" fn xenterm_command_history_json() -> *mut c_char {
+    let result = (|| -> Result<String, String> {
+        let store = store()?;
+        let store = store.lock().unwrap_or_else(|p| p.into_inner());
+        serde_json::to_string(store.command_history()).map_err(|e| e.to_string())
+    })();
+    match result {
+        Ok(json) => to_c(json),
+        Err(error) => to_c(serde_json::json!({"ok": false, "error": error}).to_string()),
+    }
+}
+
+/// Appends one command to the persisted history (`{"command": "..."}`).
+#[no_mangle]
+pub extern "C" fn xenterm_command_history_push(json: *const c_char) -> i32 {
+    let raw = unsafe { take_c(json) };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return 0;
+    };
+    let Some(command) = value.get("command").and_then(|v| v.as_str()) else {
+        return 0;
+    };
+    let Ok(store) = store() else { return 0 };
+    let mut store = store.lock().unwrap_or_else(|p| p.into_inner());
+    store.push_command_history(command.to_string());
+    if store.save().is_ok() {
+        1
+    } else {
+        0
+    }
+}
+
+/// Clears the persisted command-bar history.
+#[no_mangle]
+pub extern "C" fn xenterm_command_history_clear() -> i32 {
+    let Ok(store) = store() else { return 0 };
+    let mut store = store.lock().unwrap_or_else(|p| p.into_inner());
+    store.clear_command_history();
+    if store.save().is_ok() {
+        1
+    } else {
+        0
     }
 }
 
@@ -1597,5 +1918,29 @@ pub extern "C" fn xenterm_sftp_close(handle: u64) -> i32 {
 pub extern "C" fn xenterm_string_free(ptr: *mut c_char) {
     if !ptr.is_null() {
         drop(unsafe { CString::from_raw(ptr) });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The scroll FFI must validate its JSON before it touches a session, and
+    /// an unknown handle is a no-op rather than a panic (the Dart side may
+    /// scroll a pane whose session just closed).
+    #[test]
+    fn session_scroll_validates_arguments_and_unknown_handles() {
+        let unknown = u64::MAX;
+        for payload in ["{}", "not json", r#"{"lines":"3"}"#, r#"{"lines":3}"#] {
+            let raw = CString::new(payload).unwrap();
+            assert_eq!(
+                xenterm_session_scroll(unknown, raw.as_ptr()),
+                0,
+                "payload {payload:?} must not move an unknown session"
+            );
+        }
+        // Out-of-range values must not wrap into a valid line count.
+        let raw = CString::new(r#"{"lines": 5000000000}"#).unwrap();
+        assert_eq!(xenterm_session_scroll(unknown, raw.as_ptr()), 0);
     }
 }

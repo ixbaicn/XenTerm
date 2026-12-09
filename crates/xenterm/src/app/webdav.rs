@@ -369,29 +369,29 @@ impl WebdavRun {
     /// what upserts the sessions and saves the file, and a failure to parse the body is
     /// reported rather than swallowed — the configuration is untouched, so the message is
     /// the only thing the user gets.
-    pub(crate) fn status_line(self, store: &mut ConfigStore) -> String {
+    pub(crate) fn status_line(self, store: &mut ConfigStore) -> Result<String, String> {
         match self.result {
-            Ok(None) => format!(
+            Ok(None) => Ok(format!(
                 "{} {}",
                 t("已上传连接", "uploaded connections"),
                 self.count.unwrap_or_default()
-            ),
+            )),
             Ok(Some(body)) => match store.import_json(&body) {
-                Ok((added, skipped)) => format!(
+                Ok((added, skipped)) => Ok(format!(
                     "{} {added} · {} {skipped}",
                     t("已导入", "imported"),
                     t("已跳过", "skipped")
-                ),
-                Err(error) => format!("{}: {error}", t("导入失败", "import failed")),
+                )),
+                Err(error) => Err(format!("{}: {error}", t("导入失败", "import failed"))),
             },
-            Err(error) => format!(
+            Err(error) => Err(format!(
                 "{}: {error}",
                 if self.upload {
                     t("上传失败", "upload failed")
                 } else {
                     t("下载失败", "download failed")
                 }
-            ),
+            )),
         }
     }
 }

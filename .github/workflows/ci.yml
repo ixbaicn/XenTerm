@@ -11,7 +11,8 @@ name: CI
 #                      archive packaging smoke (catches "UI missing" releases)
 #   - linux-installer: Linux install/uninstall/upgrade test suite for the
 #                      release bundle installer
-#   - windows-installer: MSI toolchain/packaging/upgrade smoke test
+#   - windows-installer: MSI contract test + real install/change/repair/
+#                      upgrade/uninstall lifecycle on a disposable runner
 #
 # The old GPUI desktop jobs (cargo check of the GUI crate, ui::session_editor
 # and ui::dialog_parity_tests, full desktop suite) were deleted with the GPUI
@@ -76,7 +77,10 @@ jobs:
         include:
           - { os: ubuntu-22.04, name: Linux }
           - { os: windows-latest, name: Windows }
-          - { os: macos-14, name: macOS }
+          # macos-14 has no available hosted runner in this repository
+          # (jobs are cancelled before assignment); macos-15 is the runner the
+          # Flutter desktop matrix already uses successfully.
+          - { os: macos-15, name: macOS }
     steps:
       - uses: actions/checkout@v4
       # 版本号规范 v1 §4/§7: resolve the version through the single entry
@@ -248,7 +252,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, windows-latest, macos-14]
+        # See the Rust matrix above: macos-14 is unavailable, macos-15 is not.
+        os: [ubuntu-22.04, windows-latest, macos-15]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -349,16 +354,24 @@ jobs:
         run: python3 tests/install_linux_test.py
 
   # The release workflow builds the MSI for real; this job keeps the toolchain
-  # pin, the WiX sources and the packaging script honest on every change.
-  # It installs a synthetic bundle so it costs about a minute, not a Flutter
-  # build, and exercises the parts that only a runner (admin) can test:
-  # silent install, major upgrade, Start Menu shortcut, ARP entry, uninstall.
+  # pin, the WiX sources, the native custom actions and the packaging script
+  # honest on every change. tests/windows_installer_test.py checks the static
+  # contract on any OS; the lifecycle script then builds a synthetic bundle and
+  # exercises what only a disposable elevated runner can: silent install with
+  # the default feature set, custom install directory, Change (deselect an
+  # integration), Repair, major upgrade (directory + choices preserved),
+  # PATH ownership and silent uninstall.
   windows-installer:
-    name: Windows MSI packaging smoke
+    name: Windows MSI packaging and lifecycle
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Static installer contract test
+        run: python tests/windows_installer_test.py
       - name: Install pinned WiX Toolset 3.14.1
         shell: pwsh
         run: |
@@ -398,53 +411,18 @@ jobs:
           }
           "MSI_V1=$msi1" >> $env:GITHUB_ENV
           "MSI_V2=$msi2" >> $env:GITHUB_ENV
-      - name: Silent install, major upgrade and silent uninstall
+      - name: Real MSI lifecycle (install, change, repair, upgrade, PATH ownership, uninstall)
         shell: pwsh
+        # The script refuses to run outside a disposable elevated GitHub runner:
+        # it installs the real product identity and edits the machine PATH.
         run: |
           $ErrorActionPreference = "Stop"
-          $installDir = Join-Path $env:ProgramFiles "XenTerm"
-          $shortcut = Join-Path $env:ProgramData "Microsoft\Windows\Start Menu\Programs\XenTerm\XenTerm.lnk"
-          # Per-machine install: DesktopFolder resolves to the shared desktop.
-          $desktopShortcut = Join-Path $env:PUBLIC "Desktop\XenTerm.lnk"
-
-          function Get-ArpEntry {
-            Get-ItemProperty @(
-              "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*",
-              "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*"
-            ) -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -eq "XenTerm" }
-          }
-          function Invoke-Msi {
-            param([string[]] $MsiArgs, [string] $LogName)
-            $log = Join-Path $env:RUNNER_TEMP $LogName
-            $arguments = $MsiArgs + @("/l*v", "`"$log`"")
-            $process = Start-Process msiexec.exe -ArgumentList $arguments -Wait -PassThru
-            if ($process.ExitCode -ne 0) {
-              Get-Content -LiteralPath $log -Tail 80 | Write-Host
-              throw "msiexec failed with exit code $($process.ExitCode) (log: $log)"
-            }
-          }
-
-          if (Test-Path -LiteralPath $installDir) { throw "unexpected pre-existing $installDir" }
-
-          Write-Host "Installing 0.0.1 silently"
-          Invoke-Msi -MsiArgs @("/i", "`"$env:MSI_V1`"", "/qn", "/norestart") -LogName "install-1.log"
-          if (-not (Test-Path -LiteralPath (Join-Path $installDir "xenterm.exe"))) { throw "installed xenterm.exe is missing" }
-          if (-not (Test-Path -LiteralPath $shortcut)) { throw "Start Menu shortcut is missing" }
-          if (-not (Test-Path -LiteralPath $desktopShortcut)) { throw "Desktop shortcut is missing" }
-          $entry = @(Get-ArpEntry)
-          if ($entry.Count -ne 1) { throw "expected one ARP entry after install, got $($entry.Count)" }
-          if ($entry[0].DisplayVersion -ne "0.0.1") { throw "DisplayVersion is $($entry[0].DisplayVersion), expected 0.0.1" }
-
-          Write-Host "Upgrading to 0.0.2 silently (major upgrade)"
-          Invoke-Msi -MsiArgs @("/i", "`"$env:MSI_V2`"", "/qn", "/norestart") -LogName "install-2.log"
-          $entry = @(Get-ArpEntry)
-          if ($entry.Count -ne 1) { throw "expected one ARP entry after upgrade, got $($entry.Count) (stale product not removed)" }
-          if ($entry[0].DisplayVersion -ne "0.0.2") { throw "DisplayVersion is $($entry[0].DisplayVersion), expected 0.0.2 after upgrade" }
-
-          Write-Host "Uninstalling silently"
-          Invoke-Msi -MsiArgs @("/x", "`"$env:MSI_V2`"", "/qn", "/norestart") -LogName "uninstall.log"
-          if (Test-Path -LiteralPath $installDir) { throw "install directory survived uninstall: $installDir" }
-          if (Test-Path -LiteralPath $shortcut) { throw "Start Menu shortcut survived uninstall" }
-          if (Test-Path -LiteralPath $desktopShortcut) { throw "Desktop shortcut survived uninstall" }
-          $entry = @(Get-ArpEntry)
-          if ($entry.Count -ne 0) { throw "ARP entry survived uninstall" }
+          & "$env:GITHUB_WORKSPACE\tests\windows_installer_e2e.ps1" -MsiV1 $env:MSI_V1 -MsiV2 $env:MSI_V2
+      - name: Upload MSI diagnostic logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-msi-diagnostics
+          path: ${{ runner.temp }}/xenterm-msi-*/**/*.log
+          if-no-files-found: ignore
+          retention-days: 7

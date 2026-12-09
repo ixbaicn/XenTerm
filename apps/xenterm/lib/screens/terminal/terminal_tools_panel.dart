@@ -56,7 +56,10 @@ class TerminalToolsPanel extends StatelessWidget {
   Widget build(BuildContext context) {
     final closed = status == TerminalSessionStatus.disconnected;
     final statusText = switch (status) {
-      TerminalSessionStatus.connecting => AppLanguage.tr(context, 'Connecting…'),
+      TerminalSessionStatus.connecting => AppLanguage.tr(
+        context,
+        'Connecting…',
+      ),
       TerminalSessionStatus.connected => AppLanguage.tr(context, 'Connected'),
       TerminalSessionStatus.disconnected => AppLanguage.tr(
         context,
@@ -68,214 +71,218 @@ class TerminalToolsPanel extends StatelessWidget {
         color: XtColors.surface(context),
         border: Border(left: BorderSide(color: XtColors.hairline(context))),
       ),
-      padding: const EdgeInsets.fromLTRB(14, 14, 14, 14),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          XtField(
-            key: const ValueKey('terminal-search'),
-            focusNode: searchFocus,
-            onChanged: onSearch,
-            placeholder: AppLanguage.tr(context, 'Search terminal'),
-            leading: Icon(
-              LucideIcons.search,
-              size: 14,
-              color: XtColors.textTertiary(context),
-            ),
-          ),
-          const SizedBox(height: 6),
-          Text(
-            search.trim().isEmpty
-                // Shortcuts are not translated: they name literal keys.
-                ? 'Ctrl+Shift+F'
-                : matchCount == 1
-                ? AppLanguage.tr(context, '1 match in view')
-                : AppLanguage.tr(
-                    context,
-                    '{count} matches in view',
-                    {'count': matchCount},
-                  ),
-            style: TextStyle(
-              fontSize: 11,
-              color: XtColors.textTertiary(context),
-            ),
-          ),
-          const SizedBox(height: 18),
-          _PanelLabel(AppLanguage.tr(context, 'SESSION')),
-          const SizedBox(height: 8),
-          Row(
-            children: [
-              Container(
-                width: 8,
-                height: 8,
-                decoration: BoxDecoration(
-                  color: closed
-                      ? XtColors.danger(context)
-                      : XtColors.accent(context),
-                  shape: BoxShape.circle,
-                ),
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  statusText,
-                  style: TextStyle(
-                    fontSize: 13,
-                    color: closed
-                        ? XtColors.dangerText(context)
-                        : XtColors.textPrimary(context),
-                  ),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 18),
-          _PanelLabel(AppLanguage.tr(context, 'SYSTEM')),
-          const SizedBox(height: 8),
-          _ResourceSection(state: resourceState, sample: resource),
-          const SizedBox(height: 18),
-          _PanelLabel(AppLanguage.tr(context, 'SNIPPETS')),
-          const SizedBox(height: 8),
-          if (snippets.isEmpty)
-            Text(
-              AppLanguage.tr(context, 'No saved snippets'),
-              style: TextStyle(
-                fontSize: 12,
+      // The panel is a fixed 300px column on wide windows but becomes the
+      // content of an overlay drawer as narrow as 220px. Scrolling keeps every
+      // section reachable instead of overflowing when the window is short.
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.fromLTRB(14, 14, 14, 14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            XtField(
+              key: const ValueKey('terminal-search'),
+              focusNode: searchFocus,
+              onChanged: onSearch,
+              placeholder: AppLanguage.tr(context, 'Search terminal'),
+              leading: Icon(
+                LucideIcons.search,
+                size: 14,
                 color: XtColors.textTertiary(context),
               ),
-            )
-          else
-            for (final snippet in snippets.take(6))
-              XtHoverRow(
-                key: ValueKey('terminal-snippet-${snippet.index}'),
-                onTap: () => onRunSnippet?.call(snippet),
-                margin: const EdgeInsets.only(bottom: 6),
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 8,
-                  vertical: 6,
+            ),
+            const SizedBox(height: 6),
+            Text(
+              search.trim().isEmpty
+                  // Shortcuts are not translated: they name literal keys.
+                  ? 'Ctrl+Shift+F'
+                  : matchCount == 1
+                  ? AppLanguage.tr(context, '1 match in view')
+                  : AppLanguage.tr(context, '{count} matches in view', {
+                      'count': matchCount,
+                    }),
+              style: TextStyle(
+                fontSize: 11,
+                color: XtColors.textTertiary(context),
+              ),
+            ),
+            const SizedBox(height: 18),
+            _PanelLabel(AppLanguage.tr(context, 'SESSION')),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                Container(
+                  width: 8,
+                  height: 8,
+                  decoration: BoxDecoration(
+                    color: closed
+                        ? XtColors.danger(context)
+                        : XtColors.accent(context),
+                    shape: BoxShape.circle,
+                  ),
                 ),
-                radius: XtRadius.menu,
-                child: Row(
-                  children: [
-                    Icon(
-                      LucideIcons.terminal,
-                      size: 13,
-                      color: XtColors.textSecondary(context),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    statusText,
+                    style: TextStyle(
+                      fontSize: 13,
+                      color: closed
+                          ? XtColors.dangerText(context)
+                          : XtColors.textPrimary(context),
                     ),
-                    const SizedBox(width: 7),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            snippet.name,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 12,
-                              color: XtColors.textPrimary(context),
-                            ),
-                          ),
-                          const SizedBox(height: 1),
-                          Text(
-                            snippet.command,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontFamily: 'Consolas',
-                              fontFamilyFallback: const [
-                                'Menlo',
-                                'Courier New',
-                              ],
-                              fontSize: 11,
-                              color: XtColors.textTertiary(context),
-                            ),
-                          ),
-                        ],
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 18),
+            _PanelLabel(AppLanguage.tr(context, 'SYSTEM')),
+            const SizedBox(height: 8),
+            _ResourceSection(state: resourceState, sample: resource),
+            const SizedBox(height: 18),
+            _PanelLabel(AppLanguage.tr(context, 'SNIPPETS')),
+            const SizedBox(height: 8),
+            if (snippets.isEmpty)
+              Text(
+                AppLanguage.tr(context, 'No saved snippets'),
+                style: TextStyle(
+                  fontSize: 12,
+                  color: XtColors.textTertiary(context),
+                ),
+              )
+            else
+              for (final snippet in snippets.take(6))
+                XtHoverRow(
+                  key: ValueKey('terminal-snippet-${snippet.index}'),
+                  onTap: () => onRunSnippet?.call(snippet),
+                  margin: const EdgeInsets.only(bottom: 6),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 6,
+                  ),
+                  radius: XtRadius.menu,
+                  child: Row(
+                    children: [
+                      Icon(
+                        LucideIcons.terminal,
+                        size: 13,
+                        color: XtColors.textSecondary(context),
                       ),
+                      const SizedBox(width: 7),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              snippet.name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: XtColors.textPrimary(context),
+                              ),
+                            ),
+                            const SizedBox(height: 1),
+                            Text(
+                              snippet.command,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontFamily: 'Consolas',
+                                fontFamilyFallback: const [
+                                  'Menlo',
+                                  'Courier New',
+                                ],
+                                fontSize: 11,
+                                color: XtColors.textTertiary(context),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+            const SizedBox(height: 18),
+            _PanelLabel(AppLanguage.tr(context, 'TERMINAL')),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    AppLanguage.tr(context, 'Font size'),
+                    style: TextStyle(
+                      fontSize: 13,
+                      color: XtColors.textPrimary(context),
                     ),
-                  ],
-                ),
-              ),
-          const SizedBox(height: 18),
-          _PanelLabel(AppLanguage.tr(context, 'TERMINAL')),
-          const SizedBox(height: 8),
-          Row(
-            children: [
-              Expanded(
-                child: Text(
-                  AppLanguage.tr(context, 'Font size'),
-                  style: TextStyle(
-                    fontSize: 13,
-                    color: XtColors.textPrimary(context),
                   ),
                 ),
-              ),
-              XtIconButton(
-                key: const ValueKey('terminal-size-down'),
-                icon: LucideIcons.minus,
-                size: 30,
-                iconSize: 13,
-                onPressed: () =>
-                    fonts.setTerminalSize(fonts.terminalSize - 1),
-              ),
-              SizedBox(
-                width: 34,
-                child: Text(
-                  '${fonts.terminalSize.round()}',
-                  textAlign: TextAlign.center,
-                  style: TextStyle(
-                    fontSize: 13,
-                    color: XtColors.textPrimary(context),
+                XtIconButton(
+                  key: const ValueKey('terminal-size-down'),
+                  icon: LucideIcons.minus,
+                  size: 30,
+                  iconSize: 13,
+                  onPressed: () =>
+                      fonts.setTerminalSize(fonts.terminalSize - 1),
+                ),
+                SizedBox(
+                  width: 34,
+                  child: Text(
+                    '${fonts.terminalSize.round()}',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontSize: 13,
+                      color: XtColors.textPrimary(context),
+                    ),
                   ),
                 ),
-              ),
-              XtIconButton(
-                key: const ValueKey('terminal-size-up'),
-                icon: LucideIcons.plus,
-                size: 30,
-                iconSize: 13,
-                onPressed: () =>
-                    fonts.setTerminalSize(fonts.terminalSize + 1),
-              ),
-            ],
-          ),
-          const SizedBox(height: 18),
-          Row(
-            children: [
-              Expanded(
-                child: XtActionButton(
-                  icon: LucideIcons.copy,
-                  label: AppLanguage.tr(context, 'Copy'),
-                  variant: XtActionVariant.secondary,
-                  height: 34,
-                  expand: true,
-                  onPressed: onCopy,
+                XtIconButton(
+                  key: const ValueKey('terminal-size-up'),
+                  icon: LucideIcons.plus,
+                  size: 30,
+                  iconSize: 13,
+                  onPressed: () =>
+                      fonts.setTerminalSize(fonts.terminalSize + 1),
                 ),
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: XtActionButton(
-                  icon: LucideIcons.eraser,
-                  label: AppLanguage.tr(context, 'Clear'),
-                  variant: XtActionVariant.secondary,
-                  height: 34,
-                  expand: true,
-                  onPressed: onClear,
+              ],
+            ),
+            const SizedBox(height: 18),
+            Row(
+              children: [
+                Expanded(
+                  child: XtActionButton(
+                    icon: LucideIcons.copy,
+                    label: AppLanguage.tr(context, 'Copy'),
+                    variant: XtActionVariant.secondary,
+                    height: 34,
+                    expand: true,
+                    onPressed: onCopy,
+                  ),
                 ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 8),
-          XtActionButton(
-            icon: LucideIcons.refreshCw,
-            label: AppLanguage.tr(context, 'Reconnect'),
-            variant: XtActionVariant.secondary,
-            height: 34,
-            expand: true,
-            onPressed: onReconnect,
-          ),
-        ],
+                const SizedBox(width: 8),
+                Expanded(
+                  child: XtActionButton(
+                    icon: LucideIcons.eraser,
+                    label: AppLanguage.tr(context, 'Clear'),
+                    variant: XtActionVariant.secondary,
+                    height: 34,
+                    expand: true,
+                    onPressed: onClear,
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            XtActionButton(
+              icon: LucideIcons.refreshCw,
+              label: AppLanguage.tr(context, 'Reconnect'),
+              variant: XtActionVariant.secondary,
+              height: 34,
+              expand: true,
+              onPressed: onReconnect,
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -487,11 +494,17 @@ class _ResourceMeter extends StatelessWidget {
                 ),
               ),
             ),
-            Text(
-              value,
-              style: TextStyle(
-                fontSize: 12,
-                color: XtColors.textPrimary(context),
+            const SizedBox(width: 6),
+            Flexible(
+              child: Text(
+                value,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                textAlign: TextAlign.right,
+                style: TextStyle(
+                  fontSize: 12,
+                  color: XtColors.textPrimary(context),
+                ),
               ),
             ),
           ],

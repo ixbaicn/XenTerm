@@ -141,6 +141,11 @@ pub struct ConfigFile {
     /// config keeps it on.
     #[serde(default = "default_true")]
     pub terminal_padding: bool,
+    /// Forward pointer events to the remote application when it enables xterm
+    /// mouse reporting (1000/1002/1003). On by default; missing/legacy config
+    /// keeps it on so existing users keep the new mouse support.
+    #[serde(default = "default_true")]
+    pub terminal_mouse_tracking: bool,
     /// Terminal insertion cursor shape: block (default), bar, or underline (#275).
     #[serde(default)]
     pub terminal_cursor_style: String,

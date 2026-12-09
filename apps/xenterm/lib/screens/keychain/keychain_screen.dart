@@ -177,62 +177,85 @@ class _KeychainScreenState extends State<KeychainScreen> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(16, 16, 16, 4),
-          child: Row(
-            children: [
-              const Spacer(),
-              Row(
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final narrow = constraints.maxWidth < XtBreakpoints.compact;
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 16, 16, 4),
+              child: Row(
                 children: [
-                  IconToggleButton(
-                    icon: LucideIcons.search,
-                    onPressed: () => setState(() {
-                      _searching = !_searching;
-                      if (!_searching) {
-                        _search.clear();
-                        _query = '';
-                      }
-                    }),
-                  ),
-                  const SizedBox(width: 6),
-                  IconToggleButton(
-                    icon: LucideIcons.refreshCw,
-                    onPressed: () => _reload(),
+                  const Spacer(),
+                  Row(
+                    children: [
+                      IconToggleButton(
+                        key: const ValueKey('keychain-search-toggle'),
+                        icon: LucideIcons.search,
+                        onPressed: () => setState(() {
+                          _searching = !_searching;
+                          if (!_searching) {
+                            _search.clear();
+                            _query = '';
+                          }
+                        }),
+                      ),
+                      const SizedBox(width: 6),
+                      IconToggleButton(
+                        key: const ValueKey('keychain-refresh'),
+                        icon: LucideIcons.refreshCw,
+                        onPressed: () => _reload(),
+                      ),
+                    ],
                   ),
                 ],
               ),
-            ],
-          ),
-        ),
-        if (_searching)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
-            child: XtField(
-              key: const ValueKey('keychain-search'),
-              controller: _search,
-              autofocus: true,
-              onChanged: (value) => setState(() => _query = value),
-              placeholder: AppLanguage.tr(context, 'Search keys'),
             ),
-          ),
-        SectionTitle(text: AppLanguage.tr(context, 'Keychain')),
-        Padding(
-          padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-          child: Center(
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 760),
-              child: _body(theme),
+            if (_searching)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+                child: XtField(
+                  key: const ValueKey('keychain-search'),
+                  controller: _search,
+                  autofocus: true,
+                  onChanged: (value) => setState(() => _query = value),
+                  placeholder: AppLanguage.tr(context, 'Search keys'),
+                ),
+              ),
+            SectionTitle(text: AppLanguage.tr(context, 'Keychain')),
+            Expanded(
+              // Blank space right-click: refresh the list. A card's own
+              // context menu takes over when the click lands on it.
+              child: XtContextMenu(
+                items: [
+                  XtMenuItem(
+                    label: 'Refresh',
+                    icon: LucideIcons.refreshCw,
+                    onSelected: () => _reload(),
+                  ),
+                ],
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  child: SingleChildScrollView(
+                    padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+                    child: Center(
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 760),
+                        child: _body(theme, narrow: narrow),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
             ),
-          ),
-        ),
-      ],
+          ],
+        );
+      },
     );
   }
 
-  Widget _body(ThemeData theme) {
+  Widget _body(ThemeData theme, {bool narrow = false}) {
     if (_loading) {
       return Padding(
         padding: const EdgeInsets.all(32),
@@ -319,16 +342,22 @@ class _KeychainScreenState extends State<KeychainScreen> {
                     onDelete: () => _confirmDelete(key.fullPath),
                     onCancel: () => setState(() => _deletingPath = null),
                   )
-                : KeyCard(
-                    keyInfo: key,
-                    onEdit: key.fullPath.isEmpty ? null : () => _startEdit(key),
-                    onDelete: key.fullPath.isEmpty
-                        ? null
-                        : () => setState(() {
-                            _deletingPath = key.fullPath;
-                            _editingPath = null;
-                            _notice = null;
-                          }),
+                : RepaintBoundary(
+                    child: KeyCard(
+                      keyInfo: key,
+                      compact: narrow,
+                      onRefresh: () => _reload(silent: true),
+                      onEdit: key.fullPath.isEmpty
+                          ? null
+                          : () => _startEdit(key),
+                      onDelete: key.fullPath.isEmpty
+                          ? null
+                          : () => setState(() {
+                              _deletingPath = key.fullPath;
+                              _editingPath = null;
+                              _notice = null;
+                            }),
+                    ),
                   ),
           ),
       ],
@@ -460,8 +489,20 @@ class KeyCard extends StatefulWidget {
   final KeyInfo keyInfo;
   final VoidCallback? onEdit;
   final VoidCallback? onDelete;
+  final VoidCallback? onRefresh;
 
-  const KeyCard({super.key, required this.keyInfo, this.onEdit, this.onDelete});
+  /// Narrow cards drop the hover copy chip: the row's context menu still
+  /// copies the same value without squeezing the name.
+  final bool compact;
+
+  const KeyCard({
+    super.key,
+    required this.keyInfo,
+    this.onEdit,
+    this.onDelete,
+    this.onRefresh,
+    this.compact = false,
+  });
 
   @override
   State<KeyCard> createState() => _KeyCardState();
@@ -490,7 +531,7 @@ class _KeyCardState extends State<KeyCard> {
         : key.status == 'available'
         ? XtColors.textSecondary(context)
         : XtColors.textPrimary(context);
-    return MouseRegion(
+    final card = MouseRegion(
       onEnter: (_) => setState(() => _hover = true),
       onExit: (_) => setState(() => _hover = false),
       child: SizedBox(
@@ -517,37 +558,44 @@ class _KeyCardState extends State<KeyCard> {
                 ),
               ),
               const SizedBox(width: 14),
+              // Double-click opens the editor. The detector wraps only the
+              // text area so single clicks on the action chips keep working
+              // without waiting out a double-tap timeout.
               Expanded(
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
-                        Flexible(
-                          child: Text(
-                            _keyTitle(context, key),
-                            overflow: TextOverflow.ellipsis,
-                            style: theme.typography.semiBold.copyWith(
-                              fontSize: 15,
-                              color: XtColors.textPrimary(context),
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onDoubleTap: widget.onEdit,
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Flexible(
+                            child: Text(
+                              _keyTitle(context, key),
+                              overflow: TextOverflow.ellipsis,
+                              style: theme.typography.semiBold.copyWith(
+                                fontSize: 15,
+                                color: XtColors.textPrimary(context),
+                              ),
                             ),
                           ),
-                        ),
-                        if (key.keyType.isNotEmpty) ...[
-                          const SizedBox(width: 8),
-                          XtBadge(label: _algorithmLabel(key.keyType)),
+                          if (key.keyType.isNotEmpty && !widget.compact) ...[
+                            const SizedBox(width: 8),
+                            XtBadge(label: _algorithmLabel(key.keyType)),
+                          ],
                         ],
-                      ],
-                    ),
-                    const SizedBox(height: 3),
-                    Text(
-                      '$statusLine  ·  ${key.sessionName}',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(fontSize: 12, color: statusColor),
-                    ),
-                  ],
+                      ),
+                      const SizedBox(height: 3),
+                      Text(
+                        '$statusLine  ·  ${key.sessionName}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: 12, color: statusColor),
+                      ),
+                    ],
+                  ),
                 ),
               ),
               if (_hover && key.source == 'file')
@@ -578,22 +626,62 @@ class _KeyCardState extends State<KeyCard> {
                         onPressed: widget.onDelete,
                       ),
                     ],
-                    const SizedBox(width: 4),
-                    XtActionButton(
-                      key: ValueKey('key-copy-${key.sessionId}'),
-                      icon: LucideIcons.copy,
-                      tooltip: AppLanguage.tr(context, 'Copy key file name'),
-                      height: 30,
-                      padding: const EdgeInsets.symmetric(horizontal: 8),
-                      onPressed: () =>
-                          Clipboard.setData(ClipboardData(text: key.fullPath)),
-                    ),
+                    if (!widget.compact && key.fullPath.isNotEmpty) ...[
+                      const SizedBox(width: 4),
+                      XtActionButton(
+                        key: ValueKey('key-copy-${key.sessionId}'),
+                        icon: LucideIcons.copy,
+                        tooltip: AppLanguage.tr(context, 'Copy key file name'),
+                        height: 30,
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                        onPressed: () => Clipboard.setData(
+                          ClipboardData(text: key.fullPath),
+                        ),
+                      ),
+                    ],
                   ],
                 ),
             ],
           ),
         ),
       ),
+    );
+    return XtContextMenu(
+      items: [
+        if (key.fingerprint.isNotEmpty)
+          XtMenuItem(
+            label: 'Copy fingerprint',
+            icon: LucideIcons.fingerprint,
+            onSelected: () =>
+                Clipboard.setData(ClipboardData(text: key.fingerprint)),
+          ),
+        if (key.fullPath.isNotEmpty)
+          XtMenuItem(
+            label: 'Copy path',
+            icon: LucideIcons.copy,
+            onSelected: () =>
+                Clipboard.setData(ClipboardData(text: key.fullPath)),
+          ),
+        if (widget.onEdit != null)
+          XtMenuItem(
+            label: 'Edit key path',
+            icon: LucideIcons.pencil,
+            onSelected: widget.onEdit,
+          ),
+        const XtMenuSeparator(),
+        XtMenuItem(
+          label: 'Delete',
+          icon: LucideIcons.trash2,
+          destructive: true,
+          onSelected: widget.onDelete,
+        ),
+        XtMenuItem(
+          label: 'Refresh',
+          icon: LucideIcons.refreshCw,
+          onSelected: widget.onRefresh,
+        ),
+      ],
+      child: card,
     );
   }
 

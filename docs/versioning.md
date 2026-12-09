@@ -55,9 +55,13 @@
 判定逻辑在 `crates/xenterm/src/version.rs::update_decision`，已覆盖单元测试：
 
 - 稳定版：按 semver 大小比较；远端更旧视为异常（不更新、记录）
-- beta：hash 相同 → 同一构建不算更新；hash 不同且时间戳更大 → 有更新；hash 不同且时间戳更小/相等 → 不更新、记录异常；客户端需记录完整版本字符串
+- beta：完整版本字符串（`<hash7>-T<timestamp>`）才是构建身份；完全相同 → 当前版本；远端时间戳更新（无论 hash 是否相同，例如同一 commit 被 CI 重新构建）→ 有更新；远端时间戳更旧 → 不更新并记录异常
 - alpha / dev：不提供更新检测，客户端应禁用自动更新
 - 跨 channel（稳定 vs beta）不比较
+- 桌面端实现：`crates/xenterm/src/update.rs` 从 GitHub Releases 取当前通道的最新发布
+  （稳定版取 `vX.Y.Z` tag；滚动 beta 取标题 `Beta (<完整版本串>)` 的 `beta` release（标题中的版本串与产物内嵌版本一致，不用发布时间推导）），构造
+  远端版本串后交给 `update_decision` 判定；设置 → 关于 可立即检查，自动检查可在设置中
+  关闭，启动时仅在发现新版本时于顶部提示并提供链接
 
 <a name="english"></a>
 
@@ -90,6 +94,13 @@ repository.
   `crates/xenterm/Cargo.toml` and `Cargo.lock`. `scripts/release.ps1` verifies
   `xenterm --version` prints `xenterm xt-vX.Y.Z` before tagging.
 - **Update detection (§8)** — `crates/xenterm/src/version.rs::update_decision`: stable
-  compares semver; beta compares hash first, then timestamp (same hash → no
-  update; different hash with older/equal timestamp → no update, record the
-  anomaly); alpha/dev and cross-channel pairs never auto-update.
+  compares semver; beta compares the full version string: only an identical
+  hash and timestamp is current, a remote artifact with a newer timestamp is an
+  update even when the hash is the same (the same commit rebuilt by CI), and an
+  older remote timestamp is a downgrade anomaly. alpha/dev and cross-channel
+  pairs never auto-update.
+- **Update check (§8)** — `crates/xenterm/src/update.rs` reads GitHub Releases for
+  the running channel (a stable `vX.Y.Z` tag, or the rolling `beta` release's
+  `Beta (<full xt-beta version>)` title (the title carries the exact embedded version)), builds the remote version string and hands it to
+  `update_decision`. Settings → About can check on demand; automatic checks can
+  be disabled and, at startup, only a newer build produces the top banner.

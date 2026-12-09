@@ -159,9 +159,13 @@ pub fn update_decision(current: &str, remote: &str) -> Option<UpdateDecision> {
             let remote_hash = remote.hash()?;
             let local_ts = current.timestamp()?;
             let remote_ts = remote.timestamp()?;
-            // Same hash → same build, not an update (§8). Different hash →
-            // newer timestamp wins; older/equal is an anomaly to record.
-            Some(if local_hash == remote_hash {
+            // The full version string is the build identity: the timestamp
+            // records when the artifact was built, so the same commit rebuilt
+            // later is a newer beta artifact. Only an identical string is
+            // "current"; a newer remote timestamp (same or different hash) is
+            // an update, an older one is a downgrade anomaly (§8).
+            let same_build = local_hash == remote_hash && local_ts == remote_ts;
+            Some(if same_build {
                 UpdateDecision::Current
             } else if remote_ts > local_ts {
                 UpdateDecision::Update
@@ -217,13 +221,13 @@ mod tests {
             "xt-v0.7",
             "xt-v0.7.3.1",
             "xt-v0.7.x",
-            "xt-rc-1a2b3c4-T1760000000",   // rc folds into channel whitelist (§1)
+            "xt-rc-1a2b3c4-T1760000000", // rc folds into channel whitelist (§1)
             "xt-beta-1A2B3C4-T1760000000", // uppercase hash
-            "xt-beta-1a2b3c-T1760000000",  // 6-char hash
-            "xt-beta-1a2b3c4a-T1760000000",// 8-char hash
-            "xt-beta-1a2b3c4-1760000000",  // missing T
-            "xt-beta-1a2b3c4-T176000000",  // 9-digit timestamp
-            "xt-beta-1a2b3c4-T17600000000",// 11-digit timestamp
+            "xt-beta-1a2b3c-T1760000000", // 6-char hash
+            "xt-beta-1a2b3c4a-T1760000000", // 8-char hash
+            "xt-beta-1a2b3c4-1760000000", // missing T
+            "xt-beta-1a2b3c4-T176000000", // 9-digit timestamp
+            "xt-beta-1a2b3c4-T17600000000", // 11-digit timestamp
             "xt-beta-1a2b3c4-T1760000000-extra",
             "XT-V0.7.3",
         ] {
@@ -243,12 +247,22 @@ mod tests {
     }
 
     #[test]
-    fn beta_update_detection_uses_hash_then_timestamp() {
+    fn beta_update_detection_compares_the_full_version() {
         let d = |cur: &str, rem: &str| update_decision(cur, rem).unwrap();
-        // Same hash → same build regardless of timestamp.
+        // Identical full version → the same artifact.
+        assert_eq!(
+            d("xt-beta-1a2b3c4-T1760000000", "xt-beta-1a2b3c4-T1760000000"),
+            Current
+        );
+        // Same commit rebuilt later (new timestamp) is a newer artifact.
         assert_eq!(
             d("xt-beta-1a2b3c4-T1760000000", "xt-beta-1a2b3c4-T1760009999"),
-            Current
+            Update
+        );
+        // Same commit, older remote build must not be offered as an update.
+        assert_eq!(
+            d("xt-beta-1a2b3c4-T1760009999", "xt-beta-1a2b3c4-T1760000000"),
+            Skew
         );
         // Different hash, newer build → update.
         assert_eq!(
@@ -270,8 +284,17 @@ mod tests {
     #[test]
     fn alpha_dev_and_cross_channel_have_no_update_detection() {
         let d = |cur: &str, rem: &str| update_decision(cur, rem).unwrap();
-        assert_eq!(d("xt-dev-1a2b3c4-T1760000000", "xt-dev-abcdef0-T1760009999"), Disabled);
-        assert_eq!(d("xt-alpha-1a2b3c4-T1760000000", "xt-alpha-abcdef0-T1760009999"), Disabled);
+        assert_eq!(
+            d("xt-dev-1a2b3c4-T1760000000", "xt-dev-abcdef0-T1760009999"),
+            Disabled
+        );
+        assert_eq!(
+            d(
+                "xt-alpha-1a2b3c4-T1760000000",
+                "xt-alpha-abcdef0-T1760009999"
+            ),
+            Disabled
+        );
         assert_eq!(d("xt-beta-1a2b3c4-T1760000000", "xt-v0.7.3"), Disabled);
         assert_eq!(d("xt-v0.7.3", "xt-beta-1a2b3c4-T1760000000"), Disabled);
     }

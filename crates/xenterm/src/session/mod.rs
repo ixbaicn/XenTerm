@@ -7,6 +7,11 @@ mod prompts;
 #[path = "impls/session.rs"]
 mod session;
 
+// The connect-path context a second frontend builds for a session pump. The
+// Flutter bridge currently drives its own pump in `crate::frontend`, so nothing
+// outside this module names it yet; keep the export for the session layer's
+// connect path rather than re-opening the pump API piecemeal.
+#[allow(unused_imports)]
 pub(crate) use prompts::ConnectCtx;
 // The queueing policy over those types: which prompt is shown, which merges into
 // one already on screen, and what an answer means. Shared by both frontends, because

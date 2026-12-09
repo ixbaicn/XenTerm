@@ -305,6 +305,9 @@ fn fresh_config() -> ConfigFile {
         // Rust Default does not apply serde field defaults. Keep new profiles
         // consistent with existing profiles that predate execution history.
         mcp_execution_log_retention_days: default_execution_log_retention(),
+        // Mouse forwarding is on for existing profiles (serde default) and for
+        // fresh ones alike.
+        terminal_mouse_tracking: true,
         ..ConfigFile::default()
     }
 }
@@ -1231,6 +1234,16 @@ impl ConfigStore {
 
     pub fn set_terminal_padding(&mut self, value: bool) {
         self.cache.terminal_padding = value;
+    }
+
+    /// Whether pointer events are forwarded to terminal applications that ask
+    /// for mouse reporting. Off means clicks/drags/wheel never leave the pane.
+    pub fn terminal_mouse_tracking(&self) -> bool {
+        self.cache.terminal_mouse_tracking
+    }
+
+    pub fn set_terminal_mouse_tracking(&mut self, enabled: bool) {
+        self.cache.terminal_mouse_tracking = enabled;
     }
 
     pub fn paste_confirm_enabled(&self) -> bool {

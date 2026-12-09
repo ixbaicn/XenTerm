@@ -4,20 +4,36 @@
   (Flutter UI + the Rust core inside xenterm_bridge.dll).
 
   Built by apps/xenterm/tool/package_windows_installer.ps1, which passes:
-    $(var.SourceDir)       staging directory with the Flutter release bundle
-    $(var.ProductVersion)  MSI product version, three numeric fields (X.Y.Z)
-    $(var.AppVersion)      the full app version (xt-vX.Y.Z, beta-..., ...)
-    $(var.IconFile)        assets/xenterm.ico
-    $(var.LicenseRtf)      packaging/windows/LICENSE.rtf
+    $(var.SourceDir)            staging directory with the Flutter release bundle
+    $(var.ProductVersion)       MSI ProductVersion, three numeric fields (X.Y.Z)
+    $(var.AppVersion)           the full app version (xt-vX.Y.Z, beta-..., ...)
+    $(var.IconFile)             assets/xenterm.ico
+    $(var.LicenseRtf)           packaging/windows/LICENSE.rtf
+    $(var.InstallerActionsDll)  packaging/windows/installer_actions.c, compiled
+                                to a native DLL before candle/light run
   and compiles the harvested file list from heat.exe as a second source file.
 
-  ProductCode is regenerated for every build (Id="*"); UpgradeCode is fixed so
-  every XenTerm MSI upgrades any older XenTerm MSI in place. A per-machine
-  install into Program Files is intentionally *not* the portable layout: a
-  portable zip keeps its profile in the extracted folder, while this MSI
-  installs read-only program files only (the core then uses %APPDATA%).
-  The installer creates both a Start Menu entry and a desktop shortcut, using
-  the real XenTerm icon for the executable, the shortcuts and Add/Remove.
+  Design rules:
+    * No absolute path is hardcoded. The install directory defaults to the
+      system-declared ProgramFiles64Folder; shortcuts use the shell-known
+      ProgramMenuFolder and DesktopFolder; the PATH entry is appended to the
+      machine environment through the Windows Installer Environment table.
+    * Optional integration is a native MSI feature tree: Start menu shortcut,
+      desktop shortcut and PATH entry can each be deselected. Stable Feature IDs
+      let MigrateFeatures carry the user's choices across major upgrades.
+    * The installation directory is remembered in the registry
+      (HKLM\SOFTWARE\XenTerm InstallLocation) and restored by a small immediate
+      custom action for upgrades, repair and Change. A command-line
+      INSTALLFOLDER always wins.
+    * The PATH entry is only claimed when no foreign entry already points at the
+      install directory, so uninstall never deletes an entry this installer did
+      not add (see packaging/windows/installer_actions.c).
+    * ProductCode is regenerated for every build (Id="*"); UpgradeCode is fixed
+      so every XenTerm MSI upgrades any older XenTerm MSI in place.
+
+  A per-machine install into Program Files is intentionally *not* the portable
+  layout: a portable zip keeps its profile in the extracted folder, while this
+  MSI installs read-only program files only (the core then uses %APPDATA%).
 -->
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi"
      xmlns:util="http://schemas.microsoft.com/wix/UtilExtension">
@@ -51,19 +67,29 @@
           AllowSameVersionUpgrades lets a rebuilt beta MSI (same numeric
           version, new ProductCode) replace itself instead of failing with
           "another version is already installed".
+          MigrateFeatures (the WiX default, stated explicitly) keeps the user's
+          optional-integration choices when upgrading.
         -->
         <MajorUpgrade
             Schedule="afterInstallInitialize"
+            MigrateFeatures="yes"
             AllowSameVersionUpgrades="yes"
             DowngradeErrorMessage="A newer version of XenTerm is already installed. Setup will now exit."/>
 
         <Icon Id="ProductICO" SourceFile="$(var.IconFile)"/>
         <Property Id="ARPPRODUCTICON" Value="ProductICO"/>
+        <!-- Add/Remove Programs links; no path is involved. -->
+        <Property Id="ARPHELPLINK" Value="https://github.com/ixbaicn/XenTerm/releases"/>
+        <Property Id="ARPURLINFOABOUT" Value="https://github.com/ixbaicn/XenTerm"/>
+        <Property Id="ARPURLUPDATEINFO" Value="https://github.com/ixbaicn/XenTerm/releases"/>
+        <Property Id="ARPCOMMENTS" Value="$(var.AppVersion)"/>
 
         <!--
           Close a running XenTerm (or an MCP client keeping the exe alive)
-          during an upgrade. Without this Windows Installer can only schedule
-          the locked executables for replacement on the next reboot.
+          during an upgrade, Change or repair; Windows Installer can otherwise
+          only schedule the locked executables for replacement on the next
+          reboot. Uninstall is excluded so an unattended uninstall never waits
+          on a dialog.
         -->
         <util:CloseApplication
             Id="CloseRunningXenTerm"
@@ -74,25 +100,89 @@
             ElevatedCloseMessage="yes"
             Timeout="10"
             TerminateProcess="0"
-            RebootPrompt="no">WIX_UPGRADE_DETECTED</util:CloseApplication>
+            RebootPrompt="no">WIX_UPGRADE_DETECTED OR (Installed AND NOT REMOVE~="ALL")</util:CloseApplication>
 
         <!-- Populate Programs and Features -> Install location. -->
         <Property Id="ARPINSTALLLOCATION" Secure="yes"/>
-        <!-- INSTALLFOLDER is the public directory property; Secure makes a
-             silent override (msiexec /i ... INSTALLFOLDER=...) survive the
-             elevation boundary too. -->
+
+        <!--
+          INSTALLFOLDER is the public directory property. It defaults to the
+          system-declared ProgramFiles64Folder\XenTerm, can be overridden on the
+          command line (msiexec /i ... INSTALLFOLDER=...), and is restored from
+          the registry for upgrades/repair/Change by RestoreInstallLocation.
+          Secure="yes" lets the value (and a silent override) cross the
+          elevation boundary.
+        -->
         <Property Id="INSTALLFOLDER" Secure="yes"/>
+
+        <!--
+          The install directory recorded by the previous XenTerm install. This
+          is a separate property on purpose: AppSearch overwrites properties it
+          sets, so searching directly into INSTALLFOLDER could clobber a
+          command-line override.
+        -->
+        <Property Id="PREVIOUSINSTALLFOLDER" Secure="yes">
+            <RegistrySearch Id="PreviousInstallLocation"
+                Root="HKLM"
+                Key="SOFTWARE\XenTerm"
+                Name="InstallLocation"
+                Type="raw"
+                Win64="yes"/>
+        </Property>
 
         <Directory Id="TARGETDIR" Name="SourceDir">
             <Directory Id="ProgramFiles64Folder">
-                <Directory Id="INSTALLFOLDER" Name="XenTerm"/>
+                <Directory Id="INSTALLFOLDER" Name="XenTerm">
+                    <!--
+                      Installer-owned state, removed with the product. External
+                      tooling (updaters, diagnostics) can locate the install
+                      directory from the registry instead of guessing a path.
+                    -->
+                    <Component Id="InstallStateRegistry" Guid="{31067F48-E996-4240-9E4F-6C805ADF601A}" Win64="yes">
+                        <RegistryValue Root="HKLM"
+                            Key="SOFTWARE\XenTerm"
+                            Name="InstallLocation"
+                            Type="string"
+                            Value="[INSTALLFOLDER]"
+                            KeyPath="yes"/>
+                        <RegistryValue Root="HKLM"
+                            Key="SOFTWARE\XenTerm"
+                            Name="Version"
+                            Type="string"
+                            Value="$(var.AppVersion)"/>
+                    </Component>
+                    <!--
+                      Optional PATH integration: appends the install directory
+                      to the machine PATH through the Windows Installer
+                      Environment table (transactional, removed on uninstall,
+                      unrelated entries untouched). The HKLM value is the
+                      component keypath and records that this product owns the
+                      entry; PreserveForeignPath clears the component when the
+                      directory was already on PATH before install.
+                    -->
+                    <Component Id="CommandLinePath" Guid="{2F45F6A7-77A2-4F48-BF47-F02727884EA5}" Win64="yes">
+                        <Environment Id="CommandLinePathEntry"
+                            Name="PATH"
+                            Value="[INSTALLFOLDER]"
+                            Action="set"
+                            Part="last"
+                            System="yes"
+                            Permanent="no"/>
+                        <RegistryValue Root="HKLM"
+                            Key="SOFTWARE\XenTerm"
+                            Name="CommandLinePath"
+                            Type="integer"
+                            Value="1"
+                            KeyPath="yes"/>
+                    </Component>
+                </Directory>
             </Directory>
             <!--
               All-users Start Menu folder: the package is per-machine, so
               ProgramMenuFolder resolves to the shared menu. The component
               keypath is HKCU (the canonical WiX shortcut layout) because
               shortcuts are user-profile data; ICE38/43/57 otherwise reject a
-              per-machine keypath next to a shortcut.
+              per-machine keypath next to a non-advertised shortcut.
             -->
             <Directory Id="ProgramMenuFolder">
                 <Directory Id="XenTermMenuFolder" Name="XenTerm">
@@ -136,27 +226,89 @@
             </Directory>
         </Directory>
 
-        <!-- ComponentGroup "XenTermFiles" comes from heat.exe (harvested bundle). -->
-        <Feature Id="MainProgram" Title="XenTerm" Level="1">
+        <!--
+          Stable feature IDs are the upgrade contract: MigrateFeatures maps the
+          choices a user made in an older XenTerm MSI onto these IDs. The
+          integrations are children of the required MainProgram (so a deselected
+          parent can never strand them) and all default to Level="1" =
+          selected, as requested for a first install.
+        -->
+        <Feature Id="MainProgram"
+            Title="XenTerm"
+            Description="The XenTerm desktop application. Select this item and use Browse to change the installation folder."
+            Level="1"
+            Absent="disallow"
+            AllowAdvertise="no"
+            ConfigurableDirectory="INSTALLFOLDER"
+            Display="expand">
+            <!-- ComponentGroup "XenTermFiles" comes from heat.exe (harvested bundle). -->
             <ComponentGroupRef Id="XenTermFiles"/>
-            <ComponentRef Id="StartMenuShortcut"/>
-            <ComponentRef Id="DesktopShortcut"/>
+            <ComponentRef Id="InstallStateRegistry"/>
+
+            <Feature Id="CommandLineIntegration"
+                Title="Add XenTerm to the system PATH"
+                Description="Run XenTerm from a new terminal window. Uninstall removes only the entry this installer added; existing PATH entries are left untouched."
+                Level="1"
+                AllowAdvertise="no">
+                <ComponentRef Id="CommandLinePath"/>
+            </Feature>
+
+            <Feature Id="StartMenuIntegration"
+                Title="Create a Start menu shortcut"
+                Description="Add XenTerm to the All Users Start menu."
+                Level="1"
+                AllowAdvertise="no">
+                <ComponentRef Id="StartMenuShortcut"/>
+            </Feature>
+
+            <Feature Id="DesktopIntegration"
+                Title="Create a desktop shortcut"
+                Description="Add a XenTerm shortcut to the All Users desktop."
+                Level="1"
+                AllowAdvertise="no">
+                <ComponentRef Id="DesktopShortcut"/>
+            </Feature>
         </Feature>
 
+        <!--
+          Native helper actions. Binary custom actions only read registry values
+          and adjust the MSI session; Windows Installer performs the writes.
+        -->
+        <Binary Id="XenTermInstallerActions" SourceFile="$(var.InstallerActionsDll)"/>
+        <CustomAction Id="RestoreInstallLocationAction"
+            BinaryKey="XenTermInstallerActions"
+            DllEntry="RestoreInstallLocation"
+            Execute="immediate"
+            Return="check"/>
+        <CustomAction Id="PreserveForeignPathAction"
+            BinaryKey="XenTermInstallerActions"
+            DllEntry="PreserveForeignPath"
+            Execute="immediate"
+            Return="check"/>
         <CustomAction Id="SetARPInstallLocation"
             Property="ARPINSTALLLOCATION"
             Value="[INSTALLFOLDER]"
             Execute="immediate"/>
+
+        <InstallUISequence>
+            <!-- After AppSearch (the registry lookup) but before costing. -->
+            <Custom Action="RestoreInstallLocationAction" After="AppSearch">NOT INSTALLFOLDER</Custom>
+        </InstallUISequence>
         <InstallExecuteSequence>
+            <Custom Action="RestoreInstallLocationAction" After="AppSearch">NOT INSTALLFOLDER</Custom>
+            <!-- Before InstallValidate so it can still adjust the component plan. -->
+            <Custom Action="PreserveForeignPathAction" Before="InstallValidate">1</Custom>
             <Custom Action="SetARPInstallLocation" After="CostFinalize">NOT REMOVE</Custom>
         </InstallExecuteSequence>
 
-        <!-- Installer wizard: Welcome, License, install-folder picker, Ready,
-             Progress, Finish. WixUI_InstallDir needs WIXUI_INSTALLDIR; the
-             license page reads WixUILicenseRtf. -->
-        <Property Id="WIXUI_INSTALLDIR" Value="INSTALLFOLDER"/>
+        <!--
+          FeatureTree UI: Welcome, License, Customize (feature tree + Browse for
+          the selected MainProgram directory), Ready, Progress, Finish. The UI
+          library also supplies the maintenance dialogs, so Add/Remove Programs
+          provides Change (optional integrations) and Repair.
+        -->
         <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtf)"/>
-        <UIRef Id="WixUI_InstallDir"/>
+        <UIRef Id="WixUI_FeatureTree"/>
         <UIRef Id="WixUI_ErrorProgressText"/>
     </Product>
 </Wix>

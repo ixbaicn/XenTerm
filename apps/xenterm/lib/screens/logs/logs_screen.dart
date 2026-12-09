@@ -71,6 +71,7 @@ class _LogsScreenState extends State<LogsScreen> {
       _open = entry;
       _content = null;
       _reading = true;
+      _error = null;
     });
     try {
       final content = await (widget.readLog ?? readSessionLogFromCore)(
@@ -80,6 +81,7 @@ class _LogsScreenState extends State<LogsScreen> {
       setState(() {
         _content = content;
         _reading = false;
+        _error = null;
       });
     } catch (error) {
       if (!mounted) return;
@@ -136,6 +138,28 @@ class _LogsScreenState extends State<LogsScreen> {
     final theme = Theme.of(context);
     return LayoutBuilder(
       builder: (context, constraints) {
+        final narrow = constraints.maxWidth < XtBreakpoints.compact;
+        void closeViewer() => setState(() {
+          _open = null;
+          _content = null;
+        });
+        // Below the compact breakpoint the two panes stop sharing the window:
+        // the viewer takes over the whole page (with a back button) instead of
+        // squeezing a ~200px list beside it.
+        if (narrow && _open != null) {
+          return _LogViewer(
+            entry: _open!,
+            content: _content,
+            reading: _reading,
+            // The full-page viewer replaces the list, so failures (bad read,
+            // failed delete) must be surfaced here or they would be invisible.
+            error: _error,
+            onRetry: _error == null ? null : () => _openLog(_open!),
+            narrow: true,
+            onDelete: () => _delete(_open!),
+            onClose: closeViewer,
+          );
+        }
         // The viewer takes at most 560px and always leaves the list room to
         // breathe, so a 940px-wide window keeps both panes usable.
         final viewerWidth = (constraints.maxWidth - 420).clamp(320.0, 560.0);
@@ -175,18 +199,28 @@ class _LogsScreenState extends State<LogsScreen> {
                             ],
                           ),
                         ),
-                        IconToggleButton(
-                          icon: LucideIcons.refreshCw,
-                          onPressed: () => _reload(),
-                        ),
-                        if (_logs.isNotEmpty) ...[
-                          const SizedBox(width: 6),
+                        if (narrow)
+                          _LogsOverflowMenu(
+                            hasLogs: _logs.isNotEmpty,
+                            onRefresh: () => _reload(),
+                            onClear: () => setState(() => _confirmClear = true),
+                          )
+                        else ...[
                           IconToggleButton(
-                            key: const ValueKey('logs-clear'),
-                            icon: LucideIcons.trash2,
-                            onPressed: () =>
-                                setState(() => _confirmClear = !_confirmClear),
+                            key: const ValueKey('logs-refresh'),
+                            icon: LucideIcons.refreshCw,
+                            onPressed: () => _reload(),
                           ),
+                          if (_logs.isNotEmpty) ...[
+                            const SizedBox(width: 6),
+                            IconToggleButton(
+                              key: const ValueKey('logs-clear'),
+                              icon: LucideIcons.trash2,
+                              onPressed: () => setState(
+                                () => _confirmClear = !_confirmClear,
+                              ),
+                            ),
+                          ],
                         ],
                       ],
                     ),
@@ -244,7 +278,23 @@ class _LogsScreenState extends State<LogsScreen> {
                     padding: EdgeInsets.symmetric(horizontal: 34),
                     child: XtDivider(),
                   ),
-                  Expanded(child: _body(theme)),
+                  Expanded(
+                    // Right-clicking the empty part of the list refreshes it;
+                    // a row's own menu wins when the click lands on a row.
+                    child: XtContextMenu(
+                      items: [
+                        XtMenuItem(
+                          label: 'Refresh',
+                          icon: LucideIcons.refreshCw,
+                          onSelected: () => _reload(),
+                        ),
+                      ],
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        child: _body(theme, narrow: narrow),
+                      ),
+                    ),
+                  ),
                 ],
               ),
             ),
@@ -255,11 +305,10 @@ class _LogsScreenState extends State<LogsScreen> {
                   entry: _open!,
                   content: _content,
                   reading: _reading,
+                  error: _error,
+                  onRetry: _error == null ? null : () => _openLog(_open!),
                   onDelete: () => _delete(_open!),
-                  onClose: () => setState(() {
-                    _open = null;
-                    _content = null;
-                  }),
+                  onClose: closeViewer,
                 ),
               ),
           ],
@@ -268,7 +317,7 @@ class _LogsScreenState extends State<LogsScreen> {
     );
   }
 
-  Widget _body(ThemeData theme) {
+  Widget _body(ThemeData theme, {bool narrow = false}) {
     if (_loading) {
       return Center(
         child: Text(
@@ -311,14 +360,80 @@ class _LogsScreenState extends State<LogsScreen> {
       padding: const EdgeInsets.symmetric(horizontal: 34, vertical: 4),
       children: [
         for (final entry in _logs)
-          _LogRow(
-            key: ValueKey('log-${entry.file}'),
-            entry: entry,
-            selected: _open?.file == entry.file,
-            onTap: () => _openLog(entry),
-            onDelete: () => _delete(entry),
+          // Each row repaints on its own hover; keep that out of the list's
+          // layer so mousing over one row never repaints the whole transcript
+          // list.
+          RepaintBoundary(
+            child: _LogRow(
+              key: ValueKey('log-${entry.file}'),
+              entry: entry,
+              selected: _open?.file == entry.file,
+              onTap: () => _openLog(entry),
+              onDelete: () => _delete(entry),
+              onRefresh: () => _reload(silent: true),
+              compact: narrow,
+            ),
           ),
       ],
+    );
+  }
+}
+
+/// The compact toolbar's overflow menu: refresh and "delete all" live here once
+/// the header is too narrow to show both icon buttons next to the title.
+///
+/// Right-aligned triggers used to need a local right-anchored follower so the
+/// popup did not leave the window. [XtPopupAnchor] now clamps every popup to
+/// the window, so this is just the shared anchor with `alignEnd`.
+class _LogsOverflowMenu extends StatelessWidget {
+  final bool hasLogs;
+  final VoidCallback onRefresh;
+  final VoidCallback onClear;
+
+  const _LogsOverflowMenu({
+    required this.hasLogs,
+    required this.onRefresh,
+    required this.onClear,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return XtPopupAnchor(
+      alignEnd: true,
+      gap: 8,
+      maxWidth: 200,
+      builder: (context, open, toggle) => XtIconButton(
+        key: const ValueKey('logs-overflow'),
+        icon: LucideIcons.ellipsis,
+        tooltip: AppLanguage.tr(context, 'More actions'),
+        selected: open,
+        onPressed: toggle,
+      ),
+      overlayBuilder: (context, close) => XtMenuPopup(
+        width: 200,
+        children: [
+          XtMenuEntry(
+            key: const ValueKey('logs-overflow-refresh'),
+            icon: LucideIcons.refreshCw,
+            label: AppLanguage.tr(context, 'Refresh'),
+            onTap: () {
+              close();
+              onRefresh();
+            },
+          ),
+          if (hasLogs)
+            XtMenuEntry(
+              key: const ValueKey('logs-overflow-clear'),
+              icon: LucideIcons.trash2,
+              label: AppLanguage.tr(context, 'Delete all'),
+              danger: true,
+              onTap: () {
+                close();
+                onClear();
+              },
+            ),
+        ],
+      ),
     );
   }
 }
@@ -328,6 +443,8 @@ class _LogRow extends StatefulWidget {
   final bool selected;
   final VoidCallback onTap;
   final VoidCallback onDelete;
+  final VoidCallback onRefresh;
+  final bool compact;
 
   const _LogRow({
     super.key,
@@ -335,6 +452,8 @@ class _LogRow extends StatefulWidget {
     required this.selected,
     required this.onTap,
     required this.onDelete,
+    required this.onRefresh,
+    this.compact = false,
   });
 
   @override
@@ -347,7 +466,7 @@ class _LogRowState extends State<_LogRow> {
   @override
   Widget build(BuildContext context) {
     final entry = widget.entry;
-    return MouseRegion(
+    final row = MouseRegion(
       onEnter: (_) => setState(() => _hover = true),
       onExit: (_) => setState(() => _hover = false),
       cursor: SystemMouseCursors.click,
@@ -396,7 +515,9 @@ class _LogRowState extends State<_LogRow> {
                   ],
                 ),
               ),
-              if (_hover)
+              // The hover delete chip stays out of narrow rows; the row's
+              // context menu still exposes Delete without crowding the text.
+              if (_hover && !widget.compact)
                 XtActionButton(
                   key: ValueKey('log-row-delete-${entry.file}'),
                   icon: LucideIcons.trash2,
@@ -410,6 +531,35 @@ class _LogRowState extends State<_LogRow> {
           ),
         ),
       ),
+    );
+    return XtContextMenu(
+      items: [
+        XtMenuItem(
+          label: 'Open',
+          icon: LucideIcons.fileText,
+          onSelected: widget.onTap,
+        ),
+        XtMenuItem(
+          // The core only reports the transcript's file name here, so the menu
+          // must not claim to copy a full path.
+          label: 'Copy file name',
+          icon: LucideIcons.copy,
+          onSelected: () => Clipboard.setData(ClipboardData(text: entry.file)),
+        ),
+        const XtMenuSeparator(),
+        XtMenuItem(
+          label: 'Delete',
+          icon: LucideIcons.trash2,
+          destructive: true,
+          onSelected: widget.onDelete,
+        ),
+        XtMenuItem(
+          label: 'Refresh',
+          icon: LucideIcons.refreshCw,
+          onSelected: widget.onRefresh,
+        ),
+      ],
+      child: row,
     );
   }
 
@@ -430,15 +580,25 @@ class _LogViewer extends StatelessWidget {
   final SessionLogEntry entry;
   final SessionLogContent? content;
   final bool reading;
+
+  /// Last failure (open/read/delete). Shown inside the viewer so the narrow
+  /// full-page mode still reports it; [content] stays visible when a delete
+  /// fails.
+  final String? error;
+  final VoidCallback? onRetry;
   final VoidCallback onDelete;
   final VoidCallback onClose;
+  final bool narrow;
 
   const _LogViewer({
     required this.entry,
     required this.content,
     required this.reading,
+    this.error,
+    this.onRetry,
     required this.onDelete,
     required this.onClose,
+    this.narrow = false,
   });
 
   @override
@@ -447,7 +607,9 @@ class _LogViewer extends StatelessWidget {
     return Container(
       decoration: BoxDecoration(
         color: XtColors.page(context),
-        border: Border(left: BorderSide(color: XtColors.hairline(context))),
+        border: narrow
+            ? null
+            : Border(left: BorderSide(color: XtColors.hairline(context))),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -461,6 +623,17 @@ class _LogViewer extends StatelessWidget {
             ),
             child: Row(
               children: [
+                if (narrow) ...[
+                  XtActionButton(
+                    key: const ValueKey('log-back'),
+                    icon: LucideIcons.arrowLeft,
+                    tooltip: AppLanguage.tr(context, 'Back to session logs'),
+                    height: 30,
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    onPressed: onClose,
+                  ),
+                  const SizedBox(width: 8),
+                ],
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
@@ -522,6 +695,44 @@ class _LogViewer extends StatelessWidget {
               ],
             ),
           ),
+          if (error != null)
+            Container(
+              margin: const EdgeInsets.fromLTRB(16, 10, 16, 0),
+              padding: const EdgeInsets.fromLTRB(10, 8, 8, 8),
+              decoration: BoxDecoration(
+                color: XtColors.dangerTint(context),
+                borderRadius: BorderRadius.circular(XtRadius.field),
+              ),
+              child: Row(
+                children: [
+                  Icon(
+                    LucideIcons.circleAlert,
+                    size: 15,
+                    color: XtColors.dangerText(context),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      AppLanguage.tr(context, error!),
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: XtColors.dangerText(context),
+                      ),
+                    ),
+                  ),
+                  if (onRetry != null) ...[
+                    const SizedBox(width: 8),
+                    XtActionButton(
+                      key: const ValueKey('log-retry'),
+                      label: AppLanguage.tr(context, 'Retry'),
+                      variant: XtActionVariant.secondary,
+                      height: 26,
+                      onPressed: onRetry,
+                    ),
+                  ],
+                ],
+              ),
+            ),
           Expanded(
             child: Padding(
               padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
@@ -540,6 +751,9 @@ class _LogViewer extends StatelessWidget {
                           ),
                         ),
                       )
+                    : (content == null && error != null)
+                    // The banner above already carries the failure and Retry.
+                    ? const SizedBox.shrink()
                     : (content?.text.isEmpty ?? true)
                     ? Center(
                         child: Padding(

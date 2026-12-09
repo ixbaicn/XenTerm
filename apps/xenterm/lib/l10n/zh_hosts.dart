@@ -23,6 +23,8 @@ const Map<String, String> zhHosts = <String, String>{
   'Hosts saved by the XenTerm core appear here.': '由 XenTerm 核心保存的主机会显示在这里。',
   'Could not load hosts': '无法加载主机',
   'Connect': '连接',
+  'Save & Connect': '保存并连接',
+  'Saved, but the host list could not be refreshed.': '已保存，但主机列表刷新失败。',
   'Serial': '串口',
   'No new hosts to import': '没有可导入的新主机',
   'Imported 1 host': '已导入 1 台主机',

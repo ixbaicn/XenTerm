@@ -19,9 +19,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::config::{ConfigStore, SessionKind};
 use crate::session::protocol::{
     CredentialReply, CredentialResponder, HostKeyResponder, MfaResponder, ResourceMonitorState,
-    RuntimeTunnelInfo, SessionEvent, SessionHandle,
+    RuntimeTunnelInfo, SessionEvent, SessionHandle, ZmodemFilesResponder, ZmodemReceiveResponder,
 };
-use crate::terminal::{TerminalCell, TerminalColor, TerminalEngine};
+use crate::terminal::encode_pasted_text;
+use crate::terminal::{
+    encode_mouse_event, mouse_report, push_json_string, MouseEventKind, MouseProtocolMode,
+    TerminalEngine,
+};
 use serde_json::{json, Value};
 
 /// One pending blocking prompt (host key / credentials / MFA), answered by the
@@ -46,6 +50,14 @@ enum PendingPrompt {
         prompt: String,
         echo: bool,
         responder: MfaResponder,
+    },
+    ZmodemFiles {
+        responder: ZmodemFilesResponder,
+    },
+    ZmodemReceive {
+        name: String,
+        size: u64,
+        responder: ZmodemReceiveResponder,
     },
 }
 
@@ -114,6 +126,11 @@ impl SessionLog {
 pub struct TerminalSession {
     handle: SessionHandle,
     engine: Mutex<TerminalEngine>,
+    /// Bumped for every screen change (PTY output, resize): the Flutter pane
+    /// polls this to tell interactive output from metadata-only churn.
+    grid_version: AtomicU64,
+    /// Bumped for any state change, including metadata (status, prompts,
+    /// resource samples, detected OS, tunnels).
     version: AtomicU64,
     status: Mutex<String>,
     closed: Mutex<Option<String>>,
@@ -150,25 +167,16 @@ fn resource_state_name(state: ResourceMonitorState) -> &'static str {
     }
 }
 
-fn color_json(color: TerminalColor) -> Value {
-    match color {
-        TerminalColor::Default => Value::Null,
-        TerminalColor::Idx(index) => json!({ "idx": index }),
-        TerminalColor::Rgb(r, g, b) => json!({ "rgb": [r, g, b] }),
+fn pending_prompt_json(entry: &PromptEntry) -> Option<Value> {
+    let expired = match &entry.prompt {
+        PendingPrompt::ZmodemFiles { responder } => responder.is_cancelled(),
+        PendingPrompt::ZmodemReceive { responder, .. } => responder.is_cancelled(),
+        _ => false,
+    };
+    if expired {
+        return None;
     }
-}
-
-fn style_json(cell: &TerminalCell) -> Value {
-    json!({
-        "fg": color_json(cell.fgcolor()),
-        "bg": color_json(cell.bgcolor()),
-        "b": cell.bold(),
-        "i": cell.inverse(),
-    })
-}
-
-fn pending_prompt_json(entry: &PromptEntry) -> Value {
-    match &entry.prompt {
+    Some(match &entry.prompt {
         PendingPrompt::HostKey {
             host,
             port,
@@ -205,6 +213,25 @@ fn pending_prompt_json(entry: &PromptEntry) -> Value {
             "prompt": prompt,
             "echo": echo,
         }),
+        PendingPrompt::ZmodemFiles { .. } => json!({
+            "id": entry.id,
+            "kind": "zmodem_files",
+        }),
+        PendingPrompt::ZmodemReceive { name, size, .. } => json!({
+            "id": entry.id,
+            "kind": "zmodem_receive",
+            "name": name,
+            "size": size,
+        }),
+    })
+}
+
+/// Append an optional `serde_json::Value` (small metadata such as the pending
+/// prompt or the resource sample) to a snapshot that is already being written.
+fn push_json_value(out: &mut String, value: Option<&Value>) {
+    match value.and_then(|value| serde_json::to_string(value).ok()) {
+        Some(encoded) => out.push_str(&encoded),
+        None => out.push_str("null"),
     }
 }
 
@@ -292,6 +319,7 @@ impl TerminalSession {
         let session = Arc::new(TerminalSession {
             handle,
             engine: Mutex::new(TerminalEngine::new(rows, cols, scrollback)),
+            grid_version: AtomicU64::new(1),
             version: AtomicU64::new(1),
             status: Mutex::new(String::new()),
             closed: Mutex::new(None),
@@ -323,6 +351,7 @@ impl TerminalSession {
                                     log.output(&text);
                                 }
                             }
+                            pump.grid_version.fetch_add(1, Ordering::SeqCst);
                             pump.version.fetch_add(1, Ordering::SeqCst);
                         }
                         SessionEvent::Status(status) => {
@@ -393,6 +422,55 @@ impl TerminalSession {
                                 echo,
                                 responder,
                             });
+                        }
+                        SessionEvent::ZmodemUploadPrompt { responder } => {
+                            pump.set_prompt(PendingPrompt::ZmodemFiles { responder });
+                        }
+                        SessionEvent::ZmodemReceivePrompt {
+                            name,
+                            size,
+                            responder,
+                        } => {
+                            pump.set_prompt(PendingPrompt::ZmodemReceive {
+                                name,
+                                size,
+                                responder,
+                            });
+                        }
+                        SessionEvent::SftpTransfer {
+                            name,
+                            is_upload,
+                            transferred,
+                            total,
+                            state,
+                            msg,
+                            ..
+                        } => {
+                            // ZMODEM transfers report through the same event
+                            // SFTP uses; the terminal has no transfer strip, so
+                            // project them into the status line the tools panel
+                            // already draws.
+                            let text = match state {
+                                1 => {
+                                    format!("{} {name}", if is_upload { "✓ ↑" } else { "✓ ↓" })
+                                }
+                                2 => format!("✗ {name}: {msg}"),
+                                _ => {
+                                    let percent = if total > 0 {
+                                        (transferred.saturating_mul(100) / total).min(100)
+                                    } else {
+                                        0
+                                    };
+                                    format!(
+                                        "{} {name} {percent}%",
+                                        if is_upload { "↑" } else { "↓" }
+                                    )
+                                }
+                            };
+                            if let Ok(mut slot) = pump.status.lock() {
+                                *slot = text;
+                            }
+                            pump.version.fetch_add(1, Ordering::SeqCst);
                         }
                         SessionEvent::ResourceStats {
                             cpu_sampled,
@@ -487,61 +565,65 @@ impl TerminalSession {
         self.version.load(Ordering::SeqCst)
     }
 
+    /// Change counter for the visible grid only (PTY output and resize).
+    ///
+    /// Metadata bumps — the 2 s resource sample, status text, detected OS,
+    /// tunnel state, prompts — advance [Self::version] but not this one. A
+    /// frontend uses it to tell "the terminal is producing output" from "a
+    /// background counter ticked", so an idle pane can stay off the vsync
+    /// pump while still refreshing its resource panel.
+    pub fn grid_version(&self) -> u64 {
+        self.grid_version.load(Ordering::SeqCst)
+    }
+
     /// Compact JSON screen for the renderer: rows of styled runs plus cursor,
     /// modes, status, close reason and any pending prompt.
+    ///
+    /// The grid — the only part proportional to the window size — is written
+    /// straight out of the engine into a pre-sized buffer, and the engine lock
+    /// is released before the metadata is appended. The pump thread needs that
+    /// lock to feed PTY output, so doing the whole snapshot under it (the
+    /// obvious implementation) delays the next output chunk and is felt as
+    /// input latency on top of the snapshot's own cost.
     pub fn snapshot_json(&self) -> String {
-        let engine = match self.engine.lock() {
-            Ok(engine) => engine,
-            Err(poisoned) => poisoned.into_inner(),
+        let (
+            rows,
+            cols,
+            cursor_row,
+            cursor_col,
+            cursor_hidden,
+            application_cursor,
+            alternate,
+            mouse_tracking,
+            scroll_offset,
+            history_rows,
+            rows_json,
+        ) = {
+            let engine = match self.engine.lock() {
+                Ok(engine) => engine,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let (rows, cols) = engine.size();
+            let (cursor_row, cursor_col) = engine.cursor_position();
+            (
+                rows,
+                cols,
+                cursor_row,
+                cursor_col,
+                engine.cursor_hidden(),
+                engine.application_cursor(),
+                engine.alternate_screen(),
+                engine.mouse_protocol_mode() != MouseProtocolMode::None,
+                engine.display_offset(),
+                engine.scrollback_len(),
+                engine.snapshot_rows_json(),
+            )
         };
-        let (rows, cols) = engine.size();
-        let (cursor_row, cursor_col) = engine.cursor_position();
-        let mut out_rows = Vec::with_capacity(rows as usize);
-        for row in 0..rows {
-            let mut text = String::new();
-            let mut runs: Vec<Value> = Vec::new();
-            let mut run_text = String::new();
-            let mut run_cells = 0usize;
-            let mut run_style: Option<Value> = None;
-            for col in 0..cols {
-                let cell = engine.cell(row, col);
-                if let Some(ref cell) = cell {
-                    if cell.is_wide_continuation() {
-                        continue;
-                    }
-                }
-                let style = cell.as_ref().map(style_json);
-                let contents = cell
-                    .as_ref()
-                    .map(|cell| cell.contents())
-                    .unwrap_or_else(|| " ".to_string());
-                let cells = if cell.as_ref().map(|c| c.is_wide()).unwrap_or(false) {
-                    2
-                } else {
-                    1
-                };
-                if run_style.as_ref() != style.as_ref() {
-                    if let Some(previous) = run_style.take() {
-                        runs.push(json!({ "t": run_text, "c": run_cells, "s": previous }));
-                    }
-                    run_style = style;
-                    run_text = String::new();
-                    run_cells = 0;
-                }
-                run_cells += cells;
-                run_text.push_str(&contents);
-                text.push_str(&contents);
-            }
-            if let Some(previous) = run_style.take() {
-                runs.push(json!({ "t": run_text, "c": run_cells, "s": previous }));
-            }
-            out_rows.push(json!({ "text": text, "runs": runs }));
-        }
         let prompt = self
             .prompt
             .lock()
             .ok()
-            .and_then(|slot| slot.as_ref().map(pending_prompt_json));
+            .and_then(|slot| slot.as_ref().and_then(pending_prompt_json));
         let status = self
             .status
             .lock()
@@ -559,22 +641,37 @@ impl TerminalSession {
             .lock()
             .map(|slot| slot.clone())
             .unwrap_or_default();
-        json!({
-            "rows": out_rows,
-            "cols": cols,
-            "rowCount": rows,
-            "cursor": [cursor_row, cursor_col],
-            "cursorHidden": engine.cursor_hidden(),
-            "applicationCursor": engine.application_cursor(),
-            "alternate": engine.alternate_screen(),
-            "status": status,
-            "closed": closed,
-            "prompt": prompt,
-            "resource": resource,
-            "resourceState": resource_state,
-            "remoteOs": remote_os,
-        })
-        .to_string()
+
+        let mut out = String::with_capacity(rows_json.len() + 256);
+        out.push_str("{\"rows\":");
+        out.push_str(&rows_json);
+        out.push_str(&format!(
+            ",\"cols\":{cols},\"rowCount\":{rows},\
+             \"cursor\":[{cursor_row},{cursor_col}],\
+             \"cursorHidden\":{cursor_hidden},\
+             \"applicationCursor\":{application_cursor},\
+             \"alternate\":{alternate},\
+             \"mouseTracking\":{mouse_tracking},\
+             \"scrollOffset\":{scroll_offset},\
+             \"historyRows\":{history_rows}"
+        ));
+        out.push_str(",\"status\":");
+        push_json_string(&mut out, &status);
+        out.push_str(",\"closed\":");
+        match &closed {
+            Some(reason) => push_json_string(&mut out, reason),
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"prompt\":");
+        push_json_value(&mut out, prompt.as_ref());
+        out.push_str(",\"resource\":");
+        push_json_value(&mut out, resource.as_ref());
+        out.push_str(",\"resourceState\":");
+        push_json_string(&mut out, &resource_state);
+        out.push_str(",\"remoteOs\":");
+        push_json_string(&mut out, &remote_os);
+        out.push('}');
+        out
     }
 
     /// This session's live port-forward tunnels, as a JSON array. Empty until
@@ -609,15 +706,103 @@ impl TerminalSession {
         self.handle.send_raw(bytes.to_vec());
     }
 
+    /// Sends a clipboard paste with the session's bracketed-paste mode
+    /// honoured and newlines normalised the way the terminal expects.
+    pub fn paste(&self, text: &str) {
+        let bracketed = {
+            let engine = match self.engine.lock() {
+                Ok(engine) => engine,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            engine.bracketed_paste()
+        };
+        let bytes = encode_pasted_text(text, bracketed);
+        if !bytes.is_empty() {
+            self.handle.send_raw(bytes);
+        }
+    }
+
+    /// Scrolls the terminal viewport by `lines` rows.
+    ///
+    /// Positive values go back into the scrollback, negative ones return
+    /// toward the live prompt; the core clamps to the available history and
+    /// refuses to move on the alternate screen (a full-screen application owns
+    /// its own view). Returns whether the visible grid actually moved, so the
+    /// caller can skip a refresh when a wheel tick hits either end.
+    pub fn scroll_lines(&self, lines: i32) -> bool {
+        if lines == 0 {
+            return false;
+        }
+        let moved = {
+            let mut engine = match self.engine.lock() {
+                Ok(engine) => engine,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            engine.scroll_lines(lines)
+        };
+        if moved {
+            // Scrolling replaces the visible rows: the frontend polls the grid
+            // counter to know when to repaint, so advance it like PTY output
+            // and resize do.
+            self.grid_version.fetch_add(1, Ordering::SeqCst);
+            self.version.fetch_add(1, Ordering::SeqCst);
+        }
+        moved
+    }
+
+    /// Forward one pointer gesture to the remote application.
+    ///
+    /// The core owns the xterm mouse encoding (X10 / SGR / UTF-8) and the
+    /// per-mode filtering, so the frontend only says what the user did in grid
+    /// cells and never has to track 1000/1002/1003 state itself. Returns false
+    /// when the remote application is not tracking the mouse or the mode does
+    /// not report that gesture; the caller then leaves the event alone.
+    pub fn send_mouse(&self, kind: MouseEventKind, button: i32, col: i32, row: i32) -> bool {
+        let bytes = {
+            let engine = match self.engine.lock() {
+                Ok(engine) => engine,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let mode = engine.mouse_protocol_mode();
+            let Some((encoded_button, release)) = mouse_report(mode, kind, button) else {
+                return false;
+            };
+            let (rows, cols) = engine.size();
+            let encoding = engine.mouse_protocol_encoding();
+            encode_mouse_event(encoded_button, release, col, row, cols, rows, encoding)
+        };
+        self.handle.send_raw(bytes);
+        true
+    }
+
     pub fn resize(&self, cols: u16, rows: u16) {
         if let Ok(mut engine) = self.engine.lock() {
             engine.resize(rows, cols);
         }
         self.handle.resize(cols as u32, rows as u32);
+        self.grid_version.fetch_add(1, Ordering::SeqCst);
         self.version.fetch_add(1, Ordering::SeqCst);
     }
 
     pub fn close(&self) {
+        // A pump blocked on a ZMODEM prompt otherwise holds the session and
+        // its SSH channel for the full timeout; cancelling the responder
+        // unblocks it so the queued Close command runs.
+        if let Ok(mut slot) = self.prompt.lock() {
+            if let Some(entry) = slot.take() {
+                match entry.prompt {
+                    PendingPrompt::ZmodemFiles { responder } => responder.cancel(),
+                    PendingPrompt::ZmodemReceive { responder, .. } => responder.cancel(),
+                    other => {
+                        *slot = Some(PromptEntry {
+                            id: entry.id,
+                            prompt: other,
+                        })
+                    }
+                }
+            }
+        }
+        self.version.fetch_add(1, Ordering::SeqCst);
         self.handle.close();
     }
 
@@ -661,8 +846,53 @@ impl TerminalSession {
                     responder.respond(None);
                 }
             }
+            PendingPrompt::ZmodemFiles { responder } => {
+                // The generic prompt answer has no file list; treat it as a
+                // cancel so the blocked `rz` never waits for an answer that
+                // cannot arrive through this path.
+                responder.respond(None);
+            }
+            PendingPrompt::ZmodemReceive { responder, .. } => {
+                responder.respond(accept);
+            }
         }
         self.version.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Answers a pending `rz` upload prompt with the files the user picked.
+    /// `None` cancels the transfer. Returns false when the prompt id no longer
+    /// matches (missing prompt, already answered, or not a file prompt).
+    pub fn answer_transfer_files(&self, id: u64, files: Option<Vec<String>>) -> bool {
+        let entry = self.prompt.lock().ok().and_then(|mut slot| {
+            let matches = matches!(
+                slot.as_ref(),
+                Some(PromptEntry {
+                    id: prompt_id,
+                    prompt: PendingPrompt::ZmodemFiles { .. },
+                }) if *prompt_id == id
+            );
+            if matches {
+                slot.take()
+            } else {
+                None
+            }
+        });
+        let Some(entry) = entry else { return false };
+        let PendingPrompt::ZmodemFiles { responder } = entry.prompt else {
+            return false;
+        };
+        if responder.is_cancelled() {
+            return false;
+        }
+        let files = files.map(|paths| {
+            paths
+                .into_iter()
+                .map(std::path::PathBuf::from)
+                .collect::<Vec<_>>()
+        });
+        responder.respond(files);
+        self.version.fetch_add(1, Ordering::SeqCst);
+        true
     }
 }
 
@@ -1396,6 +1626,8 @@ impl SftpSession {
                     responder.respond(None);
                 }
             }
+            PendingPrompt::ZmodemFiles { responder } => responder.respond(None),
+            PendingPrompt::ZmodemReceive { responder, .. } => responder.respond(false),
         }
         self.version.fetch_add(1, Ordering::SeqCst);
     }
@@ -1455,7 +1687,7 @@ impl SftpSession {
             .prompt
             .lock()
             .ok()
-            .and_then(|slot| slot.as_ref().map(pending_prompt_json));
+            .and_then(|slot| slot.as_ref().and_then(pending_prompt_json));
         json!({
             "path": state.path,
             "entries": entries,

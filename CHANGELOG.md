@@ -24,21 +24,46 @@ rewrite and are kept for reference only.
 - **全新 Flutter 桌面界面** / A new Flutter desktop UI replaces the previous interface; hosts, terminal, SFTP, keychain, tunnels, snippets, known hosts, logs and settings all run on the new shell.
 - **单色主题** / A neutral monochrome theme: a 12-step grey scale on black with a white accent, plus a light theme.
 - **统一组件** / One shared component set for inputs, selects, buttons and dialogs across every screen.
-- **Windows MSI 安装包** / A Windows MSI installer alongside the portable zip; it creates Start-menu and desktop shortcuts with the real XenTerm icon.
+- **Windows MSI 安装包** / A Windows MSI installer alongside the portable zip: a per-machine install into the system-declared Program Files folder, an optional feature tree for the Start-menu shortcut, desktop shortcut and system PATH entry (all selected by default), silent install with `ADDLOCAL`/`REMOVE` and a custom `INSTALLFOLDER`, and Change/Repair/uninstall from Apps & features.
+- **Windows 安装器状态与安全边界** / The installer records the install directory in `HKLM\SOFTWARE\XenTerm` for upgrades, repair and Change, owns only the PATH entry it added (a pre-existing PATH entry is never removed), and keeps `%APPDATA%` user data on uninstall.
 - **界面语言选择** / A persisted interface-language choice (English / 简体中文) in Settings, covering the navigation rail and the Settings screen.
+- **ZMODEM 桌面端支持** / ZMODEM transfers in the desktop UI: `sz` asks for confirmation and then downloads into the download folder, with progress in the terminal status line, and `rz` asks for local files with a native file picker before uploading over the existing PTY.
+- **WebDAV 手动同步** / Manual WebDAV sync of connections in Settings → Sync: upload the encrypted configuration or download and import it, with URL/account/remote-path settings.
+- **命令栏与历史** / An optional terminal command bar with a persisted history (↑/↓ recall, clear), saved through the same profile as the CLI and MCP.
+- **更新检查** / An update check against GitHub Releases: Settings → About can check on demand, and with automatic checks enabled a newer build is announced at startup with a link.
+- **桌面右键菜单与响应式布局** / Desktop context menus across hosts, SFTP files, tabs, logs, credentials, snippets and forwards; double-click opens, terminal Ctrl+Shift+C/V copy/paste, and every screen now adapts down to a 600px window (SFTP tree/browser, panels, tab strips and tool panels collapse instead of overflowing).
+- **SFTP 桌面化** / The SFTP view was rebuilt around desktop semantics: single-click selects, double-click opens, keyboard navigation (Enter/Backspace/Delete/F5), right-click actions, transfer progress isolated from the file list, and a responsive tree/list/preview layout.
+
+- **桌面端鼠标追踪** / Mouse tracking in the desktop terminal: clicks, drags and wheel scrolls are encoded by the Rust core (X10 / SGR / UTF-8) and forwarded to applications that request mouse reporting, with a Settings → Terminal switch to keep pointer events local.
+- **设置 → MCP** / A Settings → MCP page for the MCP service: enable it, choose restricted/full access, gate saved credentials, commands and file transfers independently, and opt into execution history with a retention period.
+- **下载询问设置** / An "Always ask where to save downloads" switch in Settings → SFTP; when off, the configured download folder is used directly.
 
 ### Changed / 改进
+- **终端输入与窗口缩放更顺滑** / Smoother terminal input and window resizing: the Flutter pane now pulls frames on a vsync-aligned pump (key echo appears within one frame instead of waiting for a 60 ms timer), replays a cached painted frame while the window is resized or zoomed, coalesces PTY resizes during native window transitions, and the Rust core writes the screen snapshot JSON directly into a pre-sized buffer (no per-cell `serde_json::Value` tree and a shorter engine-lock hold).
+- **主机详情改为可调整的分割面板** / The host details panel is now a split pane instead of an overlay: the host grid reflows beside it, the divider between them can be dragged to change the panel width (300–560px, bounded so the grid keeps room), and the panel still slides in with a composited transform so the animation does not relayout the grid per frame.
+- **主机详情主操作改为“保存并连接”** / The details panel now has one primary action, "Save & Connect": it persists the edited fields (creating the stored row first for a draft) and then opens the session. The redundant header save button was removed.
 - **仓库重组** / The repository is organised around `crates/xenterm` (Rust core) and `apps/xenterm` (Flutter UI), with the FFI bridge in `apps/xenterm/native`.
 - **文档与工作流整理** / Documentation and workflows refreshed: new README, a condensed CHANGELOG, updated third-party notices, and release automation for the new layout.
+- **Windows MSI 不再写死安装路径** / The Windows MSI defaults to the system-declared Program Files folder and restores a custom `INSTALLFOLDER` from `HKLM\SOFTWARE\XenTerm` for upgrades, repair and Change.
+- **MSI 构建依赖 cl.exe** / Building the MSI now compiles its two immediate custom actions with the MSVC toolchain that the Flutter Windows desktop build already requires; WiX 3.14.1 is still installed by `scripts/install-wix.ps1`.
+- **桥接设置面扩展** / The FFI settings surface now also carries mouse forwarding, the download-prompt preference and the MCP permission gates, so the desktop settings page and the CLI/MCP service share one persisted configuration.
 
 ### Removed / 移除
 - **旧界面资源** / Removed the previous desktop UI sources, screenshots and component licences.
 
 ### Fixed / 修复
+- **切换标签后键盘输入错位** / Keystrokes no longer go to the previously focused hidden terminal tab: switching tabs, closing the SFTP view or returning from Home focuses the visible pane, and a hidden pane never consumes keys.
+- **重连后终端尺寸停在 80×24** / Reconnect now applies the real grid to the new PTY instead of leaving it at the initial 80×24.
+- **从详情面板连接会丢掉未保存的编辑** / Connecting from the host details panel no longer discards edited fields: the session starts from the just-saved row, an invalid draft shows its validation error instead of connecting, and a host-list refresh failure surfaces an error instead of connecting stale data. Switching hosts in the open panel also clears the previous host's typed credentials and auth choice, and Telnet hosts without a username can save and connect again.
 - **串口连接可删除** / Saved serial connections now offer the same "Remove host" action as SSH, Telnet and local sessions, from a shared drawer menu.
 - **Linux 启动找不到桥接库** / The Flutter bundle now loads `libxenterm_bridge.so` from the executable's directory instead of relying on the working directory.
 - **macOS 标题栏避让系统按钮** / The macOS titlebar now reserves the native close/minimize/zoom buttons instead of drawing the hamburger underneath them, drops the duplicate Windows-style window controls, and reclaims the inset in fullscreen.
 - **老旧 SSH 服务器 MAC 协商** / Servers that only advertise `hmac-sha1`/`hmac-sha1-etm@openssh.com` no longer fail with "No common MAC algorithm": both the shell and SFTP connections now offer those SHA-1 MACs as last-resort fallbacks after the SHA-2 set, matching OpenSSH's client defaults while keeping modern algorithms first.
+- **窄窗口弹层被裁切** / Dropdowns and menus now clamp inside the window: they flip above the anchor when there is no room below, stay within the horizontal bounds, and scroll internally when the window is short.
+- **终端无法回滚** / Mouse-wheel scrollback and Shift+PageUp/PageDown (Ctrl+Shift+Home/End) now move through the engine's scrollback with a subtle position indicator, while wheel events are still forwarded when a TUI requests mouse reporting.
+- **右键菜单堆砌** / Context menus are now one continuous panel with compact rows, inline separators and danger spacing; opening a menu closes the previous one and nested rows only show their own menu.
+- **开关尺寸偏离 MIUIX** / The settings switch now uses MIUIX's default geometry — a 49×28 track, 20px thumb, 4px inset and hover/press thumb scaling — with a disabled opacity instead of a muddy colour.
+- **beta 更新检查误判** / The beta update check compares the whole version string: a remote artifact with a newer timestamp (the same commit rebuilt by CI) is offered, while only an identical build is reported as current.
 
 ## [0.7.3] - 2026-09-07
 
