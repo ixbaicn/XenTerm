@@ -77,7 +77,10 @@ jobs:
         include:
           - { os: ubuntu-22.04, name: Linux }
           - { os: windows-latest, name: Windows }
-          - { os: macos-14, name: macOS }
+          # macos-14 has no available hosted runner in this repository
+          # (jobs are cancelled before assignment); macos-15 is the runner the
+          # Flutter desktop matrix already uses successfully.
+          - { os: macos-15, name: macOS }
     steps:
       - uses: actions/checkout@v4
       # 版本号规范 v1 §4/§7: resolve the version through the single entry
@@ -249,7 +252,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, windows-latest, macos-14]
+        # See the Rust matrix above: macos-14 is unavailable, macos-15 is not.
+        os: [ubuntu-22.04, windows-latest, macos-15]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
