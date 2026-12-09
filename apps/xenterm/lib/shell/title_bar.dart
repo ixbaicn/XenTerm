@@ -1,3 +1,9 @@
+// window_manager 0.7 moved the 0.5-compatible API to `legacy.dart` and
+// deprecates it in favour of the native `WindowManager` API. The bridge is
+// the upstream-documented migration path, so the deprecation is expected
+// here; migrating to the native API is a separate window-chrome change.
+// ignore_for_file: deprecated_member_use
+
 /// The custom titlebar: a 50px tab strip where the WHOLE bar is a drag
 /// surface (window_manager's DragToMoveArea), with the tabs, pills and window
 /// controls as interactive children on top of it.
@@ -9,7 +15,7 @@ library;
 
 import 'package:flutter/foundation.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart';
-import 'package:window_manager/window_manager.dart';
+import 'package:window_manager/legacy.dart';
 
 import '../data/hosts.dart';
 import '../l10n/app_language.dart';

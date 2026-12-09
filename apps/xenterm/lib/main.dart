@@ -1,10 +1,16 @@
+// window_manager 0.7 moved the 0.5-compatible API to `legacy.dart` and
+// deprecates it in favour of the native `WindowManager` API. The bridge is
+// the upstream-documented migration path, so the deprecation is expected
+// here; migrating to the native API is a separate window-chrome change.
+// ignore_for_file: deprecated_member_use
+
 import 'dart:io';
 
 import 'package:flutter/services.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import 'package:window_manager/window_manager.dart';
+import 'package:window_manager/legacy.dart';
 
 import 'data/hosts.dart';
 import 'l10n/app_language.dart';

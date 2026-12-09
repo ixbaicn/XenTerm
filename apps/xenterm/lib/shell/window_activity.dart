@@ -1,7 +1,13 @@
+// window_manager 0.7 moved the 0.5-compatible API to `legacy.dart` and
+// deprecates it in favour of the native `WindowManager` API. The bridge is
+// the upstream-documented migration path, so the deprecation is expected
+// here; migrating to the native API is a separate window-chrome change.
+// ignore_for_file: deprecated_member_use
+
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
-import 'package:window_manager/window_manager.dart';
+import 'package:window_manager/legacy.dart';
 
 /// Whether the native window is currently in a compositor-driven transition
 /// (live resize, zoom/maximize, minimize/restore).

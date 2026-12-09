@@ -506,7 +506,7 @@ XenTerm/
 Requirements:
 
 - **Rust** 1.88 or newer (the workspace pins its members in `Cargo.toml`)
-- **Flutter** 3.47 or newer, stable channel (CI builds with 3.47.7)
+- **Flutter** 3.50 or newer, stable channel (CI builds with 3.50.2)
 - Platform toolchains: Visual Studio C++ build tools on Windows, Xcode on macOS,
   and the GTK development packages on Linux
 
