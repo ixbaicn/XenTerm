@@ -1679,6 +1679,11 @@ pub extern "C" fn xenterm_webdav_sync(upload: i32) -> *mut c_char {
 }
 
 /// Checks GitHub Releases for a build newer than the running one.
+///
+/// The check also records the one asset it offered (if any) in the core, so
+/// the download and install entry points below take no URL or path from the
+/// UI at all. `download_url`/`asset_name`/`asset_size`/`asset_sha256` are
+/// `null` unless `available` is true.
 #[no_mangle]
 pub extern "C" fn xenterm_check_update() -> *mut c_char {
     match xenterm::update::check_for_update() {
@@ -1690,9 +1695,43 @@ pub extern "C" fn xenterm_check_update() -> *mut c_char {
                 "available": report.available,
                 "url": report.url,
                 "message": report.message,
+                "download_url": report.download_url,
+                "asset_name": report.asset_name,
+                "asset_size": report.asset_size,
+                "asset_sha256": report.asset_sha256,
             })
             .to_string(),
         ),
+        Err(error) => to_c(serde_json::json!({"ok": false, "error": error}).to_string()),
+    }
+}
+
+/// Starts downloading the update asset the last check offered. Network I/O:
+/// runs on a core-owned background thread, never on the caller's thread.
+/// Returns 1 when the download started; the failure text is in
+/// [`xenterm_update_download_status`].
+#[no_mangle]
+pub extern "C" fn xenterm_update_download_start() -> i32 {
+    match xenterm::update::start_update_download() {
+        Ok(()) => 1,
+        Err(_) => 0,
+    }
+}
+
+/// The update download state as JSON:
+/// `{"state":"idle|downloading|ready|failed","received","total","path","error"}`.
+#[no_mangle]
+pub extern "C" fn xenterm_update_download_status() -> *mut c_char {
+    to_c(xenterm::update::update_download_status())
+}
+
+/// Installs the downloaded update with the platform's native mechanism
+/// (`{"ok":true,"message":...}` or `{"ok":false,"error":...}`). The core
+/// re-verifies the SHA-256 before running anything.
+#[no_mangle]
+pub extern "C" fn xenterm_update_install() -> *mut c_char {
+    match xenterm::update::install_update() {
+        Ok(message) => to_c(serde_json::json!({"ok": true, "message": message}).to_string()),
         Err(error) => to_c(serde_json::json!({"ok": false, "error": error}).to_string()),
     }
 }

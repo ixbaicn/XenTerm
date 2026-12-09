@@ -261,6 +261,13 @@ class NativeBridge {
   late final _PtrFn _checkUpdate = _lib.lookupFunction<_PtrFnC, _PtrFn>(
     'xenterm_check_update',
   );
+  late final _VoidInt _updateDownloadStart = _lib
+      .lookupFunction<_VoidIntC, _VoidInt>('xenterm_update_download_start');
+  late final _PtrFn _updateDownloadStatus = _lib
+      .lookupFunction<_PtrFnC, _PtrFn>('xenterm_update_download_status');
+  late final _PtrFn _updateInstall = _lib.lookupFunction<_PtrFnC, _PtrFn>(
+    'xenterm_update_install',
+  );
   late final _IntPtr _webdavSync = _lib.lookupFunction<_IntPtrC, _IntPtr>(
     'xenterm_webdav_sync',
   );
@@ -720,8 +727,30 @@ class NativeBridge {
 
   /// Checks GitHub Releases for a newer build. Network I/O: call from an
   /// isolate so the UI frame is never held.
+  ///
+  /// The result also carries the downloadable asset (`download_url`,
+  /// `asset_name`, `asset_size`, `asset_sha256`) when the release published
+  /// one for this platform; the core keeps that asset privately, so the
+  /// download and install calls below take no arguments.
   Map<String, dynamic> checkForUpdate() =>
       (jsonDecode(_take(_checkUpdate())) as Map).cast<String, dynamic>();
+
+  /// Starts downloading the update asset the last check offered. Returns false
+  /// when it could not start; the reason is in [updateDownloadStatus].
+  bool startUpdateDownload() => _updateDownloadStart() == 1;
+
+  /// The native download state:
+  /// `{"state":"idle|downloading|ready|failed","received","total","path","error"}`.
+  /// This is a cheap in-process read, safe to poll once per second.
+  Map<String, dynamic> updateDownloadStatus() =>
+      (jsonDecode(_take(_updateDownloadStatus())) as Map)
+          .cast<String, dynamic>();
+
+  /// Installs the downloaded update with the platform's native mechanism.
+  /// Returns `{"ok":true,"message":...}` or `{"ok":false,"error":...}`.
+  /// Blocking (it launches an installer): run it from an isolate.
+  Map<String, dynamic> installUpdate() =>
+      (jsonDecode(_take(_updateInstall())) as Map).cast<String, dynamic>();
 
   /// Runs one manual WebDAV sync; `upload` pushes instead of fetching.
   Map<String, dynamic> webdavSync({required bool upload}) =>

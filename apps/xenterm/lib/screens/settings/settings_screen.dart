@@ -46,6 +46,16 @@ class SettingsScreen extends StatefulWidget {
   webdavSync;
   final Future<Map<String, dynamic>> Function()? checkForUpdate;
 
+  /// Test/alternate hooks for the one-click update path: start the download,
+  /// poll its native state, install it. The defaults call the real bridge
+  /// (start/install on a background isolate, status is a cheap native read).
+  /// [exitApp] exists so widget tests can assert the post-install exit without
+  /// terminating the test process; production uses [exit].
+  final Future<bool> Function()? startUpdateDownload;
+  final Future<Map<String, dynamic>> Function()? updateDownloadStatus;
+  final Future<Map<String, dynamic>> Function()? installUpdate;
+  final void Function(int code)? exitApp;
+
   const SettingsScreen({
     super.key,
     required this.lightTheme,
@@ -55,6 +65,10 @@ class SettingsScreen extends StatefulWidget {
     this.saveSettings,
     this.webdavSync,
     this.checkForUpdate,
+    this.startUpdateDownload,
+    this.updateDownloadStatus,
+    this.installUpdate,
+    this.exitApp,
   });
 
   @override
@@ -185,6 +199,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
   String? _updateStatus;
   Map<String, dynamic>? _updateResult;
 
+  // One-click update: the native download state polled every second, plus the
+  // install result. All of it resets when a new check runs.
+  Timer? _updatePoll;
+  bool _pollInFlight = false;
+  String _downloadState = 'idle';
+  bool _downloadBusy = false;
+  int _downloadReceived = 0;
+  int _downloadTotal = 0;
+  String? _downloadPath;
+  String? _downloadError;
+  bool _installBusy = false;
+  String? _installMessage;
+
   /// The core's canonical version string, resolved once.
   ///
   /// `coreVersionSync()` crosses the FFI bridge; calling it from `build` made
@@ -205,6 +232,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   @override
   void dispose() {
     _copyReset?.cancel();
+    _updatePoll?.cancel();
     widget.settings.removeListener(_changed);
     _webdavUrl.dispose();
     _webdavUsername.dispose();
@@ -366,11 +394,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Future<void> _runUpdateCheck() async {
+    _cancelUpdatePoll();
     setState(() {
       _updateBusy = true;
       _updateError = false;
       _updateStatus = null;
       _updateResult = null;
+      _resetDownloadState();
     });
     try {
       final result = await (widget.checkForUpdate ?? _checkForUpdateFromCore)();
@@ -402,9 +432,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
   }
 
-  /// The lines under "Check now": the core's message, the version pair and,
-  /// when a newer build exists, the release URL as selectable text (copying is
-  /// the only link affordance the app has — it ships without a URL launcher).
+  /// The lines under "Check now": the core's message, the version pair, the
+  /// release page (also for the manual path) and, when a newer build exists,
+  /// the one-click download/install controls.
   List<Widget> _updateDetails() {
     final result = _updateResult;
     if (result == null) return const [];
@@ -414,6 +444,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final message = (result['message'] as String?) ?? '';
     final available = result['available'] == true;
     final url = (result['url'] as String?) ?? '';
+    final canDownload =
+        available && ((result['download_url'] as String?)?.isNotEmpty ?? false);
     return [
       if (message.isNotEmpty) _SettingsText(message),
       if (current.isNotEmpty || latest.isNotEmpty)
@@ -428,7 +460,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   {'current': current, 'latest': latest},
                 ),
         ),
-      if (available && url.isNotEmpty)
+      if (url.isNotEmpty)
         Padding(
           padding: const EdgeInsets.only(top: 10),
           child: SelectableText(
@@ -439,6 +471,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
           ),
         ),
+      if (canDownload) ..._downloadControls(),
+      if (_installMessage != null)
+        _SettingsText(_installMessage!, color: XtColors.accent(context)),
+      if (_downloadError != null)
+        _SettingsText(_downloadError!, color: XtColors.danger(context)),
     ];
   }
 
@@ -464,6 +501,304 @@ class _SettingsScreenState extends State<SettingsScreen> {
       }
       return bridge.checkForUpdate();
     });
+  }
+
+  void _cancelUpdatePoll() {
+    _updatePoll?.cancel();
+    _updatePoll = null;
+  }
+
+  /// Back to "no download has started yet". Called from `setState` while a new
+  /// check runs, so a package from the previous check can never be installed.
+  void _resetDownloadState() {
+    _cancelUpdatePoll();
+    _downloadState = 'idle';
+    _downloadBusy = false;
+    _downloadReceived = 0;
+    _downloadTotal = 0;
+    _downloadPath = null;
+    _downloadError = null;
+    _installBusy = false;
+    _installMessage = null;
+  }
+
+  /// Starts the native download and then polls its state once per second
+  /// until it is `ready` or `failed`.
+  Future<void> _startUpdateDownload() async {
+    final result = _updateResult;
+    if (result == null || result['available'] != true) return;
+    _cancelUpdatePoll();
+    setState(() {
+      _downloadBusy = true;
+      _downloadState = 'downloading';
+      _downloadReceived = 0;
+      _downloadTotal = (result['asset_size'] as num?)?.toInt() ?? 0;
+      _downloadPath = null;
+      _downloadError = null;
+      _installMessage = null;
+    });
+    try {
+      final started =
+          await (widget.startUpdateDownload ?? _startUpdateDownloadFromCore)();
+      if (!mounted) return;
+      if (!started) {
+        // The core records why in its status (no plan, unsafe URL, ...).
+        await _pollUpdateStatus();
+        return;
+      }
+      _updatePoll = Timer.periodic(
+        const Duration(seconds: 1),
+        (_) => unawaited(_pollUpdateStatus()),
+      );
+      await _pollUpdateStatus();
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _downloadBusy = false;
+        _downloadState = 'failed';
+        _downloadError = '$error';
+      });
+    }
+  }
+
+  /// Reads the native status once and stops polling at a terminal state.
+  /// The native read is an in-process JSON snapshot, cheap enough for a 1s
+  /// Timer; the actual transfer runs on a native thread.
+  Future<void> _pollUpdateStatus() async {
+    if (_pollInFlight) return;
+    _pollInFlight = true;
+    try {
+      final status =
+          await (widget.updateDownloadStatus ??
+              _updateDownloadStatusFromCore)();
+      if (!mounted) return;
+      final state = (status['state'] as String?) ?? 'failed';
+      final received = (status['received'] as num?)?.toInt() ?? 0;
+      final total = (status['total'] as num?)?.toInt() ?? 0;
+      setState(() {
+        _downloadState = state;
+        _downloadReceived = received;
+        _downloadTotal = total;
+        _downloadPath = status['path'] as String?;
+        _downloadError = status['error'] as String?;
+        _downloadBusy = state == 'downloading';
+        if (state == 'ready' || state == 'failed') {
+          _cancelUpdatePoll();
+        }
+      });
+    } catch (error) {
+      if (!mounted) return;
+      _cancelUpdatePoll();
+      setState(() {
+        _downloadBusy = false;
+        _downloadState = 'failed';
+        _downloadError = '$error';
+      });
+    } finally {
+      _pollInFlight = false;
+    }
+  }
+
+  /// Installs the verified package. Windows and macOS replace the running app,
+  /// so the process exits once the message had a frame to render; Linux asks
+  /// for a restart instead.
+  Future<void> _installUpdate() async {
+    setState(() {
+      _installBusy = true;
+      _installMessage = null;
+      _downloadError = null;
+    });
+    try {
+      final result = await (widget.installUpdate ?? _installUpdateFromCore)();
+      if (!mounted) return;
+      if (result['ok'] != true) {
+        setState(() {
+          _installBusy = false;
+          _downloadError =
+              (result['error'] as String?) ??
+              AppLanguage.tr(context, 'The update could not be installed');
+        });
+        return;
+      }
+      final message = (result['message'] as String?) ?? '';
+      setState(() {
+        _installBusy = false;
+        _installMessage = message.isEmpty
+            ? AppLanguage.tr(context, 'The update has been installed.')
+            : message;
+      });
+      final quit =
+          Platform.isWindows || Platform.isMacOS || widget.exitApp != null;
+      if (quit) {
+        // Give the status a frame, then exit so the installer can replace the
+        // files this process still has open.
+        await Future<void>.delayed(const Duration(milliseconds: 600));
+        if (!mounted) return;
+        final exitApp = widget.exitApp;
+        if (exitApp != null) {
+          exitApp(0);
+        } else {
+          exit(0);
+        }
+      }
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _installBusy = false;
+        _downloadError = '$error';
+      });
+    }
+  }
+
+  static Future<bool> _startUpdateDownloadFromCore() {
+    return Isolate.run(() {
+      final bridge = NativeBridge.tryLoad();
+      if (bridge == null) {
+        throw NativeBridgeError(NativeBridge.unavailableMessage());
+      }
+      return bridge.startUpdateDownload();
+    });
+  }
+
+  static Future<Map<String, dynamic>> _updateDownloadStatusFromCore() async {
+    final bridge = NativeBridge.tryLoad();
+    if (bridge == null) {
+      throw NativeBridgeError(NativeBridge.unavailableMessage());
+    }
+    return bridge.updateDownloadStatus();
+  }
+
+  static Future<Map<String, dynamic>> _installUpdateFromCore() {
+    return Isolate.run(() {
+      final bridge = NativeBridge.tryLoad();
+      if (bridge == null) {
+        throw NativeBridgeError(NativeBridge.unavailableMessage());
+      }
+      return bridge.installUpdate();
+    });
+  }
+
+  /// "12.3 MB" for the progress line; bytes stay exact in the tooltip-less
+  /// text below it when the total is small.
+  static String _formatBytes(int bytes) {
+    const units = ['B', 'KB', 'MB', 'GB'];
+    var value = bytes.toDouble();
+    var unit = 0;
+    while (value >= 1024 && unit < units.length - 1) {
+      value /= 1024;
+      unit++;
+    }
+    final digits = unit == 0 ? 0 : (value >= 100 ? 0 : 1);
+    return '${value.toStringAsFixed(digits)} ${units[unit]}';
+  }
+
+  /// The progress / install controls under the version line. The native side
+  /// owns which package was chosen; this only reflects its state.
+  List<Widget> _downloadControls() {
+    final theme = Theme.of(context);
+    final result = _updateResult;
+    final assetSize = (result?['asset_size'] as num?)?.toInt() ?? 0;
+    final total = _downloadTotal > 0 ? _downloadTotal : assetSize;
+    final double? progress = total > 0
+        ? (_downloadReceived / total).clamp(0.0, 1.0).toDouble()
+        : null;
+    final percent = progress == null ? null : (progress * 100).floor();
+    switch (_downloadState) {
+      case 'downloading':
+        return [
+          const SizedBox(height: 12),
+          Text(
+            AppLanguage.tr(context, 'Downloading the update…'),
+            style: theme.typography.normal.copyWith(
+              fontSize: 13,
+              color: XtColors.textSecondary(context),
+            ),
+          ),
+          const SizedBox(height: 8),
+          ClipRRect(
+            borderRadius: BorderRadius.circular(3),
+            child: LinearProgressIndicator(value: progress),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            percent == null
+                ? _formatBytes(_downloadReceived)
+                : '${_formatBytes(_downloadReceived)} / '
+                      '${_formatBytes(total)} · $percent%',
+            style: theme.typography.mono.copyWith(
+              fontSize: 12,
+              color: XtColors.textSecondary(context),
+            ),
+          ),
+        ];
+      case 'ready':
+        return [
+          const SizedBox(height: 12),
+          Text(
+            AppLanguage.tr(
+              context,
+              'The update package is downloaded and SHA-256 verified.',
+            ),
+            style: theme.typography.normal.copyWith(
+              fontSize: 13,
+              color: XtColors.textSecondary(context),
+            ),
+          ),
+          if (_downloadPath != null)
+            Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: SelectableText(
+                _downloadPath!,
+                style: theme.typography.mono.copyWith(
+                  fontSize: 11,
+                  color: XtColors.textTertiary(context),
+                ),
+              ),
+            ),
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              XtActionButton(
+                key: const ValueKey('setting-update-install'),
+                label: AppLanguage.tr(context, 'Install and restart'),
+                icon: LucideIcons.play,
+                variant: XtActionVariant.primary,
+                onPressed: _installBusy ? null : _installUpdate,
+              ),
+              if (_installBusy) ...[
+                const SizedBox(width: 12),
+                const SizedBox(
+                  width: 14,
+                  height: 14,
+                  child: CircularProgressIndicator(strokeWidth: 1.5),
+                ),
+              ],
+            ],
+          ),
+        ];
+      case 'failed':
+        return [
+          const SizedBox(height: 12),
+          XtActionButton(
+            key: const ValueKey('setting-update-download'),
+            label: AppLanguage.tr(context, 'Retry download'),
+            icon: LucideIcons.refreshCw,
+            variant: XtActionVariant.secondary,
+            onPressed: _downloadBusy ? null : _startUpdateDownload,
+          ),
+        ];
+      default:
+        return [
+          const SizedBox(height: 12),
+          XtActionButton(
+            key: const ValueKey('setting-update-download'),
+            label: AppLanguage.tr(context, 'Download and install'),
+            icon: LucideIcons.download,
+            variant: XtActionVariant.primary,
+            onPressed: _downloadBusy ? null : _startUpdateDownload,
+          ),
+        ];
+    }
   }
 
   @override
@@ -753,8 +1088,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
           else if (_updateResult == null)
             const _SettingsText(
               'The check reads release metadata from GitHub. When a newer build '
-              'exists its release page is shown here; XenTerm does not download '
-              'or install updates itself.',
+              'exists, XenTerm downloads the matching package for this system, '
+              'verifies its SHA-256 and installs it without leaving the app.',
             ),
         ],
       ),

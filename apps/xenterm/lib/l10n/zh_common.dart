@@ -232,4 +232,16 @@ const Map<String, String> zhCommon = <String, String>{
   'Remote wants to send {name} ({size}) via sz': '远端请求通过 sz 发送文件 {name}（{size}）',
   'Command sent, but the history could not be saved': '命令已发送，但历史记录保存失败',
   'Copy file name': '复制文件名',
+
+  // One-click update (download + install).
+  'Download and install': '下载并安装',
+  'Downloading the update…': '正在下载更新…',
+  'Retry download': '重新下载',
+  'The update package is downloaded and SHA-256 verified.':
+      '更新包已下载并通过 SHA-256 校验。',
+  'Install and restart': '安装并重启',
+  'The update could not be installed': '更新安装失败',
+  'The update has been installed.': '更新已安装。',
+  'The update has been installed. Restart XenTerm to finish.':
+      '更新已安装，请重启 XenTerm 完成更新。',
 };
