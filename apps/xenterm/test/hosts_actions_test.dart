@@ -24,6 +24,22 @@ Future<void> _dismissPopup(WidgetTester tester) async {
 }
 
 void main() {
+  // Most tests open the details drawer: run them on a desktop-sized window so
+  // the drawer is the side split these flows were written against. Tests that
+  // need another size override the view themselves.
+  final binding = TestWidgetsFlutterBinding.ensureInitialized();
+  setUp(() {
+    binding.platformDispatcher.implicitView!.physicalSize = const Size(
+      1400,
+      900,
+    );
+    binding.platformDispatcher.implicitView!.devicePixelRatio = 1.0;
+  });
+  tearDown(() {
+    binding.platformDispatcher.implicitView!.resetPhysicalSize();
+    binding.platformDispatcher.implicitView!.resetDevicePixelRatio();
+  });
+
   testWidgets('quick connect parses user@host:port and opens the new session', (
     tester,
   ) async {
@@ -340,10 +356,12 @@ void main() {
     );
     var hosts = <Host>[host];
     List<Map<String, dynamic>>? savedTriggers;
+    Host? connected;
     await tester.pumpWidget(
       _app(
         HostsScreen(
           loadHosts: () async => hosts,
+          onConnect: (host) => connected = host,
           saveSession:
               ({
                 required id,
@@ -413,11 +431,12 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    // Persist through the header check.
-    await tester.ensureVisible(find.byIcon(LucideIcons.check));
-    await tester.tap(find.byIcon(LucideIcons.check));
+    // Persist through the primary Save & Connect action.
+    await tester.tap(find.byKey(const ValueKey('host-save-connect')));
     await tester.pumpAndSettle();
 
+    // Saving is the first half of Save & Connect; the session starts after.
+    expect(connected?.id, 't1');
     final rules = savedTriggers;
     expect(rules, isNotNull);
     expect(rules!.length, 2);
@@ -441,11 +460,13 @@ void main() {
     addTearDown(request.dispose);
     var saveCalls = 0;
     String? savedLabel;
+    Host? connected;
     await tester.pumpWidget(
       _app(
         HostsScreen(
           loadHosts: () async => hosts,
           newHostRequest: request,
+          onConnect: (host) => connected = host,
           saveSession:
               ({
                 required id,
@@ -485,8 +506,7 @@ void main() {
     await tester.pumpAndSettle();
 
     // Empty draft: the address is required — no store write.
-    await tester.ensureVisible(find.byIcon(LucideIcons.check));
-    await tester.tap(find.byIcon(LucideIcons.check));
+    await tester.tap(find.byKey(const ValueKey('host-save-connect')));
     await tester.pumpAndSettle();
     expect(saveCalls, 0);
     expect(find.text('The address is required.'), findsOneWidget);
@@ -502,8 +522,7 @@ void main() {
     );
     await tester.enterText(find.byKey(const ValueKey('label-field')), 'alpha');
     await tester.pumpAndSettle();
-    await tester.ensureVisible(find.byIcon(LucideIcons.check));
-    await tester.tap(find.byIcon(LucideIcons.check));
+    await tester.tap(find.byKey(const ValueKey('host-save-connect')));
     await tester.pumpAndSettle();
     expect(saveCalls, 0);
     expect(
@@ -514,14 +533,267 @@ void main() {
     // A distinct name saves and the create drawer closes.
     await tester.enterText(find.byKey(const ValueKey('label-field')), 'beta');
     await tester.pumpAndSettle();
-    await tester.ensureVisible(find.byIcon(LucideIcons.check));
-    await tester.tap(find.byIcon(LucideIcons.check));
+    await tester.tap(find.byKey(const ValueKey('host-save-connect')));
     await tester.pumpAndSettle();
     expect(saveCalls, 1);
     expect(savedLabel, 'beta');
+    // The connect that follows the save uses the stored row, not the draft.
+    expect(connected?.id, 'new9');
     // The drawer slid shut (its content stays mounted while it slides out of
     // view, so look through it): the saved host now shows as a card on Home.
     expect(find.text('beta'), findsWidgets);
+  });
+
+  testWidgets('Save & Connect persists first and blocks invalid drafts', (
+    tester,
+  ) async {
+    final calls = <String>[];
+    await tester.pumpWidget(
+      _app(
+        HostDetailsPanel(
+          host: Host(id: '', label: '', address: '', ephemeral: true),
+          hosts: const [],
+          onClose: () {},
+          onConnect: () => calls.add('connect'),
+          onDelete: (_) async => null,
+          onSave: (host, password, clearPassword, keyInline, clearKey) async {
+            calls.add('save:${host.address}');
+            return null;
+          },
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // The header's standalone save icon is gone; the primary action owns it.
+    expect(find.byIcon(LucideIcons.check), findsNothing);
+
+    // An invalid draft neither writes to the store nor starts a session.
+    await tester.tap(find.byKey(const ValueKey('host-save-connect')));
+    await tester.pumpAndSettle();
+    expect(calls, isEmpty);
+    expect(find.text('The address is required.'), findsOneWidget);
+
+    // A valid draft is persisted before the session starts.
+    await tester.enterText(
+      find.byKey(const ValueKey('host-address')),
+      '10.0.0.8',
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('host-save-connect')));
+    await tester.pumpAndSettle();
+    expect(calls, ['save:10.0.0.8', 'connect']);
+  });
+
+  testWidgets('only SSH requires a username before Save & Connect', (
+    tester,
+  ) async {
+    var saves = 0;
+    var connected = false;
+    Widget panel(Host host) => _app(
+      HostDetailsPanel(
+        key: ValueKey('panel-${host.protocol}'),
+        host: host,
+        hosts: const [],
+        onClose: () {},
+        onConnect: () => connected = true,
+        onDelete: (_) async => null,
+        onSave: (host, password, clearPassword, keyInline, clearKey) async {
+          saves++;
+          return null;
+        },
+      ),
+    );
+
+    // SSH drafts still need a username.
+    await tester.pumpWidget(
+      panel(
+        const Host(id: '', label: '', address: '10.0.0.7', username: ''),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('host-save-connect')));
+    await tester.pumpAndSettle();
+    expect(saves, 0);
+    expect(connected, isFalse);
+    expect(find.text('The username is required.'), findsOneWidget);
+
+    // Imported Telnet sessions may have no username, and the panel hides the
+    // field; Save & Connect must work regardless.
+    await tester.pumpWidget(
+      panel(
+        const Host(
+          id: 't1',
+          label: 'switch',
+          address: '192.168.0.2',
+          port: 23,
+          protocol: 'telnet',
+          username: '',
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('host-username')), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('host-save-connect')));
+    await tester.pumpAndSettle();
+    expect(saves, 1);
+    expect(connected, isTrue);
+  });
+
+  testWidgets('switching hosts clears typed credentials and auth choice', (
+    tester,
+  ) async {
+    var draft = const Host(id: 'a', label: 'alpha', address: '10.0.0.1');
+    String? savedPassword;
+    String? savedKeyInline;
+    bool? savedClearKey;
+    String? savedAuth;
+    await tester.pumpWidget(
+      _app(
+        StatefulBuilder(
+          builder: (context, setState) => Column(
+            children: [
+              Expanded(
+                child: HostDetailsPanel(
+                  host: draft,
+                  hosts: const [],
+                  onClose: () {},
+                  onConnect: () {},
+                  onDelete: (_) async => null,
+                  onSave: (
+                    host,
+                    password,
+                    clearPassword,
+                    keyInline,
+                    clearKey,
+                  ) async {
+                    savedPassword = password;
+                    savedKeyInline = keyInline;
+                    savedClearKey = clearKey;
+                    savedAuth = host.auth;
+                    return null;
+                  },
+                ),
+              ),
+              XtActionButton(
+                label: 'switch',
+                onPressed: () => setState(() {
+                  draft = const Host(
+                    id: 'b',
+                    label: 'beta',
+                    address: '10.0.0.2',
+                    keyPath: '/home/me/.ssh/id_ed25519',
+                  );
+                }),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const ValueKey('host-password')),
+      'secret-for-a',
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('switch'));
+    await tester.pumpAndSettle();
+
+    // Host B uses a stored key: the auth choice follows it, and neither the
+    // password nor the pasted-key buffer is carried over from host A.
+    expect(find.byKey(const ValueKey('host-password')), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('host-save-connect')));
+    await tester.pumpAndSettle();
+    expect(savedPassword, isEmpty);
+    expect(savedKeyInline, isEmpty);
+    expect(savedClearKey, isFalse);
+    expect(savedAuth, 'key');
+  });
+
+  testWidgets('a failed refresh keeps the error, skips connecting, and retries the saved row', (
+    tester,
+  ) async {
+    var hosts = <Host>[];
+    var loads = 0;
+    final saveIds = <String>[];
+    var connected = false;
+    final request = ValueNotifier<int>(0);
+    addTearDown(request.dispose);
+    await tester.pumpWidget(
+      _app(
+        HostsScreen(
+          loadHosts: () async {
+            loads++;
+            if (loads == 2) throw Exception('offline');
+            return hosts;
+          },
+          newHostRequest: request,
+          onConnect: (_) => connected = true,
+          saveSession:
+              ({
+                required id,
+                required label,
+                required address,
+                required port,
+                required username,
+                required group,
+                required kind,
+                keyPath = '',
+                keyInline = '',
+                bool? clearKey,
+                String? encoding,
+                int? baudRate,
+                int? dataBits,
+                int? stopBits,
+                String? parity,
+                String? flowControl,
+                String? password,
+                bool? clearPassword,
+                String? jumpHostId,
+                List<Map<String, dynamic>>? triggers,
+              }) async {
+                saveIds.add(id);
+                hosts = [
+                  Host(
+                    id: 'new1',
+                    label: label,
+                    address: address,
+                    username: username,
+                  ),
+                ];
+                return const CoreWriteResult(ok: true, id: 'new1');
+              },
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    request.value++;
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const ValueKey('host-address')),
+      '10.0.0.9',
+    );
+    await tester.pumpAndSettle();
+
+    // The write succeeded but the refresh did not: surface the error and do
+    // not connect with the stale (still unsaved) draft.
+    await tester.tap(find.byKey(const ValueKey('host-save-connect')));
+    await tester.pumpAndSettle();
+    expect(saveIds, ['']);
+    expect(connected, isFalse);
+    expect(
+      find.text('Saved, but the host list could not be refreshed.'),
+      findsOneWidget,
+    );
+
+    // The panel kept the new id, so the retry updates that row, and connecting
+    // waits for a successful refresh.
+    await tester.tap(find.byKey(const ValueKey('host-save-connect')));
+    await tester.pumpAndSettle();
+    expect(saveIds, ['', 'new1']);
+    expect(connected, isTrue);
   });
 
   testWidgets('the host panel auth switch stores a pasted key inline', (
@@ -565,8 +837,7 @@ void main() {
       find.byKey(const ValueKey('host-password')),
       'pw-typed',
     );
-    await tester.ensureVisible(find.byIcon(LucideIcons.check));
-    await tester.tap(find.byIcon(LucideIcons.check));
+    await tester.tap(find.byKey(const ValueKey('host-save-connect')));
     await tester.pumpAndSettle();
     expect(savedPassword, 'pw-typed');
 
@@ -586,8 +857,7 @@ void main() {
       find.byKey(const ValueKey('host-key-content')),
       '-----BEGIN OPENSSH PRIVATE KEY-----abcEND OF TEST KEY-----',
     );
-    await tester.ensureVisible(find.byIcon(LucideIcons.check));
-    await tester.tap(find.byIcon(LucideIcons.check));
+    await tester.tap(find.byKey(const ValueKey('host-save-connect')));
     await tester.pumpAndSettle();
     expect(savedKeyInline, contains('BEGIN OPENSSH PRIVATE KEY'));
     // Key auth does not resend the password.
@@ -754,8 +1024,7 @@ void main() {
       find.byKey(const ValueKey('host-address')),
       '10.0.0.9',
     );
-    await tester.ensureVisible(find.byIcon(LucideIcons.check));
-    await tester.tap(find.byIcon(LucideIcons.check));
+    await tester.tap(find.byKey(const ValueKey('host-save-connect')));
     await tester.pumpAndSettle();
     expect(savedEncoding, 'gbk');
   });
@@ -786,7 +1055,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
 
-    // The drawer overlays the card column (no reflow) and must not overflow.
+    // The split panel reflows the card column and must not overflow.
     await tester.tap(find.byKey(const ValueKey('edit-a')));
     await tester.pumpAndSettle();
     expect(find.text('Host Details'), findsOneWidget);
@@ -889,7 +1158,7 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(deleted, 'serial-2');
-    // The drawer stays mounted while it slides shut, so assert on the card.
+    // The panel unmounts after the slide shuts; assert on the card instead.
     expect(find.byKey(const ValueKey('edit-serial-2')), findsNothing);
   });
 

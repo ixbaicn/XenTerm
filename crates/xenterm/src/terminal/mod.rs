@@ -4,7 +4,7 @@ mod state;
 #[path = "impls/engine.rs"]
 mod engine;
 pub(crate) use engine::{
-    MouseProtocolEncoding, MouseProtocolMode, TerminalCell, TerminalColor, TerminalEngine,
+    push_json_string, MouseProtocolEncoding, MouseProtocolMode, TerminalColor, TerminalEngine,
 };
 
 #[path = "impls/charset.rs"]
@@ -46,8 +46,9 @@ pub(crate) use encoding::TerminalEncoding;
 #[allow(unused_imports)]
 pub(crate) use input::normalize_pasted_newlines;
 #[allow(unused_imports)]
+pub use input::MouseEventKind;
 pub(crate) use input::{
-    encode_command_bar_input, encode_mouse_event,
+    encode_command_bar_input, encode_mouse_event, mouse_report,
     encode_pasted_text, key_to_pty_bytes, key_to_pty_bytes_with_shift, paste_requires_large_review,
 };
 // The review decision belongs to the view, which holds the setting and builds the

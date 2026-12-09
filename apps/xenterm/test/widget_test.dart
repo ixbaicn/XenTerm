@@ -1,9 +1,26 @@
+import 'package:flutter/gestures.dart' show kSecondaryButton;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shadcn_flutter/shadcn_flutter.dart'
+    show SelectableText, ShadcnApp, ThemeData;
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:xenterm_app/bridge/native_bridge.dart' show CoreSettings;
 import 'package:xenterm_app/data/hosts.dart';
 import 'package:xenterm_app/main.dart';
+import 'package:xenterm_app/screens/settings/settings_screen.dart';
+import 'package:xenterm_app/shell/root_shell.dart';
+import 'package:xenterm_app/terminal/core_settings.dart';
 import 'package:xenterm_app/theme/app_fonts.dart';
-import 'package:shared_preferences/shared_preferences.dart';
+import 'package:xenterm_app/theme/app_theme.dart';
+
+void _useWindow(WidgetTester tester, Size size) {
+  tester.view.physicalSize = size;
+  tester.view.devicePixelRatio = 1.0;
+  addTearDown(() {
+    tester.view.resetPhysicalSize();
+    tester.view.resetDevicePixelRatio();
+  });
+}
 
 void main() {
   testWidgets('the shell mounts with the hosts screen showing', (tester) async {
@@ -14,9 +31,41 @@ void main() {
     expect(find.text('New host'), findsWidgets);
   });
 
+  testWidgets('a narrow window collapses the rail; the hamburger toggles it', (
+    tester,
+  ) async {
+    _useWindow(tester, const Size(800, 600));
+    await tester.pumpWidget(XenTermApp(hostsLoader: () async => kSampleHosts));
+    await tester.pumpAndSettle();
+    // Below 1024 the rail starts collapsed so the content keeps the width.
+    expect(tester.getSize(find.byKey(const ValueKey('nav-rail'))).width, 0);
+    expect(find.text('Keychain').hitTestable(), findsNothing);
+    expect(find.byKey(const ValueKey('toggle-sidebar')), findsOneWidget);
+
+    // The title-bar button opens it, and the same button closes it again.
+    await tester.tap(find.byKey(const ValueKey('toggle-sidebar')));
+    await tester.pumpAndSettle();
+    expect(
+      tester.getSize(find.byKey(const ValueKey('nav-rail'))).width,
+      greaterThan(0),
+    );
+    expect(find.text('Keychain').hitTestable(), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('toggle-sidebar')));
+    await tester.pumpAndSettle();
+    expect(tester.getSize(find.byKey(const ValueKey('nav-rail'))).width, 0);
+  });
+
+  testWidgets('a wide window keeps the rail open by default', (tester) async {
+    _useWindow(tester, const Size(1400, 900));
+    await tester.pumpWidget(XenTermApp(hostsLoader: () async => kSampleHosts));
+    await tester.pumpAndSettle();
+    expect(find.text('Keychain'), findsOneWidget);
+  });
+
   testWidgets('a host opens the terminal preview and can be closed', (
     tester,
   ) async {
+    _useWindow(tester, const Size(1400, 900));
     await tester.pumpWidget(XenTermApp(hostsLoader: () async => kSampleHosts));
     await tester.pumpAndSettle();
     // A plain card click connects immediately.
@@ -35,15 +84,19 @@ void main() {
   testWidgets(
     'SFTP preview opens once, switches tabs, and closes independently',
     (tester) async {
+      _useWindow(tester, const Size(1400, 900));
       await tester.pumpWidget(
         XenTermApp(hostsLoader: () async => kSampleHosts),
       );
       await tester.pumpAndSettle();
-      // The hover pencil opens the details drawer (edit path).
+      // The hover pencil opens the details split (edit path).
       await tester.tap(find.byKey(const ValueKey('edit-gw2')));
       await tester.pumpAndSettle();
       expect(find.text('Host Details'), findsOneWidget);
-      await tester.tap(find.text('Connect').last);
+      // The split keeps the cards visible beside the panel; a card click is the
+      // fast connect path (Save & Connect needs the core bridge, absent here).
+      // The drawer's label field repeats the name, so take the card's text.
+      await tester.tap(find.text('gateway-test02').first);
       await tester.pumpAndSettle();
 
       expect(find.byKey(const ValueKey('terminal-view')), findsOneWidget);
@@ -77,6 +130,7 @@ void main() {
   testWidgets('font sizes are independent and survive navigation', (
     tester,
   ) async {
+    _useWindow(tester, const Size(1400, 900));
     SharedPreferences.setMockInitialValues({});
     final fonts = AppFonts();
     addTearDown(fonts.dispose);
@@ -86,6 +140,19 @@ void main() {
     await tester.tap(find.text('Settings'));
     await tester.pumpAndSettle();
     expect(find.text('Terminal settings'), findsOneWidget);
+    // The terminal page scrolls: bring the font card into view before looking
+    // for its rows (the ListView only builds visible children).
+    await tester.scrollUntilVisible(
+      find.text('Font'),
+      240,
+      scrollable: find
+          .descendant(
+            of: find.byType(SettingsScreen),
+            matching: find.byType(Scrollable),
+          )
+          .first,
+    );
+    await tester.pumpAndSettle();
     expect(find.text('Font'), findsWidgets);
     expect(find.text('Text Size'), findsWidgets);
     final plus = find.byKey(const ValueKey('terminal-plus'));
@@ -98,6 +165,7 @@ void main() {
   });
 
   testWidgets('the saved UI language is restored on launch', (tester) async {
+    _useWindow(tester, const Size(1400, 900));
     SharedPreferences.setMockInitialValues({'xenterm.language': 'zh'});
     final fonts = AppFonts();
     addTearDown(fonts.dispose);
@@ -109,5 +177,95 @@ void main() {
     expect(find.text('首页'), findsWidgets);
     expect(find.text('密钥管理'), findsOneWidget);
     expect(find.text('设置'), findsOneWidget);
+  });
+
+  testWidgets('the startup update banner shows the release URL as selectable', (
+    tester,
+  ) async {
+    _useWindow(tester, const Size(1400, 900));
+    SharedPreferences.setMockInitialValues({});
+    final fonts = AppFonts();
+    addTearDown(fonts.dispose);
+    final settings = CoreSettingsController()
+      ..settings = const CoreSettings()
+      ..loaded = true;
+    addTearDown(settings.dispose);
+    const url = 'https://github.com/ixbaicn/XenTerm/releases/tag/v9.9.9';
+    await tester.pumpWidget(
+      ShadcnApp(
+        theme: ThemeData(colorScheme: xtDarkScheme()),
+        home: RootShell(
+          lightTheme: false,
+          onThemeChanged: (_) {},
+          fonts: fonts,
+          settings: settings,
+          hostsLoader: () async => kSampleHosts,
+          checkForUpdate: () async => {
+            'ok': true,
+            'available': true,
+            'latest': '9.9.9',
+            'url': url,
+            'message': 'A newer version is available',
+          },
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining(url), findsOneWidget);
+    // The URL must be selectable/copyable, not plain body text.
+    expect(find.byType(SelectableText), findsOneWidget);
+    expect(find.text('Dismiss'), findsOneWidget);
+    await tester.tap(find.text('Dismiss'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining(url), findsNothing);
+  });
+
+  testWidgets('Close all restores the automatic rail state', (tester) async {
+    _useWindow(tester, const Size(1400, 900));
+    await tester.pumpWidget(XenTermApp(hostsLoader: () async => kSampleHosts));
+    await tester.pumpAndSettle();
+
+    Future<void> openHost(String label) async {
+      await tester.tap(find.text(label).first);
+      await tester.pumpAndSettle();
+    }
+
+    // Opening a session collapses the rail; get back Home to open the next one.
+    Future<void> backHome() async {
+      await tester.tap(find.byKey(const ValueKey('toggle-sidebar')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Home'));
+      await tester.pumpAndSettle();
+    }
+
+    await openHost('gateway-test02');
+    await backHome();
+    await openHost('NanoPi-R3S（物联网小主机）');
+    await backHome();
+    await openHost('开发机');
+    expect(find.byKey(const ValueKey('tab-gw2')), findsOneWidget);
+    expect(find.byKey(const ValueKey('tab-nanopi')), findsOneWidget);
+    expect(find.byKey(const ValueKey('tab-dev-box')), findsOneWidget);
+    expect(tester.getSize(find.byKey(const ValueKey('nav-rail'))).width, 0);
+
+    // Select the first tab and close every tab from its context menu.
+    await tester.tap(find.byKey(const ValueKey('tab-gw2')));
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.byKey(const ValueKey('tab-gw2')),
+      buttons: kSecondaryButton,
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Close all'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('New host'), findsWidgets);
+    // With the workspace empty again the wide window re-opens the rail even
+    // though the first close had already cleared the active tab.
+    expect(
+      tester.getSize(find.byKey(const ValueKey('nav-rail'))).width,
+      greaterThan(0),
+    );
   });
 }

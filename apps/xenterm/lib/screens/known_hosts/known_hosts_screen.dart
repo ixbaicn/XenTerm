@@ -3,6 +3,7 @@
 /// fixture rows.
 library;
 
+import 'package:flutter/services.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart';
 
 import '../../bridge/native_bridge.dart';
@@ -102,62 +103,85 @@ class _KnownHostsScreenState extends State<KnownHostsScreen> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(16, 16, 16, 4),
-          child: Row(
-            children: [
-              const Spacer(),
-              Row(
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final narrow = constraints.maxWidth < XtBreakpoints.compact;
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 16, 16, 4),
+              child: Row(
                 children: [
-                  IconToggleButton(
-                    icon: LucideIcons.search,
-                    onPressed: () => setState(() {
-                      _searching = !_searching;
-                      if (!_searching) {
-                        _search.clear();
-                        _query = '';
-                      }
-                    }),
-                  ),
-                  const SizedBox(width: 6),
-                  IconToggleButton(
-                    icon: LucideIcons.refreshCw,
-                    onPressed: () => _reload(),
+                  const Spacer(),
+                  Row(
+                    children: [
+                      IconToggleButton(
+                        key: const ValueKey('known-host-search-toggle'),
+                        icon: LucideIcons.search,
+                        onPressed: () => setState(() {
+                          _searching = !_searching;
+                          if (!_searching) {
+                            _search.clear();
+                            _query = '';
+                          }
+                        }),
+                      ),
+                      const SizedBox(width: 6),
+                      IconToggleButton(
+                        key: const ValueKey('known-host-refresh'),
+                        icon: LucideIcons.refreshCw,
+                        onPressed: () => _reload(),
+                      ),
+                    ],
                   ),
                 ],
               ),
-            ],
-          ),
-        ),
-        if (_searching)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
-            child: XtField(
-              key: const ValueKey('known-host-search'),
-              controller: _search,
-              autofocus: true,
-              onChanged: (value) => setState(() => _query = value),
-              placeholder: AppLanguage.tr(context, 'Search known hosts'),
             ),
-          ),
-        SectionTitle(text: AppLanguage.tr(context, 'Known Hosts')),
-        Padding(
-          padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-          child: Center(
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 760),
-              child: _body(theme),
+            if (_searching)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+                child: XtField(
+                  key: const ValueKey('known-host-search'),
+                  controller: _search,
+                  autofocus: true,
+                  onChanged: (value) => setState(() => _query = value),
+                  placeholder: AppLanguage.tr(context, 'Search known hosts'),
+                ),
+              ),
+            SectionTitle(text: AppLanguage.tr(context, 'Known Hosts')),
+            Expanded(
+              // Blank space right-click: refresh the store. A card's own
+              // context menu takes over when the click lands on it.
+              child: XtContextMenu(
+                items: [
+                  XtMenuItem(
+                    label: 'Refresh',
+                    icon: LucideIcons.refreshCw,
+                    onSelected: () => _reload(),
+                  ),
+                ],
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  child: SingleChildScrollView(
+                    padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+                    child: Center(
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 760),
+                        child: _body(theme, narrow: narrow),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
             ),
-          ),
-        ),
-      ],
+          ],
+        );
+      },
     );
   }
 
-  Widget _body(ThemeData theme) {
+  Widget _body(ThemeData theme, {bool narrow = false}) {
     if (_loading) {
       return Padding(
         padding: const EdgeInsets.all(32),
@@ -210,7 +234,14 @@ class _KnownHostsScreenState extends State<KnownHostsScreen> {
         for (final host in hosts)
           Padding(
             padding: const EdgeInsets.only(bottom: 8),
-            child: KnownHostCard(host: host, onRemove: () => _remove(host)),
+            child: RepaintBoundary(
+              child: KnownHostCard(
+                host: host,
+                compact: narrow,
+                onRefresh: () => _reload(silent: true),
+                onRemove: () => _remove(host),
+              ),
+            ),
           ),
       ],
     );
@@ -220,8 +251,16 @@ class _KnownHostsScreenState extends State<KnownHostsScreen> {
 class KnownHostCard extends StatefulWidget {
   final KnownHost host;
   final VoidCallback onRemove;
+  final VoidCallback? onRefresh;
+  final bool compact;
 
-  const KnownHostCard({super.key, required this.host, required this.onRemove});
+  const KnownHostCard({
+    super.key,
+    required this.host,
+    required this.onRemove,
+    this.onRefresh,
+    this.compact = false,
+  });
 
   @override
   State<KnownHostCard> createState() => _KnownHostCardState();
@@ -236,7 +275,7 @@ class _KnownHostCardState extends State<KnownHostCard> {
     final fingerprint = widget.host.fingerprint.isEmpty
         ? AppLanguage.tr(context, 'unreadable key entry')
         : widget.host.fingerprint;
-    return MouseRegion(
+    final card = MouseRegion(
       onEnter: (_) => setState(() => _hover = true),
       onExit: (_) => setState(() => _hover = false),
       child: SizedBox(
@@ -280,8 +319,10 @@ class _KnownHostCardState extends State<KnownHostCard> {
                             ),
                           ),
                         ),
-                        const SizedBox(width: 8),
-                        XtBadge(label: _algorithmLabel(widget.host.keyType)),
+                        if (!widget.compact) ...[
+                          const SizedBox(width: 8),
+                          XtBadge(label: _algorithmLabel(widget.host.keyType)),
+                        ],
                       ],
                     ),
                     const SizedBox(height: 3),
@@ -313,6 +354,36 @@ class _KnownHostCardState extends State<KnownHostCard> {
           ),
         ),
       ),
+    );
+    return XtContextMenu(
+      items: [
+        if (widget.host.fingerprint.isNotEmpty)
+          XtMenuItem(
+            label: 'Copy fingerprint',
+            icon: LucideIcons.fingerprint,
+            onSelected: () =>
+                Clipboard.setData(ClipboardData(text: widget.host.fingerprint)),
+          ),
+        XtMenuItem(
+          label: 'Copy host',
+          icon: LucideIcons.copy,
+          onSelected: () =>
+              Clipboard.setData(ClipboardData(text: widget.host.id)),
+        ),
+        const XtMenuSeparator(),
+        XtMenuItem(
+          label: 'Delete',
+          icon: LucideIcons.trash2,
+          destructive: true,
+          onSelected: widget.onRemove,
+        ),
+        XtMenuItem(
+          label: 'Refresh',
+          icon: LucideIcons.refreshCw,
+          onSelected: widget.onRefresh,
+        ),
+      ],
+      child: card,
     );
   }
 

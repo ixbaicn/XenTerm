@@ -9,23 +9,42 @@
     from WiX Toolset 3.14.
 
     Installer behaviour (see packaging/windows/main.wxs):
-      * installs to %ProgramFiles%\XenTerm (per-machine, elevated)
-      * Start Menu shortcut, Add/Remove Programs entry with icon
-      * major upgrade over any older XenTerm MSI (fixed UpgradeCode)
+      * installs to the system-declared Program Files directory (per-machine,
+        elevated); no drive or absolute path is hardcoded
+      * optional Start menu shortcut, desktop shortcut and PATH entry, all
+        selected by default and deselectable in the MSI feature tree
+      * the install directory is remembered in
+        HKLM\SOFTWARE\XenTerm InstallLocation and restored on upgrade, repair
+        and Change; a command-line INSTALLFOLDER always wins
+      * major upgrade over any older XenTerm MSI (fixed UpgradeCode), keeping
+        the previous feature choices and install directory
+      * Add/Remove Programs provides Change and Repair; uninstall removes only
+        the entries this installer owns (user data under %APPDATA% is kept)
       * silent install / uninstall: msiexec /i <msi> /qn  and  msiexec /x <msi> /qn
       * silent custom directory: msiexec /i <msi> /qn INSTALLFOLDER="D:\XenTerm"
+      * silent feature selection: msiexec /i <msi> /qn ADDLOCAL=ALL
+        REMOVE=CommandLineIntegration,DesktopIntegration
+
+    The MSI uses two immediate custom actions compiled from
+    packaging/windows/installer_actions.c: RestoreInstallLocation (registry
+    based install-dir restore) and PreserveForeignPath (never claim or remove a
+    PATH entry that existed before install). They are compiled here with the
+    MSVC C toolchain that Flutter's Windows desktop build already requires, so
+    this script still never downloads anything.
 
     The portable zip is a separate artifact and keeps working: it lives in a
     user-chosen folder and keeps its profile next to the executable, while this
     MSI installs read-only program files and the core falls back to %APPDATA%.
 
     WiX is not vendored. Locally/CI install the pinned toolchain first with
-    `pwsh scripts/install-wix.ps1` (or pass -WixBin). This script never
-    downloads anything.
+    `pwsh scripts/install-wix.ps1` (or pass -WixBin).
 
 .PARAMETER Version
-    Artifact version used in the MSI file name and the ARP/provenance string,
-    e.g. v0.7.3 (stable tag), beta-56554d7, or a dry-run ref name.
+    Artifact version used in the MSI file name, e.g. v0.7.3 (stable tag),
+    beta-56554d7, or a dry-run ref name. When the release workflow exports
+    XT_VERSION (the canonical version.sh string, xt-vX.Y.Z or
+    xt-beta-<hash>-T<ts>), that string is recorded as the installer's
+    provenance/registry Version instead.
 
 .PARAMETER BundleDir
     Flutter release bundle directory. Defaults to
@@ -42,6 +61,12 @@
 
 .PARAMETER WixBin
     Directory containing candle.exe/light.exe/heat.exe.
+
+.PARAMETER InstallerActionsDll
+    Use an already compiled packaging/windows/installer_actions.c DLL instead
+    of compiling it with the local MSVC toolchain. The default compiles the
+    source next to the WiX intermediates with cl.exe (found through vswhere or
+    an x64 Visual Studio developer prompt).
 
 .PARAMETER DryRun
     Validate inputs and print the planned toolchain commands without running
@@ -63,6 +88,7 @@ param(
     [string] $OutputDir = "",
     [string] $ProductVersion = "",
     [string] $WixBin = "",
+    [string] $InstallerActionsDll = "",
     [switch] $DryRun,
     [switch] $KeepWorkDir
 )
@@ -156,6 +182,88 @@ function Copy-ReleaseBundle {
     $global:LASTEXITCODE = 0
 }
 
+function Find-VcVars64 {
+    # 1) An x64 developer prompt already has cl.exe (and INCLUDE/LIB) on PATH.
+    if (Get-Command "cl.exe" -ErrorAction SilentlyContinue) {
+        return $null
+    }
+    # 2) Otherwise locate the VS installation with the C++ toolset through
+    #    vswhere and enter its build environment with vcvars64.bat.
+    $programFilesX86 = [Environment]::GetFolderPath("ProgramFilesX86")
+    if ([string]::IsNullOrWhiteSpace($programFilesX86)) { return $null }
+    $vswhere = Join-Path $programFilesX86 "Microsoft Visual Studio\Installer\vswhere.exe"
+    if (-not (Test-Path -LiteralPath $vswhere -PathType Leaf)) { return $null }
+    $installation = @(& $vswhere -latest -products "*" `
+        -requires "Microsoft.VisualStudio.Component.VC.Tools.x86.x64" `
+        -property installationPath 2>$null)
+    if ($installation.Count -eq 0 -or [string]::IsNullOrWhiteSpace([string]$installation[0])) {
+        return $null
+    }
+    $vcvars = Join-Path ([string]$installation[0]).Trim() "VC\Auxiliary\Build\vcvars64.bat"
+    if (Test-Path -LiteralPath $vcvars -PathType Leaf) {
+        return $vcvars
+    }
+    return $null
+}
+
+function Build-InstallerActions {
+    param([string] $RepoRoot, [string] $WorkDir, [string] $ExplicitDll)
+    $source = Join-Path $RepoRoot "packaging\windows\installer_actions.c"
+    if ([string]::IsNullOrWhiteSpace($ExplicitDll)) {
+        if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
+            throw "missing installer custom-action source: $source"
+        }
+    } else {
+        $resolved = Resolve-InputPath -Path $ExplicitDll -BaseDir $RepoRoot
+        if (-not (Test-Path -LiteralPath $resolved -PathType Leaf)) {
+            throw "-InstallerActionsDll does not exist: $resolved"
+        }
+        return $resolved
+    }
+
+    New-Item -ItemType Directory -Path $WorkDir -Force | Out-Null
+    $dll = Join-Path $WorkDir "installer_actions.dll"
+    $obj = Join-Path $WorkDir "installer_actions.obj"
+    # /MT statically links the CRT: the MSI must not depend on a redistributable.
+    $clArgs = @(
+        "/nologo", "/LD", "/O2", "/W4", "/WX", "/MT",
+        # C5105 is emitted by older Windows SDK headers under /std:c11;
+        # /WX must still police this file, so disable only that SDK diagnostic.
+        "/wd5105",
+        "/DUNICODE", "/D_UNICODE", "/std:c11",
+        $source, "/Fo$obj", "/Fe$dll",
+        "/link", "msi.lib", "advapi32.lib"
+    )
+    # cmd-style quoting for the vcvars64 path (paths may contain spaces).
+    $quoted = {
+        param([string] $value)
+        if ($value -match '[\s"]') { return '"' + ($value -replace '"', '\"') + '"' }
+        return $value
+    }
+    $vcvars = Find-VcVars64
+    if ($vcvars) {
+        # vcvars64.bat must run inside cmd; pass the complete command as one
+        # string (cmd handles the Unicode command line, unlike an ANSI batch
+        # file) and surface cl.exe's exit code.
+        $quotedArgs = ($clArgs | ForEach-Object { & $quoted $_ }) -join ' '
+        $command = "call `"$vcvars`" >nul 2>&1 && cl.exe $quotedArgs"
+        Write-Host "Compiling installer actions (cl.exe via vcvars64)..."
+        & cmd.exe /d /s /c $command 2>&1 | Write-Host
+    } else {
+        if (-not (Get-Command "cl.exe" -ErrorAction SilentlyContinue)) {
+            throw "cannot build the installer custom actions: cl.exe was not found.`nInstall the Visual Studio C++ build tools (the Flutter Windows desktop build already needs them), run this script from an x64 Visual Studio developer prompt, or pass -InstallerActionsDll <path>."
+        }
+        Write-Host "Compiling installer actions (cl.exe from the current environment)..."
+        & cl.exe @clArgs 2>&1 | Write-Host
+    }
+    if ($LASTEXITCODE -ne 0) { throw "cl.exe failed with exit code $LASTEXITCODE" }
+    $global:LASTEXITCODE = 0
+    if (-not (Test-Path -LiteralPath $dll -PathType Leaf)) {
+        throw "compiler reported success but the installer action DLL is missing: $dll"
+    }
+    return (Resolve-Path -LiteralPath $dll).Path
+}
+
 $repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..\..\..")).Path
 
 if ($Version -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') {
@@ -185,12 +293,22 @@ Assert-MsiProductVersion -Value $ProductVersion
 $iconRel = "assets\xenterm.ico"
 $licenseRel = "packaging\windows\LICENSE.rtf"
 $mainWxsRel = "packaging\windows\main.wxs"
+$actionsSourceRel = "packaging\windows\installer_actions.c"
 $workRel = "target\wix\installer"
 $stageRel = "$workRel\stage"
 $msiName = "xenterm-$Version-windows-x86_64.msi"
+# 版本号规范 v1: release.yml exports XT_VERSION (the version.sh string, e.g.
+# xt-v0.8.0 or xt-beta-<hash>-T<ts>). Record that canonical string in the
+# installer provenance/registry when present; the artifact file name keeps
+# using -Version. Unrelated or invalid XT_VERSION values are ignored.
+$appVersion = $Version
+if (-not [string]::IsNullOrWhiteSpace($env:XT_VERSION) -and
+    $env:XT_VERSION -match '^xt-(v[0-9]+\.[0-9]+\.[0-9]+|(beta|alpha|dev)-[0-9a-f]{7}-T[0-9]{10})$') {
+    $appVersion = $env:XT_VERSION
+}
 $finalMsi = Join-Path $OutputDir $msiName
 
-foreach ($rel in @($mainWxsRel, $licenseRel, $iconRel)) {
+foreach ($rel in @($mainWxsRel, $licenseRel, $iconRel, $actionsSourceRel)) {
     if (-not (Test-Path -LiteralPath (Join-Path $repoRoot $rel))) {
         throw "missing installer source file: $rel"
     }
@@ -230,11 +348,23 @@ if (-not $DryRun) {
     }
 }
 
+# Resolve an explicitly supplied DLL up front so a bad path fails before the
+# staging directory is built; the default is compiled below, next to the WiX
+# intermediates.
+$explicitActionsDll = ""
+if (-not [string]::IsNullOrWhiteSpace($InstallerActionsDll)) {
+    $explicitActionsDll = Resolve-InputPath -Path $InstallerActionsDll -BaseDir $repoRoot
+    if (-not (Test-Path -LiteralPath $explicitActionsDll -PathType Leaf)) {
+        throw "-InstallerActionsDll does not exist: $explicitActionsDll"
+    }
+}
+
 if ($DryRun) {
     Write-Host "Dry run: no files written, no toolchain invoked."
     Write-Host "  repository       : $repoRoot"
     Write-Host "  bundle           : $BundleDir"
     Write-Host "  version          : $Version"
+    Write-Host "  app version      : $appVersion"
     Write-Host "  product version  : $ProductVersion"
     Write-Host "  output           : $finalMsi"
     if ($wixBinResolved) {
@@ -242,10 +372,16 @@ if ($DryRun) {
     } else {
         Write-Host "  WiX bin          : <not found; required for a real build>"
     }
+    if ($explicitActionsDll) {
+        Write-Host "  action DLL       : $explicitActionsDll"
+    } else {
+        Write-Host "  action DLL       : <compiled from packaging/windows/installer_actions.c with cl.exe>"
+    }
     Write-Host "  staging dir      : $(Join-Path $repoRoot $stageRel)"
     Write-Host "Planned commands (working directory: $repoRoot):"
+    Write-Host "  cl.exe /nologo /LD /O2 /W4 /WX /MT /DUNICODE /D_UNICODE /std:c11 packaging\windows\installer_actions.c /Fo$workRel\installer_actions.obj /Fe$workRel\installer_actions.dll /link msi.lib advapi32.lib"
     Write-Host "  heat.exe dir $stageRel -nologo -cg XenTermFiles -dr INSTALLFOLDER -ag -sfrag -srd -sreg -scom -var var.SourceDir -out $workRel\Files.wxs"
-    Write-Host "  candle.exe -nologo -arch x64 -ext WixUtilExtension -dSourceDir=$stageRel -dProductVersion=$ProductVersion -dAppVersion=$Version -dIconFile=$iconRel -dLicenseRtf=$licenseRel -out $workRel\main.wixobj $mainWxsRel"
+    Write-Host "  candle.exe -nologo -arch x64 -ext WixUtilExtension -dSourceDir=$stageRel -dProductVersion=$ProductVersion -dAppVersion=$appVersion -dIconFile=$iconRel -dLicenseRtf=$licenseRel -dInstallerActionsDll=$workRel\installer_actions.dll -out $workRel\main.wixobj $mainWxsRel"
     Write-Host "  candle.exe -nologo -arch x64 -dSourceDir=$stageRel -out $workRel\Files.wixobj $workRel\Files.wxs"
     Write-Host "  light.exe -nologo -ext WixUIExtension -ext WixUtilExtension -cultures:en-us -sice:ICE60 -out $workRel\$msiName $workRel\main.wixobj $workRel\Files.wixobj"
     Write-Host "  Copy-Item $workRel\$msiName -> $finalMsi"
@@ -281,6 +417,8 @@ try {
     $light = Join-Path $wixBinResolved "light.exe"
     $heat = Join-Path $wixBinResolved "heat.exe"
 
+    $installerActionsDll = Build-InstallerActions -RepoRoot $repoRoot -WorkDir (Join-Path $repoRoot $workRel) -ExplicitDll $explicitActionsDll
+
     Write-Host "Harvesting the bundle (heat.exe)..."
     # Tool output goes to the host stream: this script's *pipeline* output is the
     # MSI path only, so callers can safely capture it in a variable.
@@ -292,8 +430,8 @@ try {
     # -ext WixUtilExtension is required at compile time for the
     # util:CloseApplication element in main.wxs.
     & $candle -nologo -arch x64 -ext WixUtilExtension `
-        "-dSourceDir=$stageRel" "-dProductVersion=$ProductVersion" "-dAppVersion=$Version" `
-        "-dIconFile=$iconRel" "-dLicenseRtf=$licenseRel" `
+        "-dSourceDir=$stageRel" "-dProductVersion=$ProductVersion" "-dAppVersion=$appVersion" `
+        "-dIconFile=$iconRel" "-dLicenseRtf=$licenseRel" "-dInstallerActionsDll=$installerActionsDll" `
         -out "$workRel\main.wixobj" $mainWxsRel 2>&1 | Write-Host
     if ($LASTEXITCODE -ne 0) { throw "candle.exe failed with exit code $LASTEXITCODE" }
 

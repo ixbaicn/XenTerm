@@ -140,8 +140,8 @@ class Host {
     'flow_control': flowControl,
   };
 
-  Host copyWith({HostOs? os, bool? hasPassword}) => Host(
-    id: id,
+  Host copyWith({HostOs? os, bool? hasPassword, String? id}) => Host(
+    id: id ?? this.id,
     label: label,
     address: address,
     port: port,
@@ -339,7 +339,9 @@ String? validateHostDraft({
         ? 'A serial port is required (pick one or type a path).'
         : 'The address is required.';
   }
-  if (kind != 'serial' && username.trim().isEmpty) {
+  // Telnet negotiates its login in-band and panels do not render a username
+  // field, so only SSH drafts require one here.
+  if (kind == 'ssh' && username.trim().isEmpty) {
     return 'The username is required.';
   }
   final name = label.trim().isEmpty ? trimmedAddress : label.trim();

@@ -21,37 +21,76 @@ const _hosts = <Host>[
 ];
 
 void main() {
-  testWidgets('the details drawer slides over the grid instead of reflowing it', (
+  // The drawer is a side split only on a wide window; the perf assertions
+  // below are about that split layout.
+  final binding = TestWidgetsFlutterBinding.ensureInitialized();
+  setUp(() {
+    binding.platformDispatcher.implicitView!.physicalSize = const Size(
+      1400,
+      900,
+    );
+    binding.platformDispatcher.implicitView!.devicePixelRatio = 1.0;
+  });
+  tearDown(() {
+    binding.platformDispatcher.implicitView!.resetPhysicalSize();
+    binding.platformDispatcher.implicitView!.resetDevicePixelRatio();
+  });
+
+  testWidgets('the details panel splits beside the grid and resizes', (
     tester,
   ) async {
     await tester.pumpWidget(_app(HostsScreen(loadHosts: () async => _hosts)));
     await tester.pumpAndSettle();
-    final before = tester.getRect(find.byType(HostCard).first);
-
-    // The hover pencil opens the drawer; inspect the grid halfway through the
-    // 200ms slide.
-    await tester.tap(find.byKey(const ValueKey('edit-h1')));
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 90));
-    final mid = tester.getRect(find.byType(HostCard).first);
-    expect(mid.width, moreOrLessEquals(before.width));
-    expect(mid.left, moreOrLessEquals(before.left));
-
-    await tester.pumpAndSettle();
-    final open = tester.getRect(find.byType(HostCard).first);
-    expect(open.width, moreOrLessEquals(before.width),
-        reason: 'the open drawer must not squeeze the card grid');
-    final panel = tester.getRect(find.byType(HostDetailsPanel));
     final page = tester.getRect(find.byType(HostsScreen));
-    expect(panel.width, 340);
-    expect(panel.right, moreOrLessEquals(page.right),
-        reason: 'the panel overlays the right edge of the page');
+    final before = tester.getRect(find.byType(GridView));
 
-    // Closing is a reverse transform as well.
+    // The hover pencil opens the details panel beside the grid.
+    await tester.tap(find.byKey(const ValueKey('edit-h1')));
+    await tester.pumpAndSettle();
+    final panel = tester.getRect(find.byType(HostDetailsPanel));
+    expect(panel.width, 340);
+    expect(
+      panel.right,
+      moreOrLessEquals(page.right),
+      reason: 'the panel occupies the right edge of the split',
+    );
+
+    final open = tester.getRect(find.byType(GridView));
+    expect(
+      open.width,
+      lessThan(before.width),
+      reason: 'the split reflows the grid instead of covering it',
+    );
+    expect(
+      open.right,
+      lessThanOrEqualTo(panel.left),
+      reason: 'the grid never sits under the panel',
+    );
+
+    // The divider trades width between the grid and the panel.
+    await tester.drag(
+      find.byKey(const ValueKey('hosts-panel-resize')),
+      const Offset(-80, 0),
+    );
+    await tester.pumpAndSettle();
+    final widened = tester.getRect(find.byType(HostDetailsPanel));
+    expect(
+      widened.width,
+      greaterThan(panel.width),
+      reason: 'dragging the divider left widens the panel',
+    );
+    expect(widened.left, lessThan(panel.left));
+    expect(
+      widened.width,
+      lessThanOrEqualTo(560),
+      reason: 'the panel never grows past its maximum width',
+    );
+
+    // Closing hands the width back to the grid.
     await tester.tap(find.byIcon(LucideIcons.arrowRightToLine));
     await tester.pumpAndSettle();
     expect(
-      tester.getRect(find.byType(HostCard).first).width,
+      tester.getRect(find.byType(GridView)).width,
       moreOrLessEquals(before.width),
     );
     expect(tester.takeException(), isNull);

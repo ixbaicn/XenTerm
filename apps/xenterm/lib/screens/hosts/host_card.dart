@@ -70,12 +70,17 @@ class HostCard extends StatefulWidget {
   final VoidCallback onEdit;
   final bool grid;
 
+  /// Desktop right-click actions. Empty means the card has no context menu;
+  /// the screen owns the items because they need its state methods.
+  final List<XtMenuItem> menuItems;
+
   const HostCard.grid({
     super.key,
     required this.host,
     required this.selected,
     required this.onTap,
     required this.onEdit,
+    this.menuItems = const <XtMenuItem>[],
   }) : grid = true;
 
   const HostCard.row({
@@ -84,6 +89,7 @@ class HostCard extends StatefulWidget {
     required this.selected,
     required this.onTap,
     required this.onEdit,
+    this.menuItems = const <XtMenuItem>[],
   }) : grid = false;
 
   @override
@@ -165,11 +171,19 @@ class _HostCardState extends State<HostCard> {
         ),
       ),
     );
-    return MouseRegion(
-      cursor: SystemMouseCursors.click,
-      onEnter: (_) => setState(() => _hovering = true),
-      onExit: (_) => setState(() => _hovering = false),
-      child: card,
+    // The hover wash is local state: only this card rebuilds when the pointer
+    // enters/leaves it, never the grid around it. The context menu wraps the
+    // whole card so a secondary click anywhere on it opens the same actions.
+    return XtContextMenu(
+      items: widget.menuItems,
+      child: RepaintBoundary(
+        child: MouseRegion(
+          cursor: SystemMouseCursors.click,
+          onEnter: (_) => setState(() => _hovering = true),
+          onExit: (_) => setState(() => _hovering = false),
+          child: card,
+        ),
+      ),
     );
   }
 }

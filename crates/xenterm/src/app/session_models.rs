@@ -205,7 +205,7 @@ pub(crate) fn session_rows(
 /// present rather than user-created, which is why the list marks them and refuses to
 /// edit or delete them. Crate-visible so no list can offer a different set: two lists
 /// offering different built-ins would be two answers to "what can I open".
-pub(crate) fn builtin_local_sessions(wsl_profiles: &[crate::config::WslProfile]) -> Vec<Session> {
+pub(crate) fn builtin_local_sessions(_wsl_profiles: &[crate::config::WslProfile]) -> Vec<Session> {
     let mut out = Vec::new();
     #[cfg(windows)]
     {
@@ -216,12 +216,12 @@ pub(crate) fn builtin_local_sessions(wsl_profiles: &[crate::config::WslProfile])
         ));
         out.push(builtin_local_session("system:cmd", "CMD", "cmd"));
         if wsl_available() {
-            if wsl_profiles.is_empty() {
+            if _wsl_profiles.is_empty() {
                 let mut session = builtin_local_session("system:wsl", "WSL", "wsl");
                 session.local_working_dir = "~".to_string();
                 out.push(session);
             } else {
-                for profile in wsl_profiles {
+                for profile in _wsl_profiles {
                     let mut session = builtin_local_session(
                         &format!("system:wsl:{}", profile.id),
                         profile.name.clone(),
