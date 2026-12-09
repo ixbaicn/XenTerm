@@ -208,6 +208,12 @@ jobs:
         working-directory: apps/xenterm
         run: |
           flutter pub get
+          # Renderer note (docs/rendering.md): Impeller is the macOS/Windows
+          # default on this Flutter version, so --cache-sksl does not apply
+          # there. Linux still runs Skia; capture a shader cache with
+          # tool/fetch_sksl.sh and pass it as
+          # `--bundle-sksl-path=<file>` to the build below (a --release build
+          # bakes it into the bundle and removes first-use shader stutter).
           flutter build ${{ matrix.platform }} --release --build-name=${{ steps.appver.outputs.name }} --build-number=${{ github.run_number }}
       - name: Verify the bridge is bundled
         shell: bash

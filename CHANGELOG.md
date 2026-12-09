@@ -39,6 +39,8 @@ rewrite and are kept for reference only.
 - **下载询问设置** / An "Always ask where to save downloads" switch in Settings → SFTP; when off, the configured download folder is used directly.
 
 ### Changed / 改进
+- **渲染性能专项修复** / A rendering-performance pass: terminal search updates rebuild only the canvas and the match-count hint, PTY resizes are coalesced (90ms) so the nav-rail animation and splitter drags no longer send a window-change per frame, large SFTP listings are decoded off the UI isolate, transcripts are capped at a 2 MiB tail and rendered line-by-line instead of as one Text, key/known-host/snippet/log lists build lazily, searches debounce (80ms) and rebuild only their results, the grouped host list uses slivers instead of shrink-wrapped grids, the snippets editor slides in with a composited transform, the tunnel poll skips unchanged snapshots, and the frame probe reports per-frame totals plus DPR/refresh/build mode.
+- **渲染后端与验证文档** / The renderer choice is explicit per platform (`FLTEnableImpeller` on macOS, `ImpellerSwitch::Enabled` on Windows) and documented in docs/rendering.md together with the A/B commands, the Skia SkSL capture/bundle flow (`tool/fetch_sksl.sh`) and the 4K/DPI matrix.
 - **终端输入与窗口缩放更顺滑** / Smoother terminal input and window resizing: the Flutter pane now pulls frames on a vsync-aligned pump (key echo appears within one frame instead of waiting for a 60 ms timer), replays a cached painted frame while the window is resized or zoomed, coalesces PTY resizes during native window transitions, and the Rust core writes the screen snapshot JSON directly into a pre-sized buffer (no per-cell `serde_json::Value` tree and a shorter engine-lock hold).
 - **主机详情改为可调整的分割面板** / The host details panel is now a split pane instead of an overlay: the host grid reflows beside it, the divider between them can be dragged to change the panel width (300–560px, bounded so the grid keeps room), and the panel still slides in with a composited transform so the animation does not relayout the grid per frame.
 - **主机详情主操作改为“保存并连接”** / The details panel now has one primary action, "Save & Connect": it persists the edited fields (creating the stored row first for a draft) and then opens the session. The redundant header save button was removed.
@@ -52,6 +54,9 @@ rewrite and are kept for reference only.
 - **旧界面资源** / Removed the previous desktop UI sources, screenshots and component licences.
 
 ### Fixed / 修复
+- **性能探针统计口径错误** / The frame probe no longer adds independently sorted build/raster percentiles into a fake total: it sums each frame first, then reports honest `total`/`over16`/`over32` values.
+- **不可见的悬停按钮仍响应点击** / Hover-only actions (host edit pencil, group actions) are wrapped in `IgnorePointer` while transparent, so a click meant for the row underneath can no longer trigger them.
+- **启动期平台通道无超时** / The macOS opaque-surface call and the window-ready wait now time out and degrade instead of blocking the first frame forever.
 - **切换标签后键盘输入错位** / Keystrokes no longer go to the previously focused hidden terminal tab: switching tabs, closing the SFTP view or returning from Home focuses the visible pane, and a hidden pane never consumes keys.
 - **重连后终端尺寸停在 80×24** / Reconnect now applies the real grid to the new PTY instead of leaving it at the initial 80×24.
 - **从详情面板连接会丢掉未保存的编辑** / Connecting from the host details panel no longer discards edited fields: the session starts from the just-saved row, an invalid draft shows its validation error instead of connecting, and a host-list refresh failure surfaces an error instead of connecting stale data. Switching hosts in the open panel also clears the previous host's typed credentials and auth choice, and Telnet hosts without a username can save and connect again.
