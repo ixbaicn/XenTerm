@@ -5,7 +5,6 @@ library;
 
 import 'dart:isolate';
 
-import 'package:flutter/material.dart' as material;
 import 'package:shadcn_flutter/shadcn_flutter.dart';
 
 import '../theme/app_theme.dart';
@@ -376,7 +375,7 @@ class _NavRail extends StatelessWidget {
           const XtDivider(),
           const SizedBox(height: 4),
           _RailItem(
-            icon: material.Icons.settings_outlined,
+            icon: LucideIcons.settings2,
             label: AppLanguage.tr(context, 'Settings'),
             selected: active == NavDestination.settings,
             onTap: () => onSelect(NavDestination.settings),

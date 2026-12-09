@@ -2,7 +2,7 @@
 #   - Cargo.lock keeps release builds and the security-motivated pins reproducible
 #   - apps/xenterm/pubspec.lock is what the Flutter CI and release workflow use
 # Keep this file in sync with the toolchain versions pinned in CI
-# (Flutter `3.47.7`, Rust `stable`); a dependency bump is only verified by CI.
+# (Flutter `3.50.2`, Rust `stable`); a dependency bump is only verified by CI.
 #
 # Major-version bumps are ignored: the Rust dependencies carry security- and
 # toolchain-driven pins, so majors need a deliberate, reviewed migration rather

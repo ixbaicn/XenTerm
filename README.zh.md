@@ -446,7 +446,7 @@ XenTerm/
 环境要求：
 
 - **Rust** 1.88 或更高版本（工作区在 `Cargo.toml` 中约束各成员）
-- **Flutter** 3.47 或更高版本，stable 通道（CI 使用 3.47.7）
+- **Flutter** 3.50 或更高版本，stable 通道（CI 使用 3.50.2）
 - 平台工具链：Windows 需要 Visual Studio C++ 生成工具，macOS 需要 Xcode，
   Linux 需要 GTK 开发包
 

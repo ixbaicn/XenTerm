@@ -12,7 +12,7 @@ speak SSH itself.
 
 ## Requirements
 
-- Flutter 3.47 or newer, stable channel (CI builds with 3.47.7)
+- Flutter 3.50 or newer, stable channel (CI builds with 3.50.2)
 - Rust 1.88 or newer, for the bridge library
 - Platform toolchains: Visual Studio C++ build tools (Windows), Xcode (macOS),
   GTK 3 development packages (Linux)
