@@ -1,8 +1,13 @@
 //! Shared color input and storage, independent of the windowing toolkit.
 //!
 //! CSS colors with literal components and the HSV extension use `csscolorparser`;
-//! finite RGB/HSL/HSV channels follow that parser's clamping behavior and hue
-//! wraps around the color wheel. Nested color expressions are outside this field.
+//! finite RGB/HSL/HSV channels are clamped to their valid ranges and hue wraps
+//! around the color wheel. Nested color expressions are outside this field.
+//!
+//! `csscolorparser` 0.9.2 stopped clamping the HSL/HSV saturation, lightness and
+//! value channels (0.9.0 did), so [clamp_hsx_channels] restores that contract
+//! before delegating to it: without the clamp, `hsv(0 -20% 50%)` becomes a
+//! hue-tinted colour instead of the grey it used to be.
 //! CMYK is an explicit-percentage, uncalibrated approximation, not an ICC profile.
 //! Empty input is an error here: each setting decides what its empty default means.
 
@@ -99,7 +104,9 @@ impl ColorValue {
             {
                 parse_cmyk(body.strip_suffix(')').ok_or(ColorParseError::InvalidCmyk)?)?
             } else {
-                csscolorparser::parse(input).map_err(ColorParseError::Css)?
+                let clamped = clamp_hsx_channels(input);
+                csscolorparser::parse(clamped.as_deref().unwrap_or(input))
+                    .map_err(ColorParseError::Css)?
             }
         } else {
             csscolorparser::parse(input).map_err(ColorParseError::Css)?
@@ -230,6 +237,79 @@ fn check_finite_literals(input: &str) -> Result<(), ColorParseError> {
     Ok(())
 }
 
+/// Clamps the saturating channels of a literal `hsl()`/`hsv()`/`hwb()` colour to
+/// their valid `0..=100%` range, matching `csscolorparser` 0.9.0.
+///
+/// Only simple numeric literals (optionally with a `%`, as written by the colour
+/// field's own formats) are rewritten; anything else — angle units on a
+/// saturating channel, `calc()`, relative colours — is left for the upstream
+/// parser to accept or reject. Returns `None` when no channel needed clamping.
+fn clamp_hsx_channels(input: &str) -> Option<String> {
+    let (name, rest) = input.split_once('(')?;
+    let name = name.trim_end();
+    let lowercase = name.to_ascii_lowercase();
+    if !matches!(
+        lowercase.as_str(),
+        "hsl" | "hsla" | "hsv" | "hsva" | "hwb" | "hwba"
+    ) {
+        return None;
+    }
+    let body = rest.strip_suffix(')')?.trim();
+    let (channels, alpha) = match body.split_once('/') {
+        Some((channels, alpha)) => (channels.trim(), Some(alpha.trim())),
+        None => (body, None),
+    };
+    let comma = channels.contains(',');
+    let mut tokens: Vec<String> = if comma {
+        channels
+            .split(',')
+            .map(|token| token.trim().to_string())
+            .collect()
+    } else {
+        channels
+            .split_ascii_whitespace()
+            .map(str::to_string)
+            .collect()
+    };
+    if tokens.len() != 3 {
+        return None;
+    }
+    let mut changed = false;
+    for token in tokens.iter_mut().skip(1) {
+        let (number, percent) = match token.strip_suffix('%') {
+            Some(number) => (number, true),
+            None => (token.as_str(), false),
+        };
+        let Ok(value) = number.parse::<f64>() else {
+            continue;
+        };
+        if !value.is_finite() {
+            continue;
+        }
+        let clamped = value.clamp(0.0, 100.0);
+        if clamped == value {
+            continue;
+        }
+        *token = if percent {
+            format!("{clamped}%")
+        } else {
+            format!("{clamped}")
+        };
+        changed = true;
+    }
+    if !changed {
+        return None;
+    }
+    let separator = if comma { ", " } else { " " };
+    let mut rebuilt = format!("{name}({}", tokens.join(separator));
+    if let Some(alpha) = alpha {
+        rebuilt.push_str(" / ");
+        rebuilt.push_str(alpha);
+    }
+    rebuilt.push(')');
+    Some(rebuilt)
+}
+
 fn parse_cmyk(body: &str) -> Result<Color, ColorParseError> {
     let (components, alpha) = if let Some((components, alpha)) = body.split_once('/') {
         (components, parse_unit_interval(alpha.trim(), false)?)
@@ -327,6 +407,9 @@ mod tests {
             ("hsl(.5turn 100% 50%)", [0, 255, 255, 255]),
             ("hsv(720 100% 150%)", [255, 0, 0, 255]),
             ("hsv(0 -20% 50%)", [128, 128, 128, 255]),
+            // csscolorparser 0.9.2 dropped the channel clamp; XenTerm keeps it.
+            ("hsl(0 -20% 50%)", [128, 128, 128, 255]),
+            ("hwb(0 -20% 20%)", [204, 0, 0, 255]),
         ] {
             assert_eq!(
                 ColorValue::parse(input).unwrap().to_rgba8(),

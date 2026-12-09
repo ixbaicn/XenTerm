@@ -115,10 +115,14 @@ impl TerminalEngine {
         self.refresh_normal_history();
         self.processor.advance(&mut self.terminal, bytes);
         // XenTerm already batches output at presentation checkpoints. Flush
-        // Rio's synchronized-update buffer at this boundary: a final chunk or
+        // Rio's synchronized-update state at this boundary: a final chunk or
         // disconnected peer must not leave text waiting for another PTY read.
-        if self.processor.sync_timeout().sync_timeout().is_some() {
-            self.processor.stop_sync(&mut self.terminal);
+        //
+        // rio-vt 0.5.32 moved the sync-update bookkeeping from `Processor` to
+        // the terminal grid itself (`Crosswords::synchronized_output` /
+        // `end_sync_update`), so the flush is now a grid call.
+        if self.terminal.synchronized_output() {
+            self.terminal.end_sync_update();
         }
         self.refresh_normal_history();
     }
