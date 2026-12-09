@@ -59,7 +59,7 @@
 - alpha / dev：不提供更新检测，客户端应禁用自动更新
 - 跨 channel（稳定 vs beta）不比较
 - 桌面端实现：`crates/xenterm/src/update.rs` 从 GitHub Releases 取当前通道的最新发布
-  （稳定版取 `vX.Y.Z` tag；滚动 beta 取标题 `Beta (<sha7>)` 的 `beta` release），构造
+  （稳定版取 `vX.Y.Z` tag；滚动 beta 取标题 `Beta (<完整版本串>)` 的 `beta` release（标题中的版本串与产物内嵌版本一致，不用发布时间推导）），构造
   远端版本串后交给 `update_decision` 判定；设置 → 关于 可立即检查，自动检查可在设置中
   关闭，启动时仅在发现新版本时于顶部提示并提供链接
 
@@ -101,6 +101,6 @@ repository.
   pairs never auto-update.
 - **Update check (§8)** — `crates/xenterm/src/update.rs` reads GitHub Releases for
   the running channel (a stable `vX.Y.Z` tag, or the rolling `beta` release's
-  `Beta (<sha7>)` title), builds the remote version string and hands it to
+  `Beta (<full xt-beta version>)` title (the title carries the exact embedded version)), builds the remote version string and hands it to
   `update_decision`. Settings → About can check on demand; automatic checks can
   be disabled and, at startup, only a newer build produces the top banner.

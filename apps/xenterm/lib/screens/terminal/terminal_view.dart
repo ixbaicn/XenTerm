@@ -536,6 +536,11 @@ class _TerminalViewState extends State<TerminalView>
   /// Key input can produce output immediately; make sure the pump is running
   /// hot so the echo is painted on the next vsync. A running pump is left
   /// alone — restarting it per keystroke would only churn frames.
+  ///
+  /// A disconnected pane is deliberately excluded: [_shouldPoll] stays false,
+  /// so the pump can never resume. The one exception is a local scroll, which
+  /// still moves the core's viewport behind a dead connection and pulls a
+  /// single snapshot through [_tick] instead (see [_scroll]).
   void _requestFastPoll() {
     if (!_shouldPoll) return;
     _quietFrames = 0;
@@ -544,9 +549,13 @@ class _TerminalViewState extends State<TerminalView>
 
   /// Pulls the snapshot when the session changed; returns whether the visible
   /// grid moved (interactive output/resize) rather than only metadata.
-  bool _tick() {
+  ///
+  /// [allowClosed] bypasses the disconnected guard for a one-shot pull: a
+  /// closed session keeps its native handle, so scrollback still moves, but
+  /// the regular pump is off and would never read the new version.
+  bool _tick({bool allowClosed = false}) {
     final session = _session;
-    if (session == null || _closed) return false;
+    if (session == null || (_closed && !allowClosed)) return false;
     final version = session.version;
     if (version == _lastVersion) return false;
     _lastVersion = version;
@@ -840,11 +849,20 @@ class _TerminalViewState extends State<TerminalView>
   /// Rows one wheel notch moves the viewport.
   static const int _wheelScrollLines = 3;
 
-  /// Scrolls the viewport and pulls a fresh snapshot on the next frame when it
-  /// moved. A no-op at either end (the core clamps) stays cheap: no version
-  /// bump, no repaint.
+  /// Scrolls the viewport and pulls a fresh snapshot when it moved. A no-op at
+  /// either end (the core clamps) stays cheap: no version bump, no repaint.
+  ///
+  /// A disconnected session still keeps its native handle, so the core's
+  /// scrollback and offset do move. Periodic polling is off by then, so pull
+  /// exactly one snapshot here instead of [_requestFastPoll]: the frozen frame
+  /// and the position bar follow the scroll without restarting the pump.
   void _scroll(int lines) {
-    if (_session?.scroll(lines) ?? false) _requestFastPoll();
+    if (!(_session?.scroll(lines) ?? false)) return;
+    if (_closed) {
+      _tick(allowClosed: true);
+    } else {
+      _requestFastPoll();
+    }
   }
 
   /// Shift+PageUp/PageDown travel one screen minus one row, so the boundary

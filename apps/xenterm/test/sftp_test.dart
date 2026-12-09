@@ -429,6 +429,79 @@ void main() {
     expect(find.byKey(const ValueKey('xt-context-menu-panel')), findsOneWidget);
   });
 
+  testWidgets('holding the right button on a file row keeps the row menu', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      _app(
+        SftpBrowser(
+          snapshot: _snapshot,
+          onOpenDirectory: (_) {},
+          onDownload: (_) {},
+          onDelete: (_) {},
+          onRefresh: () {},
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    // Holding past the tap deadline used to arm both the row menu and the
+    // blank-space menu; only the row menu may survive the release.
+    final row = find.byKey(const ValueKey('sftp-/home/me/notes.txt'));
+    final gesture = await tester.startGesture(
+      tester.getCenter(row),
+      buttons: kSecondaryMouseButton,
+      kind: PointerDeviceKind.mouse,
+    );
+    await tester.pump(const Duration(milliseconds: 150));
+    await gesture.up();
+    await tester.pumpAndSettle();
+    expect(find.text('Download'), findsOneWidget);
+    expect(find.text('Copy path'), findsOneWidget);
+    expect(find.text('New folder'), findsNothing);
+    expect(find.text('Upload'), findsNothing);
+    expect(find.byKey(const ValueKey('xt-context-menu-panel')), findsOneWidget);
+  });
+
+  testWidgets('a blank right-click switches from the row menu to the folder '
+      'menu in one click', (tester) async {
+    await tester.pumpWidget(
+      _app(
+        SftpBrowser(
+          snapshot: _snapshot,
+          onOpenDirectory: (_) {},
+          onDownload: (_) {},
+          onDelete: (_) {},
+          onRefresh: () {},
+          onCreateFolder: (_) {},
+          onUpload: () {},
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.byKey(const ValueKey('sftp-/home/me/notes.txt')),
+      buttons: kSecondaryMouseButton,
+      kind: PointerDeviceKind.mouse,
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Download'), findsOneWidget);
+
+    // The first right-click outside the panel must both dismiss the row menu
+    // and open the folder menu, not just dismiss.
+    await tester.tapAt(
+      const Offset(400, 400),
+      buttons: kSecondaryMouseButton,
+      kind: PointerDeviceKind.mouse,
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('New folder'), findsOneWidget);
+    expect(find.text('Upload'), findsOneWidget);
+    expect(find.text('Refresh'), findsOneWidget);
+    expect(find.text('Download'), findsNothing);
+    expect(find.text('Copy path'), findsNothing);
+    expect(find.byKey(const ValueKey('xt-context-menu-panel')), findsOneWidget);
+  });
+
   testWidgets('a directory context menu is navigation-only', (tester) async {
     await tester.pumpWidget(
       _app(

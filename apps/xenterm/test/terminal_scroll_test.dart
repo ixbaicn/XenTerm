@@ -21,6 +21,9 @@ class _FakeScrollSession implements TerminalSession {
   int scrollOffset;
   int historyRows;
 
+  /// Disconnect reason the next snapshot reports, or null while connected.
+  String? closed;
+
   /// Every `scroll(lines)` argument, in order.
   final List<int> scrolls = [];
 
@@ -32,34 +35,43 @@ class _FakeScrollSession implements TerminalSession {
 
   int versionValue = 1;
   int gridVersionValue = 1;
+  int versionReads = 0;
+  int snapshots = 0;
 
   @override
-  int get version => versionValue;
+  int get version {
+    versionReads++;
+    return versionValue;
+  }
 
   @override
   int get gridVersion => gridVersionValue;
 
   @override
-  Map<String, dynamic>? snapshot() => {
-    'rows': [
-      {
-        'runs': [
-          {
-            'c': 4,
-            't': 'test',
-            's': {'fg': null, 'bg': null, 'b': false, 'i': false},
-          },
-        ],
-        'text': 'test',
-      },
-    ],
-    'cols': 80,
-    'rowCount': lastRows > 0 ? lastRows : 24,
-    'cursor': [0, 4],
-    'mouseTracking': tracking,
-    'scrollOffset': scrollOffset,
-    'historyRows': historyRows,
-  };
+  Map<String, dynamic>? snapshot() {
+    snapshots++;
+    return {
+      'rows': [
+        {
+          'runs': [
+            {
+              'c': 4,
+              't': 'test',
+              's': {'fg': null, 'bg': null, 'b': false, 'i': false},
+            },
+          ],
+          'text': 'test',
+        },
+      ],
+      'cols': 80,
+      'rowCount': lastRows > 0 ? lastRows : 24,
+      'cursor': [0, 4],
+      'mouseTracking': tracking,
+      'scrollOffset': scrollOffset,
+      'historyRows': historyRows,
+      if (closed != null) 'closed': closed,
+    };
+  }
 
   @override
   bool send(List<int> bytes) => true;
@@ -90,6 +102,11 @@ class _FakeScrollSession implements TerminalSession {
   @override
   bool scroll(int lines) {
     scrolls.add(lines);
+    // A real session keeps its native handle after the connection dropped:
+    // the scrollback moves and the change counters advance either way.
+    scrollOffset = (scrollOffset + lines).clamp(0, historyRows);
+    versionValue++;
+    gridVersionValue++;
     return true;
   }
 
@@ -199,6 +216,62 @@ void main() {
     expect(session.scrolls, [-3, 3]);
   });
 
+  testWidgets('a scroll after the connection dropped still refreshes the '
+      'frozen frame', (tester) async {
+    final session = await _mount(tester, historyRows: 100);
+    expect(session.snapshots, 1, reason: 'the first pump pulls one snapshot');
+    expect(
+      find.byKey(const ValueKey('terminal-scroll-indicator')),
+      findsNothing,
+      reason: 'the live prompt has no position bar',
+    );
+
+    // The native handle survives the disconnect, but periodic polling stops.
+    session.closed = 'connection reset';
+    session.versionValue += 1;
+    await tester.pump(const Duration(milliseconds: 16));
+    await tester.pump(const Duration(milliseconds: 16));
+    expect(session.snapshots, 2, reason: 'the disconnect is observed once');
+    expect(find.text('Disconnected'), findsOneWidget);
+
+    final readsBefore = session.versionReads;
+    await _wheel(tester, -30); // wheel up → back into history
+
+    expect(session.scrolls, [3]);
+    expect(
+      session.versionReads,
+      greaterThan(readsBefore),
+      reason: 'closed polling is off, so the scroll pulls its own snapshot',
+    );
+    expect(session.snapshots, 3);
+    final painter =
+        tester
+                .widget<CustomPaint>(
+                  find.byKey(const ValueKey('terminal-canvas')),
+                )
+                .painter
+            as TerminalPainter;
+    expect(
+      (painter.screen?['scrollOffset'] as num?)?.toInt(),
+      3,
+      reason: 'the frozen frame follows the new core offset',
+    );
+    expect(
+      find.byKey(const ValueKey('terminal-scroll-indicator')),
+      findsOneWidget,
+      reason: 'the position bar reflects the scrolled-back view',
+    );
+
+    // The one-shot refresh must not bring periodic polling back.
+    await tester.pump(const Duration(seconds: 2));
+    expect(
+      session.versionReads,
+      readsBefore + 1,
+      reason: 'a disconnected pane must not resume timer polling',
+    );
+    expect(session.snapshots, 3);
+  });
+
   testWidgets('wheel is still forwarded while the remote tracks the mouse', (
     tester,
   ) async {
@@ -228,6 +301,34 @@ void main() {
     await _shiftKey(tester, LogicalKeyboardKey.pageDown);
 
     expect(session.scrolls, [page, -page]);
+  });
+
+  testWidgets('an open context menu keeps terminal shortcuts out and Escape '
+      'returns focus', (tester) async {
+    final session = await _mount(tester);
+    await _focusTerminal(tester);
+    final page = session.lastRows - 1;
+
+    await tester.tapAt(
+      _center(tester),
+      buttons: kSecondaryMouseButton,
+      kind: PointerDeviceKind.mouse,
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Copy visible screen'), findsOneWidget);
+
+    // The menu owns primary focus while it is open, so the pane's global key
+    // handler (gated on that focus) must not forward the chord to the shell.
+    await _shiftKey(tester, LogicalKeyboardKey.pageUp);
+    expect(session.scrolls, isEmpty);
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    expect(find.text('Copy visible screen'), findsNothing);
+
+    // Escape handed focus back to the pane, so the shortcut works again.
+    await _shiftKey(tester, LogicalKeyboardKey.pageUp);
+    expect(session.scrolls, [page]);
   });
 
   testWidgets('plain PageUp is still sent to the remote application', (

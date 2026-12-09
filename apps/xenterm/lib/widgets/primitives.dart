@@ -10,7 +10,8 @@ library;
 
 import 'dart:math' as math;
 
-import 'package:flutter/services.dart' show LogicalKeyboardKey;
+import 'package:flutter/services.dart'
+    show KeyDownEvent, KeyRepeatEvent, LogicalKeyboardKey;
 import 'package:shadcn_flutter/shadcn_flutter.dart';
 
 import '../l10n/app_language.dart';
@@ -368,6 +369,12 @@ class _XtIconButtonState extends State<XtIconButton> {
 /// The thumb carries a hairline and a soft shadow so it reads as a physical
 /// puck on the track; a disabled switch drops to half opacity instead of
 /// swapping to a muddy colour.
+///
+/// The track border is painted by a [Positioned.fill] layer instead of by the
+/// padded box: a `BoxDecoration.border` on the switch body would eat into the
+/// child's constraints (a 52×32 body with a 1px border and 2px padding leaves
+/// 46×26 and would squeeze the 28px thumb to 26px tall). Painting the hairline
+/// in its own layer keeps the padding and the thumb at exactly 28×28.
 class XtSwitch extends StatelessWidget {
   /// Track width.
   static const double width = 52;
@@ -400,38 +407,57 @@ class XtSwitch extends StatelessWidget {
         child: GestureDetector(
           behavior: HitTestBehavior.opaque,
           onTap: enabled ? () => onChanged!(!value) : null,
-          child: AnimatedContainer(
-            duration: XtMotion.micro,
-            curve: XtMotion.easeOut,
+          child: SizedBox(
             width: width,
             height: height,
-            padding: const EdgeInsets.all(trackPadding),
-            decoration: BoxDecoration(
-              color: track,
-              borderRadius: BorderRadius.circular(height / 2),
-              border: Border.all(color: XtColors.hairline(context)),
-            ),
-            child: Align(
-              alignment: value ? Alignment.centerRight : Alignment.centerLeft,
-              child: Container(
-                width: thumbSize,
-                height: thumbSize,
-                decoration: BoxDecoration(
-                  color: thumb,
-                  shape: BoxShape.circle,
-                  border: Border.all(
-                    color: XtColors.hairline(context),
-                    width: 0.5,
-                  ),
-                  boxShadow: [
-                    BoxShadow(
-                      color: XtColors.shadow(context),
-                      blurRadius: 2,
-                      offset: const Offset(0, 1),
+            child: Stack(
+              children: [
+                // The track (fill + hairline border) is painted underneath the
+                // thumb layer, so the border never consumes the thumb's space.
+                Positioned.fill(
+                  child: AnimatedContainer(
+                    duration: XtMotion.micro,
+                    curve: XtMotion.easeOut,
+                    decoration: BoxDecoration(
+                      color: track,
+                      borderRadius: BorderRadius.circular(height / 2),
+                      border: Border.all(color: XtColors.hairline(context)),
                     ),
-                  ],
+                  ),
                 ),
-              ),
+                Positioned.fill(
+                  child: Padding(
+                    padding: const EdgeInsets.all(trackPadding),
+                    child: AnimatedAlign(
+                      duration: XtMotion.micro,
+                      curve: XtMotion.easeOut,
+                      alignment: value
+                          ? Alignment.centerRight
+                          : Alignment.centerLeft,
+                      child: Container(
+                        key: const ValueKey('xt-switch-thumb'),
+                        width: thumbSize,
+                        height: thumbSize,
+                        decoration: BoxDecoration(
+                          color: thumb,
+                          shape: BoxShape.circle,
+                          border: Border.all(
+                            color: XtColors.hairline(context),
+                            width: 0.5,
+                          ),
+                          boxShadow: [
+                            BoxShadow(
+                              color: XtColors.shadow(context),
+                              blurRadius: 2,
+                              offset: const Offset(0, 1),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
             ),
           ),
         ),
@@ -1479,44 +1505,173 @@ class _XtContextMenuState extends State<XtContextMenu> {
   static _XtContextMenuState? _open;
 
   final OverlayPortalController _menu = OverlayPortalController();
+
+  /// Owns the keyboard while the panel is open. Moving focus here also takes
+  /// primary focus away from the terminal pane, whose global hardware-key
+  /// handler forwards every key to the remote shell while it has focus.
+  final FocusNode _focusNode = FocusNode(debugLabel: 'XtContextMenu');
+
+  /// The focus that was primary before the menu opened, restored on dismiss so
+  /// Escape returns the user to wherever they were typing.
+  FocusNode? _previousFocus;
+
+  /// Scrolls the panel when the window cannot show every row.
+  final ScrollController _scroll = ScrollController();
+
+  /// Stable per-item keys: the keyboard selection scrolls its row into view.
+  final Map<XtMenuItem, GlobalKey> _rowKeys = <XtMenuItem, GlobalKey>{};
+
+  /// The row selected with the arrow keys, highlighted like a hovered row.
+  XtMenuItem? _highlightedItem;
+
   Offset _position = Offset.zero;
 
-  bool get _hasEnabledItem => widget.items.any(
-    (item) => !item.isSeparator && item.enabled && item.onSelected != null,
-  );
+  static bool _isSelectable(XtMenuItem item) =>
+      !item.isSeparator && item.enabled && item.onSelected != null;
+
+  List<XtMenuItem> get _selectableItems =>
+      widget.items.where(_isSelectable).toList(growable: false);
+
+  bool get _hasEnabledItem => _selectableItems.isNotEmpty;
 
   @override
   void dispose() {
     if (_open == this) _open = null;
+    _focusNode.dispose();
+    _scroll.dispose();
     super.dispose();
   }
 
-  void _dismiss() {
+  /// Hands focus back to the widget the menu was opened from.
+  void _restoreFocus() {
+    final previous = _previousFocus;
+    _previousFocus = null;
+    if (previous == null) return;
+    final context = previous.context;
+    if (context == null || !context.mounted || !previous.canRequestFocus) {
+      return;
+    }
+    previous.requestFocus();
+  }
+
+  void _dismiss({bool restoreFocus = true}) {
     if (_open == this) _open = null;
     if (_menu.isShowing) _menu.hide();
+    if (restoreFocus) _restoreFocus();
   }
 
   void _openAt(Offset position) {
     if (!_hasEnabledItem) return;
     final previous = _open;
-    if (previous != null && previous != this) previous._dismiss();
+    if (_open != this) {
+      // Remember where the user came from. When another menu was open, inherit
+      // its origin instead of the panel that is about to close.
+      _previousFocus =
+          previous?._previousFocus ?? FocusManager.instance.primaryFocus;
+    }
+    if (previous != null && previous != this) {
+      previous._dismiss(restoreFocus: false);
+    }
     _open = this;
     _position = position;
+    _highlightedItem = null;
     if (_menu.isShowing) {
       setState(() {});
     } else {
       setState(_menu.show);
     }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_menu.isShowing) return;
+      _focusNode.requestFocus();
+    });
+  }
+
+  /// Runs an enabled row, closing the menu first so the callback observes the
+  /// focus already restored to the opening widget.
+  void _activate(XtMenuItem item) {
+    final callback = item.onSelected;
+    if (callback == null || !item.enabled) return;
+    _dismiss();
+    callback();
+  }
+
+  void _focusItem(XtMenuItem item) {
+    if (!_isSelectable(item) || identical(_highlightedItem, item)) return;
+    setState(() => _highlightedItem = item);
+  }
+
+  void _moveHighlight(int delta) {
+    final selectable = _selectableItems;
+    if (selectable.isEmpty) return;
+    final current = _highlightedItem;
+    int next;
+    if (current == null) {
+      next = delta > 0 ? 0 : selectable.length - 1;
+    } else {
+      final index = selectable.indexOf(current);
+      next = (index + delta) % selectable.length;
+      if (next < 0) next += selectable.length;
+    }
+    setState(() => _highlightedItem = selectable[next]);
+    _scrollHighlightedIntoView(forward: delta > 0);
+  }
+
+  /// Keeps the keyboard selection inside the viewport of a tall menu.
+  void _scrollHighlightedIntoView({required bool forward}) {
+    final item = _highlightedItem;
+    if (item == null) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_menu.isShowing) return;
+      final rowContext = _rowKeys[item]?.currentContext;
+      if (rowContext == null) return;
+      Scrollable.ensureVisible(
+        rowContext,
+        alignmentPolicy: forward
+            ? ScrollPositionAlignmentPolicy.keepVisibleAtEnd
+            : ScrollPositionAlignmentPolicy.keepVisibleAtStart,
+      );
+    });
+  }
+
+  KeyEventResult _onKey(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
+      return KeyEventResult.ignored;
+    }
+    switch (event.logicalKey) {
+      case LogicalKeyboardKey.escape:
+        _dismiss();
+        return KeyEventResult.handled;
+      case LogicalKeyboardKey.arrowDown:
+        _moveHighlight(1);
+        return KeyEventResult.handled;
+      case LogicalKeyboardKey.arrowUp:
+        _moveHighlight(-1);
+        return KeyEventResult.handled;
+      case LogicalKeyboardKey.enter:
+      case LogicalKeyboardKey.numpadEnter:
+        final item = _highlightedItem;
+        if (item != null) _activate(item);
+        return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
   }
 
   @override
   Widget build(BuildContext context) {
+    // A menu with nothing to run must not register a right-click handler:
+    // otherwise it wins the gesture arena and the surrounding menu never
+    // opens. Returning the plain child lets the parent handle the click.
+    if (!_hasEnabledItem) return widget.child;
     return OverlayPortal(
       controller: _menu,
       overlayChildBuilder: _overlay,
       child: GestureDetector(
         behavior: HitTestBehavior.translucent,
-        onSecondaryTapDown: (details) => _openAt(details.globalPosition),
+        // A right-click becomes a menu on release, not on press: handling the
+        // down event would let an inner and an outer menu fire together once
+        // the button is held past the tap deadline (the outer one wins and
+        // replaces the row menu).
+        onSecondaryTapUp: (details) => _openAt(details.globalPosition),
         child: widget.child,
       ),
     );
@@ -1526,23 +1681,34 @@ class _XtContextMenuState extends State<XtContextMenu> {
     return Stack(
       children: [
         Positioned.fill(
+          // Translucent rather than opaque: a press outside the panel still
+          // dismisses it, while a right-click outside reaches the widget
+          // underneath, so switching from a row menu to the blank-space menu
+          // takes one click instead of two.
           child: GestureDetector(
-            behavior: HitTestBehavior.opaque,
+            behavior: HitTestBehavior.translucent,
             onTap: _dismiss,
-            onSecondaryTapDown: (_) => _dismiss(),
-            child: const ColoredBox(color: Colors.transparent),
+            child: const SizedBox.expand(),
           ),
         ),
         XtAnchoredOverlay(
           anchor: Rect.fromLTWH(_position.dx, _position.dy, 0, 0),
           gap: 2,
-          child: _panel(context),
+          child: Focus(
+            focusNode: _focusNode,
+            autofocus: true,
+            onKeyEvent: _onKey,
+            child: _panel(context),
+          ),
         ),
       ],
     );
   }
 
   Widget _panel(BuildContext context) {
+    // Row items are re-created by the screens on most rebuilds; keep the key
+    // map bounded to the items this menu actually renders.
+    _rowKeys.removeWhere((item, _) => !widget.items.contains(item));
     final rows = <Widget>[];
     var previousDanger = false;
     for (final item in widget.items) {
@@ -1558,13 +1724,11 @@ class _XtContextMenuState extends State<XtContextMenu> {
       }
       rows.add(
         _XtContextMenuRow(
+          key: _rowKeys.putIfAbsent(item, () => GlobalKey()),
           item: item,
-          onSelected: item.onSelected == null
-              ? null
-              : () {
-                  _dismiss();
-                  item.onSelected!();
-                },
+          highlighted: identical(item, _highlightedItem),
+          onSelected: _isSelectable(item) ? () => _activate(item) : null,
+          onHover: _isSelectable(item) ? () => _focusItem(item) : null,
         ),
       );
       previousDanger = item.destructive;
@@ -1585,11 +1749,19 @@ class _XtContextMenuState extends State<XtContextMenu> {
           ),
         ],
       ),
+      // [XtAnchoredOverlay] caps the panel to the room beside the anchor. A
+      // long menu must scroll inside that cap: a bare Column would overflow
+      // the rounded surface and paint rows past the window edge. A short menu
+      // still lays out at its natural height because the scroll view is only
+      // as tall as its content until the cap is reached.
       child: IntrinsicWidth(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: rows,
+        child: SingleChildScrollView(
+          controller: _scroll,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: rows,
+          ),
         ),
       ),
     );
@@ -1601,7 +1773,20 @@ class _XtContextMenuRow extends StatefulWidget {
   final XtMenuItem item;
   final VoidCallback? onSelected;
 
-  const _XtContextMenuRow({required this.item, required this.onSelected});
+  /// Called when the pointer enters the row, so keyboard navigation continues
+  /// from the row the user is pointing at.
+  final VoidCallback? onHover;
+
+  /// Whether the keyboard selection currently sits on this row.
+  final bool highlighted;
+
+  const _XtContextMenuRow({
+    super.key,
+    required this.item,
+    required this.onSelected,
+    this.onHover,
+    this.highlighted = false,
+  });
 
   @override
   State<_XtContextMenuRow> createState() => _XtContextMenuRowState();
@@ -1627,14 +1812,17 @@ class _XtContextMenuRowState extends State<_XtContextMenuRow> {
         : (enabled
               ? XtColors.textSecondary(context)
               : XtColors.textDisabled(context));
-    final background = _hovering && enabled
+    final background = (widget.highlighted || _hovering) && enabled
         ? (item.destructive
               ? XtColors.dangerTint(context)
               : XtColors.hover(context))
         : Colors.transparent;
     return MouseRegion(
       cursor: enabled ? SystemMouseCursors.click : SystemMouseCursors.basic,
-      onEnter: (_) => setState(() => _hovering = true),
+      onEnter: (_) {
+        setState(() => _hovering = true);
+        widget.onHover?.call();
+      },
       onExit: (_) => setState(() => _hovering = false),
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
