@@ -1223,6 +1223,7 @@ class _TerminalViewState extends State<TerminalView>
                           lineHeight: lineHeight,
                           inset: inset,
                           onReconnect: _reconnect,
+                          onScroll: _scroll,
                         ),
                       ),
                     ),
@@ -1332,6 +1333,10 @@ class _TerminalCanvas extends StatefulWidget {
   final double inset;
   final VoidCallback onReconnect;
 
+  /// Scrolls the local scrollback by `lines` (positive = older, negative =
+  /// toward the live prompt). Used by the draggable scrollbar.
+  final ValueChanged<int> onScroll;
+
   const _TerminalCanvas({
     required this.frame,
     required this.search,
@@ -1345,6 +1350,7 @@ class _TerminalCanvas extends StatefulWidget {
     required this.lineHeight,
     required this.inset,
     required this.onReconnect,
+    required this.onScroll,
   });
 
   @override
@@ -1426,20 +1432,21 @@ class _TerminalCanvasState extends State<_TerminalCanvas> {
                 ),
               ),
             ),
-            // Only present while scrolled back: at the live bottom the pane
-            // looks exactly as before, and the bar never blocks the grid's
-            // pointer reports (IgnorePointer) or covers text (a few px wide).
-            if (scrollOffset > 0 && historyRows > 0)
+            // Mounted as soon as there is scrollback, so the user can grab it
+            // from the live prompt instead of first wheel-scrolling to make it
+            // appear. Its hit strip is narrow and sits above the grid: a drag
+            // is consumed here and never forwarded to a remote application
+            // that tracks the mouse.
+            if (historyRows > 0)
               Positioned(
-                top: widget.inset + 8,
-                bottom: widget.inset + 8,
-                right: 3,
-                child: IgnorePointer(
-                  child: _TerminalScrollIndicator(
-                    offset: scrollOffset,
-                    historyRows: historyRows,
-                    visibleRows: rowCount,
-                  ),
+                top: widget.inset + 6,
+                bottom: widget.inset + 6,
+                right: 2,
+                child: _TerminalScrollbar(
+                  offset: scrollOffset,
+                  historyRows: historyRows,
+                  visibleRows: rowCount,
+                  onScroll: widget.onScroll,
                 ),
               ),
             if (widget.starting)
@@ -1501,19 +1508,21 @@ class _TerminalCanvasState extends State<_TerminalCanvas> {
   }
 }
 
-/// A low-key position bar for the scrollback, on the right edge of the grid.
+/// The terminal's scrollback scrollbar: a thin track plus a thumb that can be
+/// dragged (or clicked) to move anywhere in the history.
 ///
-/// Only mounted while the user is scrolled back into history (see
-/// `_TerminalCanvasState.build`), so the live prompt view is unchanged. The
-/// thumbnail is sized by the visible/total row ratio and travels from the
-/// bottom (live prompt) to the top (oldest row). It is a couple of pixels wide
-/// and ignores pointers, so it neither covers text nor steals wheel/mouse
-/// reports from the terminal listener underneath.
-class _TerminalScrollIndicator extends StatelessWidget {
-  const _TerminalScrollIndicator({
+/// The thumb is sized by the visible/total row ratio and travels from the bottom
+/// (live prompt) to the top (oldest row). At rest it is deliberately faint and
+/// only [trackWidth] wide; hovering or dragging widens and brightens it. The
+/// widget owns an optimistic offset while dragging so a fast drag sends one
+/// relative scroll per pointer move instead of waiting for a snapshot round
+/// trip, and the core clamps every request at the ends.
+class _TerminalScrollbar extends StatefulWidget {
+  const _TerminalScrollbar({
     required this.offset,
     required this.historyRows,
     required this.visibleRows,
+    required this.onScroll,
   });
 
   /// Rows scrolled back from the live bottom (0 = live, historyRows = top).
@@ -1525,48 +1534,181 @@ class _TerminalScrollIndicator extends StatelessWidget {
   /// Rows in the visible grid; 0 before the first layout/snapshot.
   final int visibleRows;
 
-  static const double _minThumbHeight = 18;
+  /// Relative scroll request (positive = older, negative = toward live).
+  final ValueChanged<int> onScroll;
+
+  /// Visual width of the thumb, and the width of the hover/drag strip.
+  static const double trackWidth = 3;
+  static const double hitWidth = 12;
+
+  @override
+  State<_TerminalScrollbar> createState() => _TerminalScrollbarState();
+}
+
+class _TerminalScrollbarState extends State<_TerminalScrollbar> {
+  static const double _minThumbHeight = 20;
   static const Color _trackColor = Color(0x1FFFFFFF);
   static const Color _thumbColor = Color(0x66FFFFFF);
+  static const Color _thumbActiveColor = Color(0xAAFFFFFF);
+  static const int _wheelLines = 3;
+
+  bool _hovering = false;
+  bool _dragging = false;
+
+  /// Offset this drag has already asked the core for; `null` while idle.
+  int? _dragOffset;
+
+  /// Where inside the thumb the pointer grabbed it, in local pixels.
+  double _dragAnchor = 0;
+
+  bool get _active => _hovering || _dragging;
+
+  void _seekTo(int target) {
+    final clamped = target.clamp(0, widget.historyRows);
+    final current = _dragOffset ?? widget.offset;
+    final delta = clamped - current;
+    if (delta == 0) return;
+    _dragOffset = clamped;
+    widget.onScroll(delta);
+  }
+
+  void _onDragStart(DragStartDetails details, double track, double thumb) {
+    final y = details.localPosition.dy;
+    final currentTop = _thumbTop(track, thumb);
+    setState(() {
+      _dragging = true;
+      if (y >= currentTop && y <= currentTop + thumb) {
+        _dragAnchor = y - currentTop;
+      } else {
+        // A grab anywhere else on the strip jumps the thumb under the pointer
+        // first, then keeps dragging from there (file-manager semantics).
+        _dragAnchor = thumb / 2;
+        _dragOffset = widget.offset;
+        _dragTopTo(y - _dragAnchor, track, thumb);
+      }
+    });
+  }
+
+  void _onDragUpdate(DragUpdateDetails details, double track, double thumb) {
+    _dragTopTo(details.localPosition.dy - _dragAnchor, track, thumb);
+  }
+
+  void _dragTopTo(double top, double track, double thumb) {
+    final travel = track - thumb;
+    if (travel <= 0) return;
+    final clampedTop = top.clamp(0.0, travel);
+    final progress = 1 - clampedTop / travel; // 1 = top of history
+    _seekTo((progress * widget.historyRows).round());
+  }
+
+  void _onDragEnd() {
+    setState(() {
+      _dragging = false;
+      _dragOffset = null;
+    });
+  }
+
+  double _thumbHeight(double track) {
+    final total = widget.historyRows + widget.visibleRows;
+    final fraction = total <= 0
+        ? 1.0
+        : (widget.visibleRows / total).clamp(0.05, 1.0);
+    final minThumb = _minThumbHeight.clamp(0.0, track);
+    return (track * fraction).clamp(minThumb, track);
+  }
+
+  double _thumbTop(double track, double thumb) {
+    final travel = track - thumb;
+    if (travel <= 0) return 0;
+    final offset = _dragOffset ?? widget.offset;
+    final progress = widget.historyRows <= 0
+        ? 1.0
+        : (offset / widget.historyRows).clamp(0.0, 1.0);
+    return travel * (1 - progress);
+  }
 
   @override
   Widget build(BuildContext context) {
     return LayoutBuilder(
       builder: (context, constraints) {
         final track = constraints.maxHeight;
-        if (track <= 0 || historyRows <= 0) return const SizedBox.shrink();
-        // A grid taller than the scrollback (or a snapshot without rowCount)
-        // still gets a sane, non-degenerate thumb.
-        final total = historyRows + visibleRows;
-        final fraction = total <= 0
-            ? 1.0
-            : (visibleRows / total).clamp(0.08, 1.0);
-        final minThumb = _minThumbHeight.clamp(0.0, track);
-        final thumb = (track * fraction).clamp(minThumb, track);
-        final progress = (offset / historyRows).clamp(0.0, 1.0);
-        final thumbTop = (track - thumb) * (1 - progress);
-        return SizedBox(
-          key: const ValueKey('terminal-scroll-indicator'),
-          width: 3,
-          height: track,
-          child: Stack(
-            clipBehavior: Clip.none,
-            children: [
-              Positioned(
-                left: 1,
-                top: 0,
-                bottom: 0,
-                width: 1,
-                child: const ColoredBox(color: _trackColor),
+        if (track <= 0) return const SizedBox.shrink();
+        final thumb = _thumbHeight(track);
+        final top = _thumbTop(track, thumb);
+        final width = _active
+            ? _TerminalScrollbar.trackWidth + 2
+            : _TerminalScrollbar.trackWidth;
+        return MouseRegion(
+          cursor: _dragging
+              ? SystemMouseCursors.grabbing
+              : SystemMouseCursors.grab,
+          onEnter: (_) => setState(() => _hovering = true),
+          onExit: (_) => setState(() => _hovering = false),
+          child: GestureDetector(
+            key: const ValueKey('terminal-scrollbar'),
+            behavior: HitTestBehavior.opaque,
+            onVerticalDragStart: (details) =>
+                _onDragStart(details, track, thumb),
+            onVerticalDragUpdate: (details) =>
+                _onDragUpdate(details, track, thumb),
+            onVerticalDragEnd: (_) => _onDragEnd(),
+            onVerticalDragCancel: _onDragEnd,
+            onTapDown: (details) {
+              // Clicking the strip jumps the viewport under the pointer.
+              setState(() {
+                _dragOffset = widget.offset;
+                _dragAnchor = thumb / 2;
+                _dragTopTo(
+                  details.localPosition.dy - _dragAnchor,
+                  track,
+                  thumb,
+                );
+                _dragOffset = null;
+              });
+            },
+            child: Listener(
+              onPointerSignal: (event) {
+                if (event is! PointerScrollEvent) return;
+                if (event.scrollDelta.dy == 0) return;
+                widget.onScroll(
+                  event.scrollDelta.dy > 0 ? -_wheelLines : _wheelLines,
+                );
+              },
+              child: SizedBox(
+                key: const ValueKey('terminal-scrollbar-thumb'),
+                width: _TerminalScrollbar.hitWidth,
+                height: track,
+                child: Stack(
+                  clipBehavior: Clip.none,
+                  children: [
+                    Positioned(
+                      left: (_TerminalScrollbar.hitWidth - 1) / 2,
+                      top: 0,
+                      bottom: 0,
+                      width: 1,
+                      child: ColoredBox(
+                        color: _trackColor.withValues(
+                          alpha: _active ? 0.55 : 0.25,
+                        ),
+                      ),
+                    ),
+                    Positioned(
+                      left: (_TerminalScrollbar.hitWidth - width) / 2,
+                      top: top,
+                      width: width,
+                      height: thumb,
+                      child: DecoratedBox(
+                        key: const ValueKey('terminal-scrollbar-thumb-handle'),
+                        decoration: BoxDecoration(
+                          color: _active ? _thumbActiveColor : _thumbColor,
+                          borderRadius: BorderRadius.circular(width / 2),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
               ),
-              Positioned(
-                left: 0,
-                top: thumbTop,
-                width: 3,
-                height: thumb,
-                child: const ColoredBox(color: _thumbColor),
-              ),
-            ],
+            ),
           ),
         );
       },

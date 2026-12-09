@@ -195,6 +195,20 @@ Future<void> _wheel(WidgetTester tester, double dy) async {
   await tester.pump();
 }
 
+Rect _thumbRect(WidgetTester tester) => tester.getRect(
+  find.byKey(const ValueKey('terminal-scrollbar-thumb-handle')),
+);
+
+Rect _barRect(WidgetTester tester) =>
+    tester.getRect(find.byKey(const ValueKey('terminal-scrollbar')));
+
+/// Drags the scrollbar thumb by [dy] pixels (negative = toward older rows).
+Future<void> _dragScrollbar(WidgetTester tester, double dy) async {
+  final thumb = _thumbRect(tester);
+  await tester.dragFrom(thumb.center, Offset(0, dy));
+  await tester.pump(const Duration(milliseconds: 20));
+}
+
 Future<void> _shiftKey(WidgetTester tester, LogicalKeyboardKey key) async {
   await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
   await tester.sendKeyDownEvent(key);
@@ -220,10 +234,14 @@ void main() {
       'frozen frame', (tester) async {
     final session = await _mount(tester, historyRows: 100);
     expect(session.snapshots, 1, reason: 'the first pump pulls one snapshot');
+    // The bar is available from the live prompt so it can be grabbed without
+    // first wheel-scrolling; at offset 0 its thumb sits at the bottom.
+    final restThumb = _thumbRect(tester);
+    final bar = _barRect(tester);
     expect(
-      find.byKey(const ValueKey('terminal-scroll-indicator')),
-      findsNothing,
-      reason: 'the live prompt has no position bar',
+      restThumb.bottom,
+      closeTo(bar.bottom, 1),
+      reason: 'the live prompt pins the thumb to the bottom of the track',
     );
 
     // The native handle survives the disconnect, but periodic polling stops.
@@ -257,9 +275,9 @@ void main() {
       reason: 'the frozen frame follows the new core offset',
     );
     expect(
-      find.byKey(const ValueKey('terminal-scroll-indicator')),
-      findsOneWidget,
-      reason: 'the position bar reflects the scrolled-back view',
+      _thumbRect(tester).top,
+      lessThan(restThumb.top),
+      reason: 'scrolling back moves the thumb up the track',
     );
 
     // The one-shot refresh must not bring periodic polling back.
@@ -377,31 +395,81 @@ void main() {
     expect(session.scrolls.single, lessThanOrEqualTo(-(1 << 20)));
   });
 
-  testWidgets('a scrolled-back snapshot draws the position bar, no overflow', (
+  testWidgets('a scrolled-back snapshot draws the scrollbar, no overflow', (
     tester,
   ) async {
     await _mount(tester, scrollOffset: 5, historyRows: 100);
 
     expect(tester.takeException(), isNull);
-    expect(
-      find.byKey(const ValueKey('terminal-scroll-indicator')),
-      findsOneWidget,
-    );
+    expect(find.byKey(const ValueKey('terminal-scrollbar')), findsOneWidget);
+    // Offset 5 of 100 sits just above the bottom of the track.
+    final bar = _barRect(tester);
+    expect(_thumbRect(tester).bottom, lessThan(bar.bottom));
   });
 
-  testWidgets('the position bar stays hidden at the live prompt', (
+  testWidgets('the scrollbar is grabbable from the live prompt', (
     tester,
   ) async {
-    await _mount(tester, scrollOffset: 0, historyRows: 100);
+    final session = await _mount(tester, scrollOffset: 0, historyRows: 100);
 
+    final bar = _barRect(tester);
+    final thumb = _thumbRect(tester);
+    expect(thumb.bottom, closeTo(bar.bottom, 1));
+    expect(thumb.height, lessThan(bar.height));
+    expect(session.scrolls, isEmpty);
+  });
+
+  testWidgets('dragging the scrollbar seeks through the whole history', (
+    tester,
+  ) async {
+    final session = await _mount(tester, scrollOffset: 0, historyRows: 100);
+    final bar = _barRect(tester);
+    final travel = bar.height - _thumbRect(tester).height;
+
+    // One full-travel drag to the top of the track lands on the oldest row.
+    await _dragScrollbar(tester, -travel);
+    expect(session.scrolls, isNotEmpty);
+    // `dragFrom` spends the first kDragSlopDefault pixels on winning the drag,
+    // so a full-travel gesture lands just short of the last row.
     expect(
-      find.byKey(const ValueKey('terminal-scroll-indicator')),
-      findsNothing,
+      session.scrolls.last,
+      closeTo(100, 12),
+      reason: 'a full drag covers the history',
+    );
+
+    final painter =
+        tester
+                .widget<CustomPaint>(
+                  find.byKey(const ValueKey('terminal-canvas')),
+                )
+                .painter
+            as TerminalPainter;
+    expect((painter.screen?['scrollOffset'] as num?)?.toInt(), greaterThan(80));
+
+    // Dragging back down returns to the live prompt.
+    await _dragScrollbar(tester, travel);
+    expect(session.scrolls.last, lessThan(-80));
+  });
+
+  testWidgets('clicking the scrollbar track jumps the viewport', (
+    tester,
+  ) async {
+    final session = await _mount(tester, scrollOffset: 0, historyRows: 100);
+    final bar = _barRect(tester);
+
+    await tester.tapAt(Offset(bar.center.dx, bar.top + bar.height * 0.25));
+    await tester.pump(const Duration(milliseconds: 20));
+
+    expect(session.scrolls, isNotEmpty);
+    expect(
+      session.scrolls.fold<int>(0, (sum, line) => sum + line),
+      greaterThan(50),
+      reason: 'a click in the upper quarter jumps well into history',
     );
   });
 
   testWidgets('a squeezed pane with history does not overflow', (tester) async {
-    // Shorter than the indicator's minimum thumb: the bar must clamp, not
+    // Shorter than the scrollbar's minimum thumb: the bar must clamp, not
     // throw or paint outside its box.
     await _mount(
       tester,
@@ -411,9 +479,6 @@ void main() {
     );
 
     expect(tester.takeException(), isNull);
-    expect(
-      find.byKey(const ValueKey('terminal-scroll-indicator')),
-      findsOneWidget,
-    );
+    expect(find.byKey(const ValueKey('terminal-scrollbar')), findsOneWidget);
   });
 }

@@ -1133,6 +1133,11 @@ where
             .await?
         }
     };
+    // XenTerm opens the TCP stream itself (proxy or direct) and hands it to
+    // russh, so `Config::nodelay` alone never reaches this socket; set it here.
+    if let Err(error) = stream.set_nodelay(true) {
+        tracing::debug!("set_nodelay failed for {addr}: {error}");
+    }
     let stage = format!("SSH handshake to {addr}");
     let _ = events.send(SessionEvent::Status(stage.clone()));
     connect_ssh_stream(config, stream, handler, &stage).await
@@ -1370,6 +1375,15 @@ pub(crate) const COMPAT_CIPHER: &[russh::cipher::Name] = &[
 
 fn ssh_client_config() -> Arc<client::Config> {
     Arc::new(client::Config {
+        // Interactive typing is a stream of one-or-two-byte packets. With
+        // Nagle's algorithm (russh's default) those wait for the previous
+        // packet's ACK, which adds up to ~40 ms to every keystroke — felt most
+        // when correcting: type, see the wrong character late, press Backspace,
+        // and wait again. OpenSSH sets TCP_NODELAY for exactly this reason.
+        // The stream itself is also marked below (`connect_direct_ssh`), because
+        // this config only reaches russh's own `connect()` helper and XenTerm
+        // opens the socket (proxy / jump host) before handing it over.
+        nodelay: true,
         // Keep idle connections alive (#160). The terminal usually has the
         // resource-monitor channel streaming every 2 s, but with shell
         // integration disabled (#140) it can go idle and be dropped by
@@ -4044,6 +4058,17 @@ mod compat_mac_tests {
         );
         assert!(macs.contains(&"hmac-sha2-256".to_string()));
         assert!(macs.contains(&"hmac-sha2-512".to_string()));
+    }
+
+    #[test]
+    fn interactive_connections_disable_nagle() {
+        // Nagle's algorithm (russh's default) batches the small keystroke
+        // packets until the previous one is ACKed, adding up to ~40 ms of
+        // input latency per key — the reported "typing feels delayed,
+        // especially when deleting" symptom. OpenSSH disables it for the same
+        // reason; `connect_direct_ssh` also marks the socket itself, since
+        // XenTerm opens the TCP stream before handing it to russh.
+        assert!(ssh_client_config().nodelay, "interactive SSH needs TCP_NODELAY");
     }
 
     #[test]
