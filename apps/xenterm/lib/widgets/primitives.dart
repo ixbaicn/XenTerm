@@ -8,6 +8,9 @@
 /// app at once.
 library;
 
+import 'dart:math' as math;
+
+import 'package:flutter/services.dart' show LogicalKeyboardKey;
 import 'package:shadcn_flutter/shadcn_flutter.dart';
 
 import '../l10n/app_language.dart';
@@ -359,8 +362,25 @@ class _XtIconButtonState extends State<XtIconButton> {
   }
 }
 
-/// The single switch: 48×28 track with a constant 20px thumb.
+/// The single switch, proportioned after MIUIX: a 52×32 track with a 2px
+/// inset and a 28px thumb.
+///
+/// The thumb carries a hairline and a soft shadow so it reads as a physical
+/// puck on the track; a disabled switch drops to half opacity instead of
+/// swapping to a muddy colour.
 class XtSwitch extends StatelessWidget {
+  /// Track width.
+  static const double width = 52;
+
+  /// Track height.
+  static const double height = 32;
+
+  /// Thumb diameter.
+  static const double thumbSize = 28;
+
+  /// Inset between the track edge and the thumb.
+  static const double trackPadding = 2;
+
   final bool value;
   final ValueChanged<bool>? onChanged;
 
@@ -373,27 +393,45 @@ class XtSwitch extends StatelessWidget {
         ? (enabled ? XtColors.accent(context) : XtColors.textDisabled(context))
         : XtColors.selected(context);
     final thumb = XtColors.onAccent(context);
-    return MouseRegion(
-      cursor: enabled ? SystemMouseCursors.click : SystemMouseCursors.basic,
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: enabled ? () => onChanged!(!value) : null,
-        child: AnimatedContainer(
-          duration: XtMotion.micro,
-          curve: XtMotion.easeOut,
-          width: 48,
-          height: 28,
-          padding: const EdgeInsets.all(4),
-          decoration: BoxDecoration(
-            color: track,
-            borderRadius: BorderRadius.circular(20),
-          ),
-          child: Align(
-            alignment: value ? Alignment.centerRight : Alignment.centerLeft,
-            child: Container(
-              width: 20,
-              height: 20,
-              decoration: BoxDecoration(color: thumb, shape: BoxShape.circle),
+    return Opacity(
+      opacity: enabled ? 1 : 0.5,
+      child: MouseRegion(
+        cursor: enabled ? SystemMouseCursors.click : SystemMouseCursors.basic,
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: enabled ? () => onChanged!(!value) : null,
+          child: AnimatedContainer(
+            duration: XtMotion.micro,
+            curve: XtMotion.easeOut,
+            width: width,
+            height: height,
+            padding: const EdgeInsets.all(trackPadding),
+            decoration: BoxDecoration(
+              color: track,
+              borderRadius: BorderRadius.circular(height / 2),
+              border: Border.all(color: XtColors.hairline(context)),
+            ),
+            child: Align(
+              alignment: value ? Alignment.centerRight : Alignment.centerLeft,
+              child: Container(
+                width: thumbSize,
+                height: thumbSize,
+                decoration: BoxDecoration(
+                  color: thumb,
+                  shape: BoxShape.circle,
+                  border: Border.all(
+                    color: XtColors.hairline(context),
+                    width: 0.5,
+                  ),
+                  boxShadow: [
+                    BoxShadow(
+                      color: XtColors.shadow(context),
+                      blurRadius: 2,
+                      offset: const Offset(0, 1),
+                    ),
+                  ],
+                ),
+              ),
             ),
           ),
         ),
@@ -625,14 +663,16 @@ class XtMenuPopup extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    Widget list = Column(
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: children,
+    // Always scrollable: the popup may be capped by the window (see
+    // [XtAnchoredOverlay]) rather than by an explicit [maxHeight], and a
+    // Column that overflows its cap paints outside the rounded panel.
+    final list = SingleChildScrollView(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: children,
+      ),
     );
-    if (maxHeight != null) {
-      list = SingleChildScrollView(child: list);
-    }
     return Container(
       width: width,
       constraints: BoxConstraints(
@@ -657,11 +697,296 @@ class XtMenuPopup extends StatelessWidget {
   }
 }
 
+/// Resolves where a popup anchored at [anchor] should be painted so that it
+/// stays inside [window].
+///
+/// [anchor] and the result are in global/window coordinates. The popup is
+/// pushed [margin] away from every window edge. It opens below the anchor when
+/// it fits and flips above otherwise, so a menu near the bottom of a resized
+/// window is never cut off.
+Rect xtAnchoredPopupRect({
+  required Rect anchor,
+  required Size child,
+  required Size window,
+  double gap = 8,
+  double margin = 8,
+  bool alignEnd = false,
+  bool preferBelow = true,
+}) {
+  final maxLeft = math.max(margin, window.width - child.width - margin);
+  var left = alignEnd ? anchor.right - child.width : anchor.left;
+  left = left.clamp(margin, maxLeft).toDouble();
+
+  final below = anchor.bottom + gap;
+  final above = anchor.top - gap - child.height;
+  final fitsBelow = below + child.height <= window.height - margin;
+  final fitsAbove = above >= margin;
+  double top;
+  if (preferBelow) {
+    top = fitsBelow || !fitsAbove ? below : above;
+  } else {
+    top = fitsAbove || !fitsBelow ? above : below;
+  }
+  final maxTop = math.max(margin, window.height - child.height - margin);
+  top = top.clamp(margin, maxTop).toDouble();
+  return Rect.fromLTWH(left, top, child.width, child.height);
+}
+
+/// Places a single popup widget at [xtAnchoredPopupRect].
+class _XtAnchoredLayoutDelegate extends SingleChildLayoutDelegate {
+  _XtAnchoredLayoutDelegate({
+    required this.anchor,
+    required this.window,
+    required this.gap,
+    required this.margin,
+    required this.alignEnd,
+    required this.preferBelow,
+  });
+
+  final Rect anchor;
+  final Size window;
+  final double gap;
+  final double margin;
+  final bool alignEnd;
+  final bool preferBelow;
+
+  @override
+  BoxConstraints getConstraintsForChild(BoxConstraints constraints) {
+    return BoxConstraints(
+      maxWidth: math.max(0.0, window.width - margin * 2),
+      maxHeight: math.max(0.0, window.height - margin * 2),
+    );
+  }
+
+  @override
+  Size getSize(BoxConstraints constraints) => constraints.biggest;
+
+  @override
+  Offset getPositionForChild(Size size, Size childSize) {
+    return xtAnchoredPopupRect(
+      anchor: anchor,
+      child: childSize,
+      window: size,
+      gap: gap,
+      margin: margin,
+      alignEnd: alignEnd,
+      preferBelow: preferBelow,
+    ).topLeft;
+  }
+
+  @override
+  bool shouldRelayout(covariant _XtAnchoredLayoutDelegate oldDelegate) {
+    return anchor != oldDelegate.anchor ||
+        window != oldDelegate.window ||
+        gap != oldDelegate.gap ||
+        margin != oldDelegate.margin ||
+        alignEnd != oldDelegate.alignEnd ||
+        preferBelow != oldDelegate.preferBelow;
+  }
+}
+
+/// Positions its [child] as a popup anchored at [anchor] and keeps it inside
+/// the window.
+///
+/// The vertical budget is the larger of the room below and above the anchor,
+/// so the popup fits on one side (flipping above when the space below runs
+/// out); content taller than that budget is scrolled by the popup itself.
+class XtAnchoredOverlay extends StatelessWidget {
+  /// Anchor rect in global coordinates (a zero-height rect for pointer menus).
+  final Rect anchor;
+  final Widget child;
+  final double gap;
+  final double margin;
+  final bool alignEnd;
+  final bool preferBelow;
+  final double? maxWidth;
+  final double? maxHeight;
+
+  const XtAnchoredOverlay({
+    super.key,
+    required this.anchor,
+    required this.child,
+    this.gap = 8,
+    this.margin = 8,
+    this.alignEnd = false,
+    this.preferBelow = true,
+    this.maxWidth,
+    this.maxHeight,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final window = MediaQuery.sizeOf(context);
+    final roomBelow = math.max(
+      0.0,
+      window.height - margin - anchor.bottom - gap,
+    );
+    final roomAbove = math.max(0.0, anchor.top - margin - gap);
+    final verticalBudget = math.max(roomBelow, roomAbove);
+    return CustomSingleChildLayout(
+      delegate: _XtAnchoredLayoutDelegate(
+        anchor: anchor,
+        window: window,
+        gap: gap,
+        margin: margin,
+        alignEnd: alignEnd,
+        preferBelow: preferBelow,
+      ),
+      child: ConstrainedBox(
+        constraints: BoxConstraints(
+          maxWidth: math.min(
+            maxWidth ?? double.infinity,
+            math.max(0.0, window.width - margin * 2),
+          ),
+          maxHeight: math.min(
+            maxHeight ?? double.infinity,
+            math.max(0.0, verticalBudget),
+          ),
+        ),
+        child: child,
+      ),
+    );
+  }
+}
+
+/// A trigger that toggles a popup anchored to its own bounds.
+///
+/// This is the shared replacement for the hand-rolled
+/// `OverlayPortal`/`LayerLink` dance: the popup is positioned through
+/// [XtAnchoredOverlay], so it is clamped to the window, flips above the
+/// trigger when there is no room below, and scrolls inside its own surface.
+class XtPopupAnchor extends StatefulWidget {
+  /// Builds the trigger; [toggle] opens/closes the popup.
+  final Widget Function(BuildContext context, bool open, VoidCallback toggle)
+  builder;
+
+  /// Builds the popup body; [close] dismisses it.
+  final Widget Function(BuildContext context, VoidCallback close)
+  overlayBuilder;
+
+  /// Align the popup's right edge with the trigger's right edge (right-aligned
+  /// toolbar and header triggers).
+  final bool alignEnd;
+
+  /// Distance between the trigger and the popup.
+  final double gap;
+
+  /// Minimum distance between the popup and the window edges.
+  final double margin;
+
+  /// Extra translation applied to the anchor rect (kept for [XtMenuAnchor]'s
+  /// legacy offset API).
+  final Offset anchorShift;
+
+  /// Optional cap passed on top of the window-derived constraints.
+  final double? maxWidth;
+  final double? maxHeight;
+
+  const XtPopupAnchor({
+    super.key,
+    required this.builder,
+    required this.overlayBuilder,
+    this.alignEnd = false,
+    this.gap = 8,
+    this.margin = 8,
+    this.anchorShift = Offset.zero,
+    this.maxWidth,
+    this.maxHeight,
+  });
+
+  @override
+  State<XtPopupAnchor> createState() => _XtPopupAnchorState();
+}
+
+class _XtPopupAnchorState extends State<XtPopupAnchor> {
+  final OverlayPortalController _popup = OverlayPortalController();
+  final GlobalKey _target = GlobalKey();
+  Rect? _lastAnchor;
+
+  void _toggle() {
+    setState(() {
+      if (_popup.isShowing) {
+        _popup.hide();
+      } else {
+        _popup.show();
+      }
+    });
+  }
+
+  void _close() {
+    if (!_popup.isShowing) return;
+    setState(_popup.hide);
+  }
+
+  Rect? _anchorRect() {
+    final box = _target.currentContext?.findRenderObject() as RenderBox?;
+    if (box == null || !box.attached || !box.hasSize) return null;
+    final rect = box.localToGlobal(Offset.zero) & box.size;
+    return widget.anchorShift == Offset.zero
+        ? rect
+        : rect.shift(widget.anchorShift);
+  }
+
+  /// A resize rebuilds the popup before the target has taken its new layout;
+  /// re-read the anchor after the frame and rebuild once if it moved.
+  void _scheduleAnchorRefresh() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_popup.isShowing) return;
+      final rect = _anchorRect();
+      if (rect != null && rect != _lastAnchor) {
+        setState(() => _lastAnchor = rect);
+      }
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return OverlayPortal(
+      controller: _popup,
+      overlayChildBuilder: _overlay,
+      child: KeyedSubtree(
+        key: _target,
+        child: widget.builder(context, _popup.isShowing, _toggle),
+      ),
+    );
+  }
+
+  Widget _overlay(BuildContext context) {
+    final anchor = _anchorRect();
+    if (anchor == null) return const SizedBox.shrink();
+    _lastAnchor = anchor;
+    _scheduleAnchorRefresh();
+    final close = _close;
+    return Stack(
+      children: [
+        Positioned.fill(
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: close,
+            onSecondaryTapDown: (_) => close(),
+            child: const ColoredBox(color: Colors.transparent),
+          ),
+        ),
+        XtAnchoredOverlay(
+          anchor: anchor,
+          gap: widget.gap,
+          margin: widget.margin,
+          alignEnd: widget.alignEnd,
+          maxWidth: widget.maxWidth,
+          maxHeight: widget.maxHeight,
+          child: widget.overlayBuilder(context, close),
+        ),
+      ],
+    );
+  }
+}
+
 /// Anchors a popup under any target widget and handles outside-click dismissal.
 ///
-/// This owns the OverlayPortal/LayerLink dance that five screens used to copy;
-/// the target and the popup contents are the only per-screen parts.
-class XtMenuAnchor extends StatefulWidget {
+/// Kept as the public entry point for the selects/overflow buttons; the
+/// positioning now lives in [XtPopupAnchor]/[XtAnchoredOverlay], so the popup
+/// is clamped to the window instead of following the target off-screen.
+class XtMenuAnchor extends StatelessWidget {
   final Widget Function(BuildContext context, bool open, VoidCallback toggle)
   builder;
   final List<Widget> children;
@@ -673,6 +998,9 @@ class XtMenuAnchor extends StatefulWidget {
   final double? width;
   final double minWidth;
   final double? maxHeight;
+
+  /// Legacy placement offset: `dx` shifts the popup sideways (right-aligned
+  /// triggers use a negative value), `dy` is the gap below the trigger.
   final Offset offset;
 
   const XtMenuAnchor({
@@ -687,67 +1015,19 @@ class XtMenuAnchor extends StatefulWidget {
   });
 
   @override
-  State<XtMenuAnchor> createState() => _XtMenuAnchorState();
-}
-
-class _XtMenuAnchorState extends State<XtMenuAnchor> {
-  final OverlayPortalController _menu = OverlayPortalController();
-  final LayerLink _link = LayerLink();
-
-  void _toggle() {
-    setState(() {
-      if (_menu.isShowing) {
-        _menu.hide();
-      } else {
-        _menu.show();
-      }
-    });
-  }
-
-  @override
   Widget build(BuildContext context) {
-    return OverlayPortal(
-      controller: _menu,
-      overlayChildBuilder: _overlay,
-      child: CompositedTransformTarget(
-        link: _link,
-        child: widget.builder(context, _menu.isShowing, _toggle),
+    return XtPopupAnchor(
+      gap: offset.dy,
+      anchorShift: Offset(offset.dx, 0),
+      maxWidth: width,
+      maxHeight: maxHeight,
+      builder: builder,
+      overlayBuilder: (context, close) => XtMenuPopup(
+        width: width,
+        minWidth: minWidth,
+        maxHeight: maxHeight,
+        children: childrenBuilder?.call(context, close) ?? children,
       ),
-    );
-  }
-
-  Widget _overlay(BuildContext context) {
-    return Stack(
-      children: [
-        Positioned.fill(
-          child: GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTap: () => setState(_menu.hide),
-            child: const ColoredBox(color: Colors.transparent),
-          ),
-        ),
-        CompositedTransformFollower(
-          link: _link,
-          targetAnchor: Alignment.bottomLeft,
-          followerAnchor: Alignment.topLeft,
-          offset: widget.offset,
-          showWhenUnlinked: false,
-          child: Align(
-            alignment: Alignment.topLeft,
-            child: XtMenuPopup(
-              width: widget.width,
-              minWidth: widget.minWidth,
-              maxHeight: widget.maxHeight,
-              children:
-                  widget.childrenBuilder?.call(
-                    context,
-                    () => setState(_menu.hide),
-                  ) ??
-                  widget.children,
-            ),
-          ),
-        ),
-      ],
     );
   }
 }
@@ -1175,58 +1455,276 @@ class XtMenuSeparator extends XtMenuItem {
 /// Right-click menu for a desktop row/card. Wraps the child so secondary-click
 /// anywhere on it opens the same menu; a menu with no enabled items is not
 /// shown at all.
-class XtContextMenu extends StatelessWidget {
+///
+/// Unlike the stock shadcn `ContextMenu`, this paints one continuous panel:
+/// dividers are hairlines inside that panel instead of separate rounded
+/// surfaces, rows are compact 32px targets, and a destructive item gets its
+/// own danger colour plus a little breathing room. At most one context menu
+/// exists app-wide: opening another one dismisses the previous menu first, and
+/// the panel is clamped inside the window by [XtAnchoredOverlay].
+class XtContextMenu extends StatefulWidget {
   final Widget child;
   final List<XtMenuItem> items;
 
   const XtContextMenu({super.key, required this.child, required this.items});
 
   @override
-  Widget build(BuildContext context) {
-    final rowStyle = Theme.of(context).typography.normal.copyWith(fontSize: 13);
-    final entries = <MenuItem>[];
-    for (final item in items) {
-      if (item.isSeparator) {
-        entries.add(const MenuDivider());
-        continue;
-      }
-      entries.add(
-        MenuButton(
-          enabled: item.enabled && item.onSelected != null,
-          leading: item.icon == null
-              ? null
-              : Icon(
-                  item.icon,
-                  size: 15,
-                  color: item.destructive
-                      ? XtColors.dangerText(context)
-                      : XtColors.textSecondary(context),
-                ),
-          trailing: item.shortcut == null
-              ? null
-              : MenuShortcut(activator: item.shortcut!),
-          onPressed: item.onSelected == null
-              ? null
-              : (context) => item.onSelected!(),
-          child: Text(
-            AppLanguage.tr(context, item.label),
-            style: rowStyle.copyWith(
-              color: item.destructive
-                  ? XtColors.dangerText(context)
-                  : XtColors.textPrimary(context),
-            ),
-          ),
-        ),
-      );
+  State<XtContextMenu> createState() => _XtContextMenuState();
+}
+
+class _XtContextMenuState extends State<XtContextMenu> {
+  /// The one open menu, if any. Screens nest menus (a file row inside the
+  /// list's blank-space menu), so opening a menu must close whatever was open
+  /// before instead of stacking panels on top of each other.
+  static _XtContextMenuState? _open;
+
+  final OverlayPortalController _menu = OverlayPortalController();
+  Offset _position = Offset.zero;
+
+  bool get _hasEnabledItem => widget.items.any(
+    (item) => !item.isSeparator && item.enabled && item.onSelected != null,
+  );
+
+  @override
+  void dispose() {
+    if (_open == this) _open = null;
+    super.dispose();
+  }
+
+  void _dismiss() {
+    if (_open == this) _open = null;
+    if (_menu.isShowing) _menu.hide();
+  }
+
+  void _openAt(Offset position) {
+    if (!_hasEnabledItem) return;
+    final previous = _open;
+    if (previous != null && previous != this) previous._dismiss();
+    _open = this;
+    _position = position;
+    if (_menu.isShowing) {
+      setState(() {});
+    } else {
+      setState(_menu.show);
     }
-    final hasEnabled = items.any(
-      (item) => !item.isSeparator && item.enabled && item.onSelected != null,
-    );
-    if (!hasEnabled) return child;
-    return ContextMenu(
-      items: entries,
-      behavior: HitTestBehavior.translucent,
-      child: child,
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return OverlayPortal(
+      controller: _menu,
+      overlayChildBuilder: _overlay,
+      child: GestureDetector(
+        behavior: HitTestBehavior.translucent,
+        onSecondaryTapDown: (details) => _openAt(details.globalPosition),
+        child: widget.child,
+      ),
     );
   }
+
+  Widget _overlay(BuildContext context) {
+    return Stack(
+      children: [
+        Positioned.fill(
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: _dismiss,
+            onSecondaryTapDown: (_) => _dismiss(),
+            child: const ColoredBox(color: Colors.transparent),
+          ),
+        ),
+        XtAnchoredOverlay(
+          anchor: Rect.fromLTWH(_position.dx, _position.dy, 0, 0),
+          gap: 2,
+          child: _panel(context),
+        ),
+      ],
+    );
+  }
+
+  Widget _panel(BuildContext context) {
+    final rows = <Widget>[];
+    var previousDanger = false;
+    for (final item in widget.items) {
+      if (item.isSeparator) {
+        if (rows.isNotEmpty) rows.add(const _XtContextMenuDivider());
+        previousDanger = false;
+        continue;
+      }
+      // Keep destructive actions away from the regular group even when the
+      // caller forgot a separator.
+      if (item.destructive && !previousDanger && rows.isNotEmpty) {
+        rows.add(const SizedBox(height: 4));
+      }
+      rows.add(
+        _XtContextMenuRow(
+          item: item,
+          onSelected: item.onSelected == null
+              ? null
+              : () {
+                  _dismiss();
+                  item.onSelected!();
+                },
+        ),
+      );
+      previousDanger = item.destructive;
+    }
+    return Container(
+      key: const ValueKey('xt-context-menu-panel'),
+      constraints: const BoxConstraints(minWidth: 180),
+      padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
+      decoration: BoxDecoration(
+        color: XtColors.surface(context),
+        borderRadius: BorderRadius.circular(XtRadius.card),
+        border: Border.all(color: XtColors.hairline(context)),
+        boxShadow: [
+          BoxShadow(
+            color: XtColors.shadow(context),
+            blurRadius: 18,
+            offset: const Offset(0, 8),
+          ),
+        ],
+      ),
+      child: IntrinsicWidth(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: rows,
+        ),
+      ),
+    );
+  }
+}
+
+/// One compact row of the [XtContextMenu] panel.
+class _XtContextMenuRow extends StatefulWidget {
+  final XtMenuItem item;
+  final VoidCallback? onSelected;
+
+  const _XtContextMenuRow({required this.item, required this.onSelected});
+
+  @override
+  State<_XtContextMenuRow> createState() => _XtContextMenuRowState();
+}
+
+class _XtContextMenuRowState extends State<_XtContextMenuRow> {
+  bool _hovering = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final item = widget.item;
+    final enabled = item.enabled && widget.onSelected != null;
+    final fg = item.destructive
+        ? (enabled
+              ? XtColors.dangerText(context)
+              : XtColors.textDisabled(context))
+        : (enabled
+              ? XtColors.textPrimary(context)
+              : XtColors.textDisabled(context));
+    final iconColor = item.destructive
+        ? fg
+        : (enabled
+              ? XtColors.textSecondary(context)
+              : XtColors.textDisabled(context));
+    final background = _hovering && enabled
+        ? (item.destructive
+              ? XtColors.dangerTint(context)
+              : XtColors.hover(context))
+        : Colors.transparent;
+    return MouseRegion(
+      cursor: enabled ? SystemMouseCursors.click : SystemMouseCursors.basic,
+      onEnter: (_) => setState(() => _hovering = true),
+      onExit: (_) => setState(() => _hovering = false),
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: enabled ? widget.onSelected : null,
+        child: AnimatedContainer(
+          duration: XtMotion.micro,
+          curve: XtMotion.easeOut,
+          height: 32,
+          padding: const EdgeInsets.symmetric(horizontal: 8),
+          decoration: BoxDecoration(
+            color: background,
+            borderRadius: BorderRadius.circular(XtRadius.menu),
+          ),
+          child: Row(
+            children: [
+              SizedBox(
+                width: 22,
+                child: item.icon == null
+                    ? null
+                    : Icon(item.icon, size: 14, color: iconColor),
+              ),
+              Expanded(
+                child: Text(
+                  AppLanguage.tr(context, item.label),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.typography.normal.copyWith(
+                    fontSize: 13,
+                    color: fg,
+                  ),
+                ),
+              ),
+              if (item.shortcut != null) ...[
+                const SizedBox(width: 12),
+                Text(
+                  _xtShortcutLabel(item.shortcut!),
+                  style: theme.typography.normal.copyWith(
+                    fontSize: 11,
+                    color: XtColors.textTertiary(context),
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// A 1px hairline between logical groups inside the context menu panel.
+class _XtContextMenuDivider extends StatelessWidget {
+  const _XtContextMenuDivider();
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+      child: Container(height: 1, color: XtColors.hairline(context)),
+    );
+  }
+}
+
+/// A compact plain-text rendering of a menu shortcut ("Ctrl+Shift+C").
+///
+/// The shadcn keycap widget carries its own large intrinsic width and would
+/// dominate a compact context menu; the hint only needs to be readable.
+String _xtShortcutLabel(ShortcutActivator activator) {
+  final keys = <String>[];
+  if (activator is SingleActivator) {
+    if (activator.control) keys.add('Ctrl');
+    if (activator.alt) keys.add('Alt');
+    if (activator.shift) keys.add('Shift');
+    if (activator.meta) keys.add('Meta');
+    keys.add(_xtKeyLabel(activator.trigger));
+  } else if (activator is CharacterActivator) {
+    if (activator.control) keys.add('Ctrl');
+    if (activator.alt) keys.add('Alt');
+    if (activator.meta) keys.add('Meta');
+    keys.add(activator.character.toUpperCase());
+  } else if (activator is LogicalKeySet) {
+    for (final key in activator.triggers) {
+      keys.add(_xtKeyLabel(key));
+    }
+  }
+  return keys.join('+');
+}
+
+String _xtKeyLabel(LogicalKeyboardKey key) {
+  final label = key.keyLabel;
+  if (label.isEmpty) return '';
+  return label.length == 1 ? label.toUpperCase() : label;
 }

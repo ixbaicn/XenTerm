@@ -423,6 +423,10 @@ void main() {
     expect(find.text('Copy path'), findsOneWidget);
     expect(find.text('Open'), findsOneWidget);
     expect(find.text('Delete'), findsOneWidget);
+    // A row right-click must not also open the blank-space folder menu.
+    expect(find.text('New folder'), findsNothing);
+    expect(find.text('Upload'), findsNothing);
+    expect(find.byKey(const ValueKey('xt-context-menu-panel')), findsOneWidget);
   });
 
   testWidgets('a directory context menu is navigation-only', (tester) async {
@@ -475,6 +479,13 @@ void main() {
       expect(find.text('New folder'), findsOneWidget);
       expect(find.text('Upload'), findsOneWidget);
       expect(find.text('Refresh'), findsOneWidget);
+      // Blank-space right-click only offers the folder actions.
+      expect(find.text('Open'), findsNothing);
+      expect(find.text('Copy path'), findsNothing);
+      expect(
+        find.byKey(const ValueKey('xt-context-menu-panel')),
+        findsOneWidget,
+      );
     },
   );
 

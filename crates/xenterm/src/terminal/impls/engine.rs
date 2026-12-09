@@ -285,8 +285,11 @@ fn color(value: AnsiColor) -> TerminalColor {
     }
 }
 impl TerminalEngine {
+    /// Rows the visible viewport is scrolled back from the live bottom,
+    /// clamped to what can actually be shown (0 on the alternate screen, where
+    /// rio-vt keeps the offset itself but there is no scrollback to display).
     pub(crate) fn display_offset(&self) -> usize {
-        self.terminal.display_offset()
+        self.terminal.display_offset().min(self.scrollback_len())
     }
 
     pub(crate) fn set_display_offset(&mut self, offset: usize) {
@@ -295,6 +298,41 @@ impl TerminalEngine {
         let current = self.terminal.display_offset() as i32;
         self.terminal
             .scroll_display(Scroll::Delta(target - current));
+    }
+
+    /// Rows the user can scroll back from the live bottom: the native
+    /// scrollback length on the normal screen, 0 on the alternate screen.
+    ///
+    /// [`Self::history_len`] deliberately keeps the normal-screen count while
+    /// a TUI owns the alternate screen (history eviction accounting reads it);
+    /// scrolling however must follow the visible screen, so a full-screen
+    /// application never scrolls the hidden shell's history into view.
+    pub(crate) fn scrollback_len(&self) -> usize {
+        if self.alternate_screen() {
+            0
+        } else {
+            self.terminal.history_size()
+        }
+    }
+
+    /// Scrolls the viewport by `lines` rows: positive values go back into
+    /// history, negative ones return toward the live prompt.
+    ///
+    /// Clamped to `0..=scrollback_len()`, so a large wheel delta or a repeated
+    /// key press at either end is a cheap no-op. Returns whether the visible
+    /// screen actually moved (the caller can skip the repaint/version bump).
+    pub(crate) fn scroll_lines(&mut self, lines: i32) -> bool {
+        if lines == 0 || self.alternate_screen() {
+            return false;
+        }
+        let current = self.display_offset();
+        let target = (current as i64 + lines as i64).clamp(0, self.scrollback_len() as i64);
+        let target = target as usize;
+        if target == current {
+            return false;
+        }
+        self.set_display_offset(target);
+        true
     }
     pub(crate) fn lines_evicted(&self) -> u64 {
         if self.alternate_screen() {
@@ -484,6 +522,78 @@ mod tests {
         );
         assert_eq!(engine.cell(0, 0).unwrap().contents(), "l");
     }
+    /// Scrolling back must replace the visible rows with the saved history:
+    /// the painter gets its rows from `snapshot_rows_json`, so a stale live
+    /// viewport there is exactly the "wheel does nothing" bug.
+    #[test]
+    fn snapshot_follows_the_display_offset_into_history() {
+        let mut engine = TerminalEngine::new(3, 12, 8);
+        engine.process(b"live");
+        engine.seed_history(&[("old".into(), Vec::new(), false)]);
+        let rows = |engine: &TerminalEngine| -> serde_json::Value {
+            serde_json::from_str(&engine.snapshot_rows_json()).expect("valid JSON")
+        };
+
+        // Live bottom: the fixture stays out of view.
+        assert_eq!(engine.display_offset(), 0);
+        let live = rows(&engine);
+        assert_eq!(live[0]["text"].as_str().unwrap().trim_end(), "live");
+
+        // One row back: history is now row 0 and the live line moved down.
+        assert!(engine.scroll_lines(1));
+        assert_eq!(engine.display_offset(), 1);
+        let scrolled = rows(&engine);
+        assert_eq!(scrolled[0]["text"].as_str().unwrap().trim_end(), "old");
+        assert_eq!(scrolled[1]["text"].as_str().unwrap().trim_end(), "live");
+
+        // Back at the bottom the live viewport is restored.
+        assert!(engine.scroll_lines(-1));
+        assert_eq!(engine.display_offset(), 0);
+        let live = rows(&engine);
+        assert_eq!(live[0]["text"].as_str().unwrap().trim_end(), "live");
+    }
+
+    #[test]
+    fn scroll_lines_clamps_to_the_scrollback_and_reports_movement() {
+        let mut engine = TerminalEngine::new(2, 8, 8);
+        engine.process(b"a\r\nb\r\nc\r\n");
+        let history = engine.scrollback_len();
+        assert!(history > 0, "output must have entered scrollback");
+
+        // A wheel/key page larger than the history clamps to its end.
+        assert!(engine.scroll_lines(history as i32 + 5));
+        assert_eq!(engine.display_offset(), history);
+        assert!(
+            !engine.scroll_lines(5),
+            "scrolling past the oldest row is a no-op"
+        );
+
+        // Likewise at the bottom: the offset never goes negative.
+        assert!(engine.scroll_lines(-(history as i32 + 5)));
+        assert_eq!(engine.display_offset(), 0);
+        assert!(!engine.scroll_lines(-1));
+        assert!(!engine.scroll_lines(0));
+    }
+
+    #[test]
+    fn alternate_screen_owns_its_view_and_does_not_scroll() {
+        let mut engine = TerminalEngine::new(3, 20, 8);
+        engine.process(b"one\r\ntwo\r\nthree\r\nfour\r\n");
+        assert!(engine.scrollback_len() > 0);
+
+        engine.process(b"\x1b[?1049h");
+        assert!(engine.alternate_screen());
+        assert_eq!(engine.scrollback_len(), 0);
+        assert!(!engine.scroll_lines(3));
+        assert_eq!(engine.display_offset(), 0);
+
+        // Leaving the alternate screen restores the shell's scrollback.
+        engine.process(b"\x1b[?1049l");
+        assert!(!engine.alternate_screen());
+        assert!(engine.scrollback_len() > 0);
+        assert!(engine.scroll_lines(1));
+    }
+
     /// The bridge snapshot is JSON the Flutter painter parses; it has to stay
     /// byte-compatible with what serde_json produced for the same grid, while
     /// being written straight from the cells.
@@ -768,6 +878,13 @@ impl TerminalEngine {
     pub(crate) fn snapshot_rows_json(&self) -> String {
         let (rows, columns) = self.size();
         let grid = &self.terminal.grid;
+        // When the user scrolled back, viewport row 0 is not grid line 0 but
+        // `history_size - display_offset` lines above it: rio-vt addresses
+        // scrollback with negative `Line`s, which is exactly what the painter
+        // needs to show history instead of the live screen. `display_offset`
+        // is clamped to the scrollback (and is 0 on the alternate screen), so
+        // every line index below stays inside the grid.
+        let offset = self.display_offset() as i32;
         let mut out = String::with_capacity(
             (rows as usize)
                 .saturating_mul(columns as usize)
@@ -781,7 +898,7 @@ impl TerminalEngine {
             if row > 0 {
                 out.push(',');
             }
-            let line = Line(row as i32);
+            let line = Line(row as i32 - offset);
             let squares = &grid[line].inner;
 
             // The plain row text is what search, copy and the native tests read;

@@ -595,6 +595,8 @@ impl TerminalSession {
             application_cursor,
             alternate,
             mouse_tracking,
+            scroll_offset,
+            history_rows,
             rows_json,
         ) = {
             let engine = match self.engine.lock() {
@@ -612,6 +614,8 @@ impl TerminalSession {
                 engine.application_cursor(),
                 engine.alternate_screen(),
                 engine.mouse_protocol_mode() != MouseProtocolMode::None,
+                engine.display_offset(),
+                engine.scrollback_len(),
                 engine.snapshot_rows_json(),
             )
         };
@@ -647,7 +651,9 @@ impl TerminalSession {
              \"cursorHidden\":{cursor_hidden},\
              \"applicationCursor\":{application_cursor},\
              \"alternate\":{alternate},\
-             \"mouseTracking\":{mouse_tracking}"
+             \"mouseTracking\":{mouse_tracking},\
+             \"scrollOffset\":{scroll_offset},\
+             \"historyRows\":{history_rows}"
         ));
         out.push_str(",\"status\":");
         push_json_string(&mut out, &status);
@@ -714,6 +720,34 @@ impl TerminalSession {
         if !bytes.is_empty() {
             self.handle.send_raw(bytes);
         }
+    }
+
+    /// Scrolls the terminal viewport by `lines` rows.
+    ///
+    /// Positive values go back into the scrollback, negative ones return
+    /// toward the live prompt; the core clamps to the available history and
+    /// refuses to move on the alternate screen (a full-screen application owns
+    /// its own view). Returns whether the visible grid actually moved, so the
+    /// caller can skip a refresh when a wheel tick hits either end.
+    pub fn scroll_lines(&self, lines: i32) -> bool {
+        if lines == 0 {
+            return false;
+        }
+        let moved = {
+            let mut engine = match self.engine.lock() {
+                Ok(engine) => engine,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            engine.scroll_lines(lines)
+        };
+        if moved {
+            // Scrolling replaces the visible rows: the frontend polls the grid
+            // counter to know when to repaint, so advance it like PTY output
+            // and resize do.
+            self.grid_version.fetch_add(1, Ordering::SeqCst);
+            self.version.fetch_add(1, Ordering::SeqCst);
+        }
+        moved
     }
 
     /// Forward one pointer gesture to the remote application.

@@ -59,6 +59,11 @@ rewrite and are kept for reference only.
 - **Linux 启动找不到桥接库** / The Flutter bundle now loads `libxenterm_bridge.so` from the executable's directory instead of relying on the working directory.
 - **macOS 标题栏避让系统按钮** / The macOS titlebar now reserves the native close/minimize/zoom buttons instead of drawing the hamburger underneath them, drops the duplicate Windows-style window controls, and reclaims the inset in fullscreen.
 - **老旧 SSH 服务器 MAC 协商** / Servers that only advertise `hmac-sha1`/`hmac-sha1-etm@openssh.com` no longer fail with "No common MAC algorithm": both the shell and SFTP connections now offer those SHA-1 MACs as last-resort fallbacks after the SHA-2 set, matching OpenSSH's client defaults while keeping modern algorithms first.
+- **窄窗口弹层被裁切** / Dropdowns and menus now clamp inside the window: they flip above the anchor when there is no room below, stay within the horizontal bounds, and scroll internally when the window is short.
+- **终端无法回滚** / Mouse-wheel scrollback and Shift+PageUp/PageDown (Ctrl+Shift+Home/End) now move through the engine's scrollback with a subtle position indicator, while wheel events are still forwarded when a TUI requests mouse reporting.
+- **右键菜单堆砌** / Context menus are now one continuous panel with compact rows, inline separators and danger spacing; opening a menu closes the previous one and nested rows only show their own menu.
+- **开关尺寸偏离 MIUIX** / The settings switch now uses a 52×32 MIUIX-style track with a 28px thumb and disabled opacity.
+- **beta 更新检查误判** / The beta update check compares the whole version string: a remote artifact with a newer timestamp (the same commit rebuilt by CI) is offered, while only an identical build is reported as current.
 
 ## [0.7.3] - 2026-09-07
 

@@ -237,6 +237,8 @@ class NativeBridge {
   );
   late final _HandleJson _sessionMouse = _lib
       .lookupFunction<_HandleJsonC, _HandleJson>('xenterm_session_mouse');
+  late final _HandleJson _sessionScroll = _lib
+      .lookupFunction<_HandleJsonC, _HandleJson>('xenterm_session_scroll');
   late final _HandleJson _sessionPaste = _lib
       .lookupFunction<_HandleJsonC, _HandleJson>('xenterm_session_paste');
   late final _Close _close = _lib.lookupFunction<_CloseC, _Close>(
@@ -526,6 +528,19 @@ class NativeBridge {
     final pointer = payload.toNativeUtf8();
     try {
       return _sessionMouse(handle, pointer) == 1;
+    } finally {
+      malloc.free(pointer);
+    }
+  }
+
+  /// Scrolls the terminal viewport by [lines] rows: positive goes back into
+  /// the scrollback, negative returns toward the live prompt. The core clamps
+  /// to the available history and does nothing on the alternate screen, so
+  /// this returns false when the view did not move (or the handle is gone).
+  bool sessionScroll(int handle, int lines) {
+    final pointer = jsonEncode({'lines': lines}).toNativeUtf8();
+    try {
+      return _sessionScroll(handle, pointer) == 1;
     } finally {
       malloc.free(pointer);
     }

@@ -121,6 +121,12 @@ abstract interface class TerminalSession {
     required int row,
   });
 
+  /// Scrolls the viewport by [lines]: positive goes back into the scrollback,
+  /// negative returns toward the live prompt. The core clamps to the available
+  /// history and does nothing on the alternate screen, so this returns false
+  /// when the visible screen did not move.
+  bool scroll(int lines);
+
   bool resize(int cols, int rows);
 
   bool answerPrompt(
@@ -191,6 +197,9 @@ class _NativeTerminalSession implements TerminalSession {
     col: col,
     row: row,
   );
+
+  @override
+  bool scroll(int lines) => _bridge.sessionScroll(_handle, lines);
 
   @override
   bool resize(int cols, int rows) => _bridge.resizeSession(_handle, cols, rows);
@@ -812,13 +821,41 @@ class _TerminalViewState extends State<TerminalView>
   }
 
   void _onPointerSignal(PointerSignalEvent event) {
-    if (event is! PointerScrollEvent || !_mouseForwarding) return;
-    if (event.scrollDelta.dy == 0) return;
-    _forwardMouse(
-      event.scrollDelta.dy > 0 ? 'wheelDown' : 'wheelUp',
-      position: event.localPosition,
-    );
+    if (event is! PointerScrollEvent) return;
+    final delta = event.scrollDelta.dy;
+    if (delta == 0) return;
+    if (_mouseForwarding) {
+      _forwardMouse(
+        delta > 0 ? 'wheelDown' : 'wheelUp',
+        position: event.localPosition,
+      );
+      return;
+    }
+    // The remote application is not tracking the mouse, so the wheel belongs
+    // to the local scrollback instead of being swallowed: wheel down returns
+    // toward the live prompt, wheel up goes back into history.
+    _scroll(delta > 0 ? -_wheelScrollLines : _wheelScrollLines);
   }
+
+  /// Rows one wheel notch moves the viewport.
+  static const int _wheelScrollLines = 3;
+
+  /// Scrolls the viewport and pulls a fresh snapshot on the next frame when it
+  /// moved. A no-op at either end (the core clamps) stays cheap: no version
+  /// bump, no repaint.
+  void _scroll(int lines) {
+    if (_session?.scroll(lines) ?? false) _requestFastPoll();
+  }
+
+  /// Shift+PageUp/PageDown travel one screen minus one row, so the boundary
+  /// line stays visible; the viewport height is the grid the layout applied.
+  int get _pageScrollLines => _rows > 1 ? _rows - 1 : 10;
+
+  /// Scrolls to the oldest row; the core clamps, so the sentinel is safe.
+  void _scrollToTop() => _scroll(1 << 30);
+
+  /// Returns to the live prompt; the core clamps, so the sentinel is safe.
+  void _scrollToBottom() => _scroll(-(1 << 30));
 
   void _answerPrompt(
     int promptId, {
@@ -897,6 +934,29 @@ class _TerminalViewState extends State<TerminalView>
         HardwareKeyboard.instance.isShiftPressed &&
         event.logicalKey == LogicalKeyboardKey.keyV) {
       _pasteClipboard();
+      return true;
+    }
+    // Scrollback keys, deliberately gated on Shift so a plain PageUp/PageDown
+    // (or Home/End) still reaches the remote application.
+    final shift = HardwareKeyboard.instance.isShiftPressed;
+    if (shift && event.logicalKey == LogicalKeyboardKey.pageUp) {
+      _scroll(_pageScrollLines);
+      return true;
+    }
+    if (shift && event.logicalKey == LogicalKeyboardKey.pageDown) {
+      _scroll(-_pageScrollLines);
+      return true;
+    }
+    if (shift &&
+        HardwareKeyboard.instance.isControlPressed &&
+        event.logicalKey == LogicalKeyboardKey.home) {
+      _scrollToTop();
+      return true;
+    }
+    if (shift &&
+        HardwareKeyboard.instance.isControlPressed &&
+        event.logicalKey == LogicalKeyboardKey.end) {
+      _scrollToBottom();
       return true;
     }
     final bytes = _encodeKey(event, _screen?['applicationCursor'] == true);
@@ -1270,6 +1330,12 @@ class _TerminalCanvasState extends State<_TerminalCanvas> {
       valueListenable: widget.frame,
       builder: (context, screen, _) {
         final closed = screen?['closed'] != null;
+        final scrollOffset = (screen?['scrollOffset'] as num?)?.toInt() ?? 0;
+        final historyRows = (screen?['historyRows'] as num?)?.toInt() ?? 0;
+        final rowCount =
+            (screen?['rowCount'] as num?)?.toInt() ??
+            (screen?['rows'] as List?)?.length ??
+            0;
         return Stack(
           children: [
             Positioned.fill(
@@ -1299,6 +1365,22 @@ class _TerminalCanvasState extends State<_TerminalCanvas> {
                 ),
               ),
             ),
+            // Only present while scrolled back: at the live bottom the pane
+            // looks exactly as before, and the bar never blocks the grid's
+            // pointer reports (IgnorePointer) or covers text (a few px wide).
+            if (scrollOffset > 0 && historyRows > 0)
+              Positioned(
+                top: widget.inset + 8,
+                bottom: widget.inset + 8,
+                right: 3,
+                child: IgnorePointer(
+                  child: _TerminalScrollIndicator(
+                    offset: scrollOffset,
+                    historyRows: historyRows,
+                    visibleRows: rowCount,
+                  ),
+                ),
+              ),
             if (widget.starting)
               Center(
                 child: Text(
@@ -1352,6 +1434,79 @@ class _TerminalCanvasState extends State<_TerminalCanvas> {
                 ),
               ),
           ],
+        );
+      },
+    );
+  }
+}
+
+/// A low-key position bar for the scrollback, on the right edge of the grid.
+///
+/// Only mounted while the user is scrolled back into history (see
+/// `_TerminalCanvasState.build`), so the live prompt view is unchanged. The
+/// thumbnail is sized by the visible/total row ratio and travels from the
+/// bottom (live prompt) to the top (oldest row). It is a couple of pixels wide
+/// and ignores pointers, so it neither covers text nor steals wheel/mouse
+/// reports from the terminal listener underneath.
+class _TerminalScrollIndicator extends StatelessWidget {
+  const _TerminalScrollIndicator({
+    required this.offset,
+    required this.historyRows,
+    required this.visibleRows,
+  });
+
+  /// Rows scrolled back from the live bottom (0 = live, historyRows = top).
+  final int offset;
+
+  /// Rows available above the live screen.
+  final int historyRows;
+
+  /// Rows in the visible grid; 0 before the first layout/snapshot.
+  final int visibleRows;
+
+  static const double _minThumbHeight = 18;
+  static const Color _trackColor = Color(0x1FFFFFFF);
+  static const Color _thumbColor = Color(0x66FFFFFF);
+
+  @override
+  Widget build(BuildContext context) {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final track = constraints.maxHeight;
+        if (track <= 0 || historyRows <= 0) return const SizedBox.shrink();
+        // A grid taller than the scrollback (or a snapshot without rowCount)
+        // still gets a sane, non-degenerate thumb.
+        final total = historyRows + visibleRows;
+        final fraction = total <= 0
+            ? 1.0
+            : (visibleRows / total).clamp(0.08, 1.0);
+        final minThumb = _minThumbHeight.clamp(0.0, track);
+        final thumb = (track * fraction).clamp(minThumb, track);
+        final progress = (offset / historyRows).clamp(0.0, 1.0);
+        final thumbTop = (track - thumb) * (1 - progress);
+        return SizedBox(
+          key: const ValueKey('terminal-scroll-indicator'),
+          width: 3,
+          height: track,
+          child: Stack(
+            clipBehavior: Clip.none,
+            children: [
+              Positioned(
+                left: 1,
+                top: 0,
+                bottom: 0,
+                width: 1,
+                child: const ColoredBox(color: _trackColor),
+              ),
+              Positioned(
+                left: 0,
+                top: thumbTop,
+                width: 3,
+                height: thumb,
+                child: const ColoredBox(color: _thumbColor),
+              ),
+            ],
+          ),
         );
       },
     );
@@ -1713,8 +1868,13 @@ class TerminalPainter extends CustomPainter {
         x += width;
       }
     }
+    // The snapshot cursor is the live prompt position. It is meaningless over
+    // scrollback, so hide it while the user is scrolled back; the input still
+    // reaches the PTY, the view just does not claim the cursor is visible
+    // there.
+    final scrolled = ((screen?['scrollOffset'] as num?)?.toInt() ?? 0) > 0;
     final cursor = screen?['cursor'] as List?;
-    if (cursor != null && screen?['cursorHidden'] != true) {
+    if (!scrolled && cursor != null && screen?['cursorHidden'] != true) {
       final row = (cursor[0] as num).toInt();
       final col = (cursor[1] as num).toInt();
       final x = col * cellWidth;

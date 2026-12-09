@@ -75,6 +75,9 @@ class _FakeTerminalSession implements TerminalSession {
   }) => true;
 
   @override
+  bool scroll(int lines) => true;
+
+  @override
   bool resize(int cols, int rows) {
     resizes++;
     return true;
