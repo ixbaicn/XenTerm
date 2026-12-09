@@ -675,7 +675,7 @@ void main() {
     );
   });
 
-  testWidgets('the switch keeps the MIUIX proportions and still toggles', (
+  testWidgets('the switch keeps the MIUIX default size and still toggles', (
     tester,
   ) async {
     var value = false;
@@ -693,19 +693,18 @@ void main() {
     );
     final switchFinder = find.byType(XtSwitch);
     final thumbFinder = find.byKey(const ValueKey('xt-switch-thumb'));
-    expect(tester.getSize(switchFinder), const Size(52, 32));
-    // The track border is painted in its own layer: with the 2px inset the
-    // thumb keeps its full 28x28 diameter instead of being squeezed by it.
-    expect(tester.getSize(thumbFinder), const Size(28, 28));
+    // MIUIX default geometry: 49x28 track, 4px inset, 20px thumb.
+    expect(tester.getSize(switchFinder), const Size(49, 28));
+    expect(tester.getSize(thumbFinder), const Size(20, 20));
     final switchOrigin = tester.getTopLeft(switchFinder);
-    expect(tester.getTopLeft(thumbFinder).dx - switchOrigin.dx, 2);
+    expect(tester.getTopLeft(thumbFinder).dx - switchOrigin.dx, 4);
     expect(value, isFalse);
     await tester.tap(switchFinder);
     await tester.pumpAndSettle();
     expect(value, isTrue);
-    expect(tester.getSize(thumbFinder), const Size(28, 28));
-    final thumbRight = tester.getTopLeft(thumbFinder).dx + 28;
-    expect(switchOrigin.dx + 52 - 2, thumbRight);
+    expect(tester.getSize(thumbFinder), const Size(20, 20));
+    final thumbRight = tester.getTopLeft(thumbFinder).dx + 20;
+    expect(switchOrigin.dx + 49 - 4, thumbRight);
   });
 
   testWidgets('a disabled switch is dimmed but keeps the same size', (
@@ -713,14 +712,14 @@ void main() {
   ) async {
     await tester.pumpWidget(_app(const Center(child: XtSwitch(value: true))));
     final switchFinder = find.byType(XtSwitch);
-    expect(tester.getSize(switchFinder), const Size(52, 32));
+    expect(tester.getSize(switchFinder), const Size(49, 28));
     final opacity = tester.widget<Opacity>(
       find.descendant(of: switchFinder, matching: find.byType(Opacity)).first,
     );
     expect(opacity.opacity, lessThan(1));
     expect(
       tester.getSize(find.byKey(const ValueKey('xt-switch-thumb'))),
-      const Size(28, 28),
+      const Size(20, 20),
     );
   });
 }
