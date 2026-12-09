@@ -363,30 +363,26 @@ class _XtIconButtonState extends State<XtIconButton> {
   }
 }
 
-/// The single switch, proportioned after MIUIX: a 52×32 track with a 2px
-/// inset and a 28px thumb.
+/// The single switch, matching MIUIX's default geometry: a 49×28 track, a
+/// 4px inset and a 20px thumb (thumb travel 49 − 4 − 20 − 4 = 21px).
 ///
-/// The thumb carries a hairline and a soft shadow so it reads as a physical
-/// puck on the track; a disabled switch drops to half opacity instead of
-/// swapping to a muddy colour.
-///
-/// The track border is painted by a [Positioned.fill] layer instead of by the
-/// padded box: a `BoxDecoration.border` on the switch body would eat into the
-/// child's constraints (a 52×32 body with a 1px border and 2px padding leaves
-/// 46×26 and would squeeze the 28px thumb to 26px tall). Painting the hairline
-/// in its own layer keeps the padding and the thumb at exactly 28×28.
-class XtSwitch extends StatelessWidget {
+/// MIUIX draws no border or shadow here, so neither does this one: the track
+/// is a plain capsule and the thumb a plain circle. Hovering or pressing
+/// scales the thumb to 1.127 (MIUIX's `ThumbScaleSpring` value), and a
+/// disabled switch drops to half opacity instead of swapping to a muddy
+/// colour.
+class XtSwitch extends StatefulWidget {
   /// Track width.
-  static const double width = 52;
+  static const double width = 49;
 
   /// Track height.
-  static const double height = 32;
+  static const double height = 28;
 
   /// Thumb diameter.
-  static const double thumbSize = 28;
+  static const double thumbSize = 20;
 
   /// Inset between the track edge and the thumb.
-  static const double trackPadding = 2;
+  static const double trackPadding = 4;
 
   final bool value;
   final ValueChanged<bool>? onChanged;
@@ -394,64 +390,81 @@ class XtSwitch extends StatelessWidget {
   const XtSwitch({super.key, required this.value, this.onChanged});
 
   @override
+  State<XtSwitch> createState() => _XtSwitchState();
+}
+
+class _XtSwitchState extends State<XtSwitch> {
+  bool _hovering = false;
+  bool _pressing = false;
+
+  bool get _enabled => widget.onChanged != null;
+
+  void _setHovering(bool value) {
+    if (_hovering != value) setState(() => _hovering = value);
+  }
+
+  void _setPressing(bool value) {
+    if (_pressing != value) setState(() => _pressing = value);
+  }
+
+  @override
   Widget build(BuildContext context) {
-    final enabled = onChanged != null;
-    final track = value
+    final enabled = _enabled;
+    final track = widget.value
         ? (enabled ? XtColors.accent(context) : XtColors.textDisabled(context))
         : XtColors.selected(context);
     final thumb = XtColors.onAccent(context);
+    // MIUIX scales the thumb up while the switch is hovered or pressed; the
+    // track itself keeps its size, so the control never shifts the row.
+    final thumbScale = enabled && (_hovering || _pressing) ? 1.127 : 1.0;
     return Opacity(
       opacity: enabled ? 1 : 0.5,
       child: MouseRegion(
         cursor: enabled ? SystemMouseCursors.click : SystemMouseCursors.basic,
+        onEnter: (_) => _setHovering(true),
+        onExit: (_) => _setHovering(false),
         child: GestureDetector(
           behavior: HitTestBehavior.opaque,
-          onTap: enabled ? () => onChanged!(!value) : null,
+          onTapDown: enabled ? (_) => _setPressing(true) : null,
+          onTapUp: enabled ? (_) => _setPressing(false) : null,
+          onTapCancel: enabled ? () => _setPressing(false) : null,
+          onTap: enabled ? () => widget.onChanged!(!widget.value) : null,
           child: SizedBox(
-            width: width,
-            height: height,
+            width: XtSwitch.width,
+            height: XtSwitch.height,
             child: Stack(
               children: [
-                // The track (fill + hairline border) is painted underneath the
-                // thumb layer, so the border never consumes the thumb's space.
                 Positioned.fill(
                   child: AnimatedContainer(
                     duration: XtMotion.micro,
                     curve: XtMotion.easeOut,
                     decoration: BoxDecoration(
                       color: track,
-                      borderRadius: BorderRadius.circular(height / 2),
-                      border: Border.all(color: XtColors.hairline(context)),
+                      borderRadius: BorderRadius.circular(XtSwitch.height / 2),
                     ),
                   ),
                 ),
                 Positioned.fill(
                   child: Padding(
-                    padding: const EdgeInsets.all(trackPadding),
+                    padding: const EdgeInsets.all(XtSwitch.trackPadding),
                     child: AnimatedAlign(
                       duration: XtMotion.micro,
                       curve: XtMotion.easeOut,
-                      alignment: value
+                      alignment: widget.value
                           ? Alignment.centerRight
                           : Alignment.centerLeft,
-                      child: Container(
-                        key: const ValueKey('xt-switch-thumb'),
-                        width: thumbSize,
-                        height: thumbSize,
-                        decoration: BoxDecoration(
-                          color: thumb,
-                          shape: BoxShape.circle,
-                          border: Border.all(
-                            color: XtColors.hairline(context),
-                            width: 0.5,
+                      child: AnimatedScale(
+                        duration: XtMotion.micro,
+                        curve: XtMotion.easeOut,
+                        scale: thumbScale,
+                        child: Container(
+                          key: const ValueKey('xt-switch-thumb'),
+                          width: XtSwitch.thumbSize,
+                          height: XtSwitch.thumbSize,
+                          decoration: BoxDecoration(
+                            color: thumb,
+                            shape: BoxShape.circle,
                           ),
-                          boxShadow: [
-                            BoxShadow(
-                              color: XtColors.shadow(context),
-                              blurRadius: 2,
-                              offset: const Offset(0, 1),
-                            ),
-                          ],
                         ),
                       ),
                     ),

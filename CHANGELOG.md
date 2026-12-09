@@ -62,7 +62,7 @@ rewrite and are kept for reference only.
 - **窄窗口弹层被裁切** / Dropdowns and menus now clamp inside the window: they flip above the anchor when there is no room below, stay within the horizontal bounds, and scroll internally when the window is short.
 - **终端无法回滚** / Mouse-wheel scrollback and Shift+PageUp/PageDown (Ctrl+Shift+Home/End) now move through the engine's scrollback with a subtle position indicator, while wheel events are still forwarded when a TUI requests mouse reporting.
 - **右键菜单堆砌** / Context menus are now one continuous panel with compact rows, inline separators and danger spacing; opening a menu closes the previous one and nested rows only show their own menu.
-- **开关尺寸偏离 MIUIX** / The settings switch now uses a 52×32 MIUIX-style track with a 28px thumb and disabled opacity.
+- **开关尺寸偏离 MIUIX** / The settings switch now uses MIUIX's default geometry — a 49×28 track, 20px thumb, 4px inset and hover/press thumb scaling — with a disabled opacity instead of a muddy colour.
 - **beta 更新检查误判** / The beta update check compares the whole version string: a remote artifact with a newer timestamp (the same commit rebuilt by CI) is offered, while only an identical build is reported as current.
 
 ## [0.7.3] - 2026-09-07
