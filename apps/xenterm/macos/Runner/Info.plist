@@ -28,5 +28,9 @@
 	<string>MainMenu</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
+	<!-- Impeller is the macOS default since Flutter 3.47; keep it explicit so
+	     the A/B run in docs/rendering.md is a one-line flip. -->
+	<key>FLTEnableImpeller</key>
+	<true/>
 </dict>
 </plist>

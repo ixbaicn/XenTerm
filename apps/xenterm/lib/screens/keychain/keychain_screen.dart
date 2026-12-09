@@ -12,6 +12,7 @@ import '../../bridge/native_bridge.dart';
 import '../../l10n/app_language.dart';
 import '../../theme/app_field.dart';
 import '../../theme/app_theme.dart';
+import '../../widgets/debounced_query.dart';
 import '../../widgets/primitives.dart';
 import '../../widgets/toolbar.dart';
 
@@ -43,7 +44,8 @@ class _KeychainScreenState extends State<KeychainScreen> {
   bool _loading = true;
   String? _error;
   bool _searching = false;
-  String _query = '';
+  /// Debounced filter query; only the results area listens to it.
+  final DebouncedQuery _query = DebouncedQuery();
   final TextEditingController _search = TextEditingController();
   final TextEditingController _pathDraft = TextEditingController();
   String? _editingPath;
@@ -59,6 +61,7 @@ class _KeychainScreenState extends State<KeychainScreen> {
 
   @override
   void dispose() {
+    _query.dispose();
     _search.dispose();
     _pathDraft.dispose();
     super.dispose();
@@ -161,8 +164,8 @@ class _KeychainScreenState extends State<KeychainScreen> {
     }
   }
 
-  List<KeyInfo> get _filtered {
-    final query = _query.trim().toLowerCase();
+  List<KeyInfo> _filteredFor(String raw) {
+    final query = raw.trim().toLowerCase();
     if (query.isEmpty) return _keys;
     return _keys
         .where(
@@ -197,7 +200,7 @@ class _KeychainScreenState extends State<KeychainScreen> {
                           _searching = !_searching;
                           if (!_searching) {
                             _search.clear();
-                            _query = '';
+                            _query.clear();
                           }
                         }),
                       ),
@@ -219,7 +222,7 @@ class _KeychainScreenState extends State<KeychainScreen> {
                   key: const ValueKey('keychain-search'),
                   controller: _search,
                   autofocus: true,
-                  onChanged: (value) => setState(() => _query = value),
+                  onChanged: _query.update,
                   placeholder: AppLanguage.tr(context, 'Search keys'),
                 ),
               ),
@@ -237,14 +240,12 @@ class _KeychainScreenState extends State<KeychainScreen> {
                 ],
                 child: GestureDetector(
                   behavior: HitTestBehavior.opaque,
-                  child: SingleChildScrollView(
-                    padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-                    child: Center(
-                      child: ConstrainedBox(
-                        constraints: const BoxConstraints(maxWidth: 760),
-                        child: _body(theme, narrow: narrow),
-                      ),
-                    ),
+                  // Only the results rebuild while typing; the header, the
+                  // search field and the toolbar stay untouched.
+                  child: ValueListenableBuilder<String>(
+                    valueListenable: _query,
+                    builder: (context, query, _) =>
+                        _body(theme, narrow: narrow, query: query),
                   ),
                 ),
               ),
@@ -255,7 +256,7 @@ class _KeychainScreenState extends State<KeychainScreen> {
     );
   }
 
-  Widget _body(ThemeData theme, {bool narrow = false}) {
+  Widget _body(ThemeData theme, {required String query, bool narrow = false}) {
     if (_loading) {
       return Padding(
         padding: const EdgeInsets.all(32),
@@ -287,7 +288,7 @@ class _KeychainScreenState extends State<KeychainScreen> {
         ),
       );
     }
-    final keys = _filtered;
+    final keys = _filteredFor(query);
     if (keys.isEmpty) {
       return XtEmptyState(
         icon: LucideIcons.keyRound,
@@ -323,43 +324,61 @@ class _KeychainScreenState extends State<KeychainScreen> {
               ),
             ),
           ),
-        for (final key in keys)
-          Padding(
-            padding: const EdgeInsets.only(bottom: 8),
-            child: _editingPath == key.fullPath && key.fullPath.isNotEmpty
-                ? _KeyEditor(
-                    key: ValueKey('key-editor-${key.sessionId}'),
-                    controller: _pathDraft,
-                    saving: _saving,
-                    onSave: _saveEdit,
-                    onCancel: () => setState(() => _editingPath = null),
-                  )
-                : _deletingPath == key.fullPath
-                ? _KeyDeleteBar(
-                    key: ValueKey('key-delete-bar-${key.sessionId}'),
-                    label: _keyTitle(context, key),
-                    busy: _saving,
-                    onDelete: () => _confirmDelete(key.fullPath),
-                    onCancel: () => setState(() => _deletingPath = null),
-                  )
-                : RepaintBoundary(
-                    child: KeyCard(
-                      keyInfo: key,
-                      compact: narrow,
-                      onRefresh: () => _reload(silent: true),
-                      onEdit: key.fullPath.isEmpty
-                          ? null
-                          : () => _startEdit(key),
-                      onDelete: key.fullPath.isEmpty
-                          ? null
-                          : () => setState(() {
-                              _deletingPath = key.fullPath;
-                              _editingPath = null;
-                              _notice = null;
-                            }),
-                    ),
+        Expanded(
+          // Only the visible rows are built: the old eager column instantiated
+          // every key card on the first frame.
+          child: ListView.builder(
+            padding: EdgeInsets.zero,
+            itemCount: keys.length,
+            itemBuilder: (context, index) {
+              final key = keys[index];
+              return Center(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 760),
+                  child: Padding(
+                    padding: const EdgeInsets.only(bottom: 8),
+                    child: _editingPath == key.fullPath &&
+                            key.fullPath.isNotEmpty
+                        ? _KeyEditor(
+                            key: ValueKey('key-editor-${key.sessionId}'),
+                            controller: _pathDraft,
+                            saving: _saving,
+                            onSave: _saveEdit,
+                            onCancel: () =>
+                                setState(() => _editingPath = null),
+                          )
+                        : _deletingPath == key.fullPath
+                        ? _KeyDeleteBar(
+                            key: ValueKey('key-delete-bar-${key.sessionId}'),
+                            label: _keyTitle(context, key),
+                            busy: _saving,
+                            onDelete: () => _confirmDelete(key.fullPath),
+                            onCancel: () =>
+                                setState(() => _deletingPath = null),
+                          )
+                        : RepaintBoundary(
+                            child: KeyCard(
+                              keyInfo: key,
+                              compact: narrow,
+                              onRefresh: () => _reload(silent: true),
+                              onEdit: key.fullPath.isEmpty
+                                  ? null
+                                  : () => _startEdit(key),
+                              onDelete: key.fullPath.isEmpty
+                                  ? null
+                                  : () => setState(() {
+                                      _deletingPath = key.fullPath;
+                                      _editingPath = null;
+                                      _notice = null;
+                                    }),
+                            ),
+                          ),
                   ),
+                ),
+              );
+            },
           ),
+        ),
       ],
     );
   }

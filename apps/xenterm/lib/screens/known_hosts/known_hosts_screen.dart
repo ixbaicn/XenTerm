@@ -10,6 +10,7 @@ import '../../bridge/native_bridge.dart';
 import '../../l10n/app_language.dart';
 import '../../theme/app_field.dart';
 import '../../theme/app_theme.dart';
+import '../../widgets/debounced_query.dart';
 import '../../widgets/primitives.dart';
 import '../../widgets/toolbar.dart';
 
@@ -31,7 +32,8 @@ class _KnownHostsScreenState extends State<KnownHostsScreen> {
   bool _loading = true;
   String? _error;
   bool _searching = false;
-  String _query = '';
+  /// Debounced filter query; only the results area listens to it.
+  final DebouncedQuery _query = DebouncedQuery();
   final TextEditingController _search = TextEditingController();
 
   @override
@@ -42,6 +44,7 @@ class _KnownHostsScreenState extends State<KnownHostsScreen> {
 
   @override
   void dispose() {
+    _query.dispose();
     _search.dispose();
     super.dispose();
   }
@@ -87,8 +90,8 @@ class _KnownHostsScreenState extends State<KnownHostsScreen> {
     }
   }
 
-  List<KnownHost> get _filtered {
-    final query = _query.trim().toLowerCase();
+  List<KnownHost> _filteredFor(String raw) {
+    final query = raw.trim().toLowerCase();
     if (query.isEmpty) return _hosts;
     return _hosts
         .where(
@@ -123,7 +126,7 @@ class _KnownHostsScreenState extends State<KnownHostsScreen> {
                           _searching = !_searching;
                           if (!_searching) {
                             _search.clear();
-                            _query = '';
+                            _query.clear();
                           }
                         }),
                       ),
@@ -145,7 +148,7 @@ class _KnownHostsScreenState extends State<KnownHostsScreen> {
                   key: const ValueKey('known-host-search'),
                   controller: _search,
                   autofocus: true,
-                  onChanged: (value) => setState(() => _query = value),
+                  onChanged: _query.update,
                   placeholder: AppLanguage.tr(context, 'Search known hosts'),
                 ),
               ),
@@ -163,14 +166,11 @@ class _KnownHostsScreenState extends State<KnownHostsScreen> {
                 ],
                 child: GestureDetector(
                   behavior: HitTestBehavior.opaque,
-                  child: SingleChildScrollView(
-                    padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-                    child: Center(
-                      child: ConstrainedBox(
-                        constraints: const BoxConstraints(maxWidth: 760),
-                        child: _body(theme, narrow: narrow),
-                      ),
-                    ),
+                  // Only the results rebuild while typing; the header stays.
+                  child: ValueListenableBuilder<String>(
+                    valueListenable: _query,
+                    builder: (context, query, _) =>
+                        _body(theme, narrow: narrow, query: query),
                   ),
                 ),
               ),
@@ -181,7 +181,7 @@ class _KnownHostsScreenState extends State<KnownHostsScreen> {
     );
   }
 
-  Widget _body(ThemeData theme, {bool narrow = false}) {
+  Widget _body(ThemeData theme, {required String query, bool narrow = false}) {
     if (_loading) {
       return Padding(
         padding: const EdgeInsets.all(32),
@@ -213,7 +213,7 @@ class _KnownHostsScreenState extends State<KnownHostsScreen> {
         ),
       );
     }
-    final hosts = _filtered;
+    final hosts = _filteredFor(query);
     if (hosts.isEmpty) {
       return XtEmptyState(
         icon: LucideIcons.fingerprint,
@@ -229,21 +229,30 @@ class _KnownHostsScreenState extends State<KnownHostsScreen> {
         ),
       );
     }
-    return Column(
-      children: [
-        for (final host in hosts)
-          Padding(
-            padding: const EdgeInsets.only(bottom: 8),
-            child: RepaintBoundary(
-              child: KnownHostCard(
-                host: host,
-                compact: narrow,
-                onRefresh: () => _reload(silent: true),
-                onRemove: () => _remove(host),
+    // Lazily built: a store with hundreds of pinned keys no longer
+    // instantiates every card on the first frame.
+    return ListView.builder(
+      padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+      itemCount: hosts.length,
+      itemBuilder: (context, index) {
+        final host = hosts[index];
+        return Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 760),
+            child: Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: RepaintBoundary(
+                child: KnownHostCard(
+                  host: host,
+                  compact: narrow,
+                  onRefresh: () => _reload(silent: true),
+                  onRemove: () => _remove(host),
+                ),
               ),
             ),
           ),
-      ],
+        );
+      },
     );
   }
 }

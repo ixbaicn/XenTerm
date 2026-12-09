@@ -24,6 +24,12 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
 
   project.set_dart_entrypoint_arguments(std::move(command_line_arguments));
 
+  // Impeller became the Windows default in Flutter 3.47, but an engine default
+  // is not a product decision. Pin it so a future default flip cannot silently
+  // change how XenTerm paints; docs/rendering.md documents the A/B run with
+  // ImpellerSwitch::Disabled.
+  project.set_impeller_switch(flutter::ImpellerSwitch::Enabled);
+
   FlutterWindow window(project);
   Win32Window::Point origin(10, 10);
   Win32Window::Size size(1280, 720);

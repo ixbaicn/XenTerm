@@ -4,8 +4,10 @@
 // here; migrating to the native API is a separate window-chrome change.
 // ignore_for_file: deprecated_member_use
 
+import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show kProfileMode, kReleaseMode;
 import 'package:flutter/services.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart';
 import 'package:flutter/scheduler.dart';
@@ -37,25 +39,49 @@ void _installFrameStats() {
 
   void flush() {
     if (pending.isEmpty) return;
-    final builds = [
-      for (final frame in pending) frame.buildDuration.inMicroseconds / 1000.0,
-    ]..sort();
-    final rasters = [
-      for (final frame in pending) frame.rasterDuration.inMicroseconds / 1000.0,
-    ]..sort();
-    final totals = <double>[
-      for (var i = 0; i < pending.length; i++) builds[i] + rasters[i],
-    ];
+    // Percentiles are per-metric; the dropped-frame count must be per FRAME.
+    // Sorting build and raster independently and adding index-to-index pairs
+    // mixes frames from different moments and reports a frame budget no frame
+    // actually had, so sum first and sort the sums.
+    final builds = <double>[];
+    final rasters = <double>[];
+    final totals = <double>[];
+    for (final frame in pending) {
+      final build = frame.buildDuration.inMicroseconds / 1000.0;
+      final raster = frame.rasterDuration.inMicroseconds / 1000.0;
+      builds.add(build);
+      rasters.add(raster);
+      totals.add(build + raster);
+    }
+    builds.sort();
+    rasters.sort();
+    totals.sort();
     final dropped = totals.where((total) => total > 16.7).length;
     final slow = totals.where((total) => total > 32).length;
+    final views = WidgetsBinding.instance.platformDispatcher.views;
+    final view = views.isEmpty ? null : views.first;
+    final dpr = view?.devicePixelRatio;
+    final refresh = view?.display.refreshRate;
+    final mode = kReleaseMode
+        ? 'release'
+        : kProfileMode
+        ? 'profile'
+        : 'debug';
     // ignore: avoid_print
     print(
       'FRAMESTATS t=${DateTime.now().difference(started).inMilliseconds} '
       'n=${pending.length} build_p50=${pct(builds, 0.5)} '
-      'build_p90=${pct(builds, 0.9)} build_max=${builds.last.toStringAsFixed(1)} '
+      'build_p90=${pct(builds, 0.9)} build_p95=${pct(builds, 0.95)} '
+      'build_max=${builds.last.toStringAsFixed(1)} '
       'raster_p50=${pct(rasters, 0.5)} raster_p90=${pct(rasters, 0.9)} '
+      'raster_p95=${pct(rasters, 0.95)} '
       'raster_max=${rasters.last.toStringAsFixed(1)} '
-      'over16=$dropped over32=$slow',
+      // Totals are the per-frame build+raster sums; over16/over32 are the
+      // honest dropped-frame counters.
+      'total_p50=${pct(totals, 0.5)} total_p95=${pct(totals, 0.95)} '
+      'over16=$dropped over32=$slow '
+      'mode=$mode dpr=${dpr?.toStringAsFixed(2) ?? '?'} '
+      'refresh=${refresh?.toStringAsFixed(0) ?? '?'}',
     );
     pending.clear();
   }
@@ -101,10 +127,20 @@ Future<void> main() async {
     minimumSize: const Size(940, 600),
     backgroundColor: windowBackground,
   );
-  await windowManager.waitUntilReadyToShow(options, () async {
-    await windowManager.show();
-    await windowManager.focus();
-  });
+  await windowManager
+      .waitUntilReadyToShow(options, () async {
+        await windowManager.show();
+        await windowManager.focus();
+      })
+      // A platform channel that never answers (a wedged native host, a
+      // compositor stall) must not leave the app with no window forever: show
+      // the first frame anyway and let the window manager catch up.
+      .timeout(
+        const Duration(seconds: 3),
+        onTimeout: () {
+          unawaited(windowManager.show());
+        },
+      );
 
   // Some platforms (macOS with a hidden titlebar) force the window translucent
   // when the titlebar style is applied; restore opacity after that.
@@ -125,16 +161,18 @@ Future<void> configureWindowSurface(Color color) async {
   }
   if (!Platform.isMacOS) return;
   try {
-    await const MethodChannel('xenterm/window').invokeMethod<void>(
-      'setOpaque',
-      <String, int>{
-        'r': (color.r * 255.0).round(),
-        'g': (color.g * 255.0).round(),
-        'b': (color.b * 255.0).round(),
-      },
-    );
+    // Bounded wait: a native host that never answers must not hold the first
+    // frame; the fallback below keeps the platform-default surface.
+    await const MethodChannel('xenterm/window')
+        .invokeMethod<void>('setOpaque', <String, int>{
+          'r': (color.r * 255.0).round(),
+          'g': (color.g * 255.0).round(),
+          'b': (color.b * 255.0).round(),
+        })
+        .timeout(const Duration(milliseconds: 300));
   } catch (_) {
-    // Older builds without the channel keep the platform default.
+    // Older builds without the channel (or a slow/unresponsive one) keep the
+    // platform default surface; the app still starts.
   }
 }
 

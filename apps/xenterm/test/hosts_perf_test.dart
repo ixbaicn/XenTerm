@@ -1,3 +1,4 @@
+import 'package:flutter/gestures.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart';
 import 'package:xenterm_app/data/hosts.dart';
@@ -45,7 +46,7 @@ void main() {
     final before = tester.getRect(find.byType(GridView));
 
     // The hover pencil opens the details panel beside the grid.
-    await tester.tap(find.byKey(const ValueKey('edit-h1')));
+    await _hoverTap(tester, find.byKey(const ValueKey('edit-h1')));
     await tester.pumpAndSettle();
     final panel = tester.getRect(find.byType(HostDetailsPanel));
     expect(panel.width, 340);
@@ -149,4 +150,24 @@ void main() {
       reason: 'the results grid should be an isolated layer',
     );
   });
+}
+
+/// Hover-only actions (edit pencils, group buttons) are wrapped in
+/// `IgnorePointer` while transparent so a click meant for the row underneath
+/// cannot hit them. A test that wants to use one must hover first, exactly like
+/// a real pointer.
+Future<void> _hoverTap(WidgetTester tester, Finder finder) async {
+  final gesture = await tester.createGesture(kind: PointerDeviceKind.mouse);
+  await gesture.addPointer(location: Offset.zero);
+  try {
+    await gesture.moveTo(tester.getCenter(finder));
+    await tester.pumpAndSettle();
+    await tester.tap(finder);
+    await tester.pumpAndSettle();
+  } finally {
+    // Detach immediately: a second hover in the same test must add a fresh
+    // pointer, and the mouse tracker asserts that the last event for the
+    // device was a removal.
+    await gesture.removePointer();
+  }
 }

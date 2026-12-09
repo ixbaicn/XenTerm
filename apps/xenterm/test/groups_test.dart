@@ -1,3 +1,4 @@
+import 'package:flutter/gestures.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart';
 import 'package:xenterm_app/bridge/native_bridge.dart';
@@ -173,7 +174,10 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    await tester.tap(find.byKey(const ValueKey('group-rename-Production')));
+    await _hoverTap(
+      tester,
+      find.byKey(const ValueKey('group-rename-Production')),
+    );
     await tester.pumpAndSettle();
     expect(
       tester
@@ -188,7 +192,10 @@ void main() {
     expect((renamedFrom, renamedTo), ('Production', 'Prod'));
     expect(find.byKey(const ValueKey('group-header-Prod')), findsOne);
 
-    await tester.tap(find.byKey(const ValueKey('group-delete-Prod')));
+    await _hoverTap(
+      tester,
+      find.byKey(const ValueKey('group-delete-Prod')),
+    );
     await tester.pumpAndSettle();
     expect(find.textContaining('Delete “Prod”?'), findsOne);
     await tester.tap(find.byKey(const ValueKey('group-delete-confirm')));
@@ -196,4 +203,24 @@ void main() {
     expect(deleted, 'Prod');
     expect(find.byKey(const ValueKey('group-header-Prod')), findsNothing);
   });
+}
+
+/// Hover-only actions (edit pencils, group buttons) are wrapped in
+/// `IgnorePointer` while transparent so a click meant for the row underneath
+/// cannot hit them. A test that wants to use one must hover first, exactly like
+/// a real pointer.
+Future<void> _hoverTap(WidgetTester tester, Finder finder) async {
+  final gesture = await tester.createGesture(kind: PointerDeviceKind.mouse);
+  await gesture.addPointer(location: Offset.zero);
+  try {
+    await gesture.moveTo(tester.getCenter(finder));
+    await tester.pumpAndSettle();
+    await tester.tap(finder);
+    await tester.pumpAndSettle();
+  } finally {
+    // Detach immediately: a second hover in the same test must add a fresh
+    // pointer, and the mouse tracker asserts that the last event for the
+    // device was a removal.
+    await gesture.removePointer();
+  }
 }

@@ -15,6 +15,7 @@ import '../../shell/window_activity.dart';
 import '../../l10n/app_language.dart';
 import '../../theme/app_field.dart';
 import '../../theme/app_theme.dart';
+import '../../widgets/debounced_query.dart';
 import '../../widgets/primitives.dart';
 import '../../widgets/toolbar.dart';
 
@@ -70,7 +71,8 @@ class _ForwardsScreenState extends State<ForwardsScreen> {
   String? _error;
   String? _notice;
   bool _searching = false;
-  String _query = '';
+  /// Debounced filter query; only the results area listens to it.
+  final DebouncedQuery _query = DebouncedQuery();
   bool _drawerOpen = false;
   ForwardRule? _editing;
   final TextEditingController _search = TextEditingController();
@@ -118,14 +120,38 @@ class _ForwardsScreenState extends State<ForwardsScreen> {
       final tunnels =
           await (widget.loadTunnels ?? loadRuntimeTunnelsFromCore)();
       if (!mounted) return;
+      // The poll runs every 2s; rebuilding the whole page when nothing
+      // changed (the common case) is pure churn. Compare the fields the
+      // Active-tunnels section renders before touching state.
+      if (_sameTunnels(_tunnels, tunnels)) return;
       setState(() => _tunnels = tunnels);
     } catch (_) {
       // A dead bridge must not spam the screen; the next tick retries.
     }
   }
 
+  static bool _sameTunnels(List<RuntimeTunnel> a, List<RuntimeTunnel> b) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      final x = a[i];
+      final y = b[i];
+      if (x.id != y.id ||
+          x.kind != y.kind ||
+          x.status != y.status ||
+          x.active != y.active ||
+          x.bindAddr != y.bindAddr ||
+          x.bindPort != y.bindPort ||
+          x.host != y.host ||
+          x.hostPort != y.hostPort) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   @override
   void dispose() {
+    _query.dispose();
     windowActivity.idle.removeListener(_onWindowActivity);
     _tunnelPoll?.cancel();
     _search.dispose();
@@ -242,8 +268,8 @@ class _ForwardsScreenState extends State<ForwardsScreen> {
     });
   }
 
-  List<ForwardRule> get _filtered {
-    final query = _query.trim().toLowerCase();
+  List<ForwardRule> _filteredFor(String raw) {
+    final query = raw.trim().toLowerCase();
     if (query.isEmpty) return _rules;
     return _rules
         .where(
@@ -314,7 +340,7 @@ class _ForwardsScreenState extends State<ForwardsScreen> {
                       _searching = !_searching;
                       if (!_searching) {
                         _search.clear();
-                        _query = '';
+                        _query.clear();
                       }
                     }),
                   ),
@@ -334,7 +360,7 @@ class _ForwardsScreenState extends State<ForwardsScreen> {
                   key: const ValueKey('forward-search'),
                   controller: _search,
                   autofocus: true,
-                  onChanged: (value) => setState(() => _query = value),
+                  onChanged: _query.update,
                   placeholder: AppLanguage.tr(context, 'Search rules'),
                 ),
               ),
@@ -376,15 +402,19 @@ class _ForwardsScreenState extends State<ForwardsScreen> {
                 ],
                 child: GestureDetector(
                   behavior: HitTestBehavior.opaque,
-                  child: SingleChildScrollView(
-                    padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
-                    // Center loosens the scroll view's tight width so the
-                    // ConstrainedBox cap actually applies; without it the cards
-                    // stretch to the window edge.
-                    child: Center(
-                      child: ConstrainedBox(
-                        constraints: const BoxConstraints(maxWidth: 860),
-                        child: _body(theme, narrow: narrow),
+                  // Only the results rebuild while typing; the toolbar stays.
+                  child: ValueListenableBuilder<String>(
+                    valueListenable: _query,
+                    builder: (context, query, _) => SingleChildScrollView(
+                      padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
+                      // Center loosens the scroll view's tight width so the
+                      // ConstrainedBox cap actually applies; without it the
+                      // cards stretch to the window edge.
+                      child: Center(
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 860),
+                          child: _body(theme, narrow: narrow, query: query),
+                        ),
                       ),
                     ),
                   ),
@@ -428,7 +458,8 @@ class _ForwardsScreenState extends State<ForwardsScreen> {
     );
   }
 
-  Widget _body(ThemeData theme, {required bool narrow}) {
+  Widget _body(ThemeData theme,
+      {required bool narrow, required String query}) {
     if (_loading) {
       return Padding(
         padding: const EdgeInsets.all(32),
@@ -460,8 +491,8 @@ class _ForwardsScreenState extends State<ForwardsScreen> {
         ),
       );
     }
-    final rules = _filtered;
-    final showJumps = _query.trim().isEmpty;
+    final rules = _filteredFor(query);
+    final showJumps = query.trim().isEmpty;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [

@@ -21,6 +21,7 @@ library;
 
 import 'dart:async';
 import 'dart:convert';
+import 'dart:isolate';
 import 'dart:math' as math;
 
 import 'package:file_selector/file_selector.dart';
@@ -153,6 +154,12 @@ abstract interface class SftpSession {
   /// The decoded worker snapshot, or null when one cannot be read.
   SftpSnapshot? snapshot();
 
+  /// The worker snapshot as raw JSON, or null when it cannot be read.
+  ///
+  /// Lets the view decide whether decoding is cheap enough to run inline or
+  /// has to move off the UI isolate (see [_SftpViewState._tick]).
+  String? rawSnapshot();
+
   bool list(String path);
 
   bool refresh();
@@ -188,8 +195,11 @@ class _NativeSftpSession implements SftpSession {
   int get version => _bridge.sftpVersion(_handle);
 
   @override
+  String? rawSnapshot() => _bridge.sftpSnapshot(_handle);
+
+  @override
   SftpSnapshot? snapshot() {
-    final raw = _bridge.sftpSnapshot(_handle);
+    final raw = rawSnapshot();
     if (raw == null) return null;
     try {
       return SftpSnapshot.fromCoreJson(
@@ -351,10 +361,13 @@ class _SftpViewState extends State<SftpView> with WidgetsBindingObserver {
     // mid-build (didUpdateWidget), where setState would re-enter the build.
     _poll = Timer(Duration.zero, () {
       if (!mounted) return;
-      _tick();
+      unawaited(_tick());
       if (!_shouldPoll) return;
       _poll?.cancel();
-      _poll = Timer.periodic(const Duration(milliseconds: 100), (_) => _tick());
+      _poll = Timer.periodic(
+        const Duration(milliseconds: 100),
+        (_) => unawaited(_tick()),
+      );
     });
   }
 
@@ -402,35 +415,73 @@ class _SftpViewState extends State<SftpView> with WidgetsBindingObserver {
     return _NativeSftpSession(bridge, bridge.startSftp(widget.host.id));
   }
 
-  void _tick() {
+  /// Payload size above which a snapshot is decoded on a worker isolate.
+  ///
+  /// A directory with tens of thousands of entries serialises to megabytes;
+  /// decoding that on the UI thread would block a frame on every 100ms poll.
+  /// Small listings stay inline — an isolate round-trip costs more than the
+  /// decode for the ordinary case.
+  static const int _offloadDecodeThreshold = 256 * 1024;
+
+  static SftpSnapshot? _decodeSnapshot(Object? decoded) {
+    try {
+      return SftpSnapshot.fromCoreJson(
+        (decoded as Map).cast<String, dynamic>(),
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> _tick() async {
     final session = _session;
     if (session == null) return;
     final version = session.version;
     // The version gate is what keeps idle polling from rebuilding at 10 Hz.
     if (version == _lastVersion) return;
     _lastVersion = version;
-    final snapshot = session.snapshot();
+
+    final raw = session.rawSnapshot();
+    SftpSnapshot? snapshot;
+    if (raw == null) {
+      snapshot = session.snapshot();
+    } else if (raw.length >= _offloadDecodeThreshold) {
+      final decoded = await Isolate.run(() => jsonDecode(raw));
+      // A newer poll may have superseded this one while the isolate decoded;
+      // publishing the stale snapshot would make the list jump backwards.
+      if (!mounted || session.version != version) return;
+      snapshot = _decodeSnapshot(decoded);
+    } else {
+      try {
+        snapshot = _decodeSnapshot(jsonDecode(raw));
+      } catch (_) {
+        snapshot = null;
+      }
+    }
     if (snapshot == null || !mounted) return;
+    // Bind the promoted value: reading a nullable local inside the setState
+    // closure keeps flow analysis from promoting it below.
+    final parsed = snapshot;
 
     final previous = _snapshot;
     final transfersChanged = !_sameTransfers(
       previous.transfers,
-      snapshot.transfers,
+      parsed.transfers,
     );
-    if (_sameListing(previous, snapshot)) {
+    if (_sameListing(previous, parsed)) {
       // Transfer progress moved but the listing did not: keep the tree/list
       // widget tree untouched and let the strip's notifier repaint itself.
-      _snapshot = snapshot;
+      _snapshot = parsed;
     } else {
-      setState(() => _snapshot = snapshot);
+      setState(() => _snapshot = parsed);
     }
-    if (transfersChanged) _transfers.value = snapshot.transfers;
+    if (transfersChanged) _transfers.value = parsed.transfers;
 
-    if (!_autoExpandedRoot && snapshot.tree.isNotEmpty) {
+    if (!_autoExpandedRoot && parsed.tree.isNotEmpty) {
       _autoExpandedRoot = true;
-      final root = snapshot.tree.firstWhere(
+      final root = parsed.tree.firstWhere(
         (node) => node.path == '/',
-        orElse: () => snapshot.tree.first,
+        orElse: () => parsed.tree.first,
       );
       if (!root.expanded) {
         session.toggleTree(root.path);

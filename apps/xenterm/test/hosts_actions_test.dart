@@ -1,4 +1,5 @@
-﻿import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter/gestures.dart';
+import 'package:flutter_test/flutter_test.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart';
 import 'package:simple_icons/simple_icons.dart';
 import 'package:xenterm_app/bridge/native_bridge.dart';
@@ -408,7 +409,7 @@ void main() {
     await tester.pumpAndSettle();
 
     // The hover pencil opens the details drawer.
-    await tester.tap(find.byKey(const ValueKey('edit-t1')));
+    await _hoverTap(tester, find.byKey(const ValueKey('edit-t1')));
     await tester.pumpAndSettle();
     expect(find.text('Host Details'), findsOneWidget);
 
@@ -1056,7 +1057,7 @@ void main() {
     expect(tester.takeException(), isNull);
 
     // The split panel reflows the card column and must not overflow.
-    await tester.tap(find.byKey(const ValueKey('edit-a')));
+    await _hoverTap(tester, find.byKey(const ValueKey('edit-a')));
     await tester.pumpAndSettle();
     expect(find.text('Host Details'), findsOneWidget);
     expect(tester.takeException(), isNull);
@@ -1145,7 +1146,7 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const ValueKey('edit-serial-2')));
+    await _hoverTap(tester, find.byKey(const ValueKey('edit-serial-2')));
     await tester.pumpAndSettle();
     expect(find.text('Serial Details'), findsOneWidget);
     await tester.tap(find.byKey(const ValueKey('host-remove-menu')));
@@ -1204,3 +1205,23 @@ void main() {
 }
 
 
+
+/// Hover-only actions (edit pencils, group buttons) are wrapped in
+/// `IgnorePointer` while transparent so a click meant for the row underneath
+/// cannot hit them. A test that wants to use one must hover first, exactly like
+/// a real pointer.
+Future<void> _hoverTap(WidgetTester tester, Finder finder) async {
+  final gesture = await tester.createGesture(kind: PointerDeviceKind.mouse);
+  await gesture.addPointer(location: Offset.zero);
+  try {
+    await gesture.moveTo(tester.getCenter(finder));
+    await tester.pumpAndSettle();
+    await tester.tap(finder);
+    await tester.pumpAndSettle();
+  } finally {
+    // Detach immediately: a second hover in the same test must add a fresh
+    // pointer, and the mouse tracker asserts that the last event for the
+    // device was a removal.
+    await gesture.removePointer();
+  }
+}

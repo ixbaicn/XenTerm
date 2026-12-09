@@ -244,9 +244,13 @@ class _RootShellState extends State<RootShell> {
             child: Row(
               children: [
                 // Collapsible rail: fixed-width content clipped by an
-                // animated 0⇄182px box (no squashing mid-animation). The rail
-                // is its own layer: hover washes on the entries never repaint
-                // the workspace beside it.
+                // animated 0⇄182px box (no squashing mid-animation).
+                //
+                // The RepaintBoundary isolates PAINT only: a width animation
+                // still re-lays-out the Row (and therefore the workspace) on
+                // every frame, because layout is the parent's job. What keeps
+                // that from reaching the PTY is the terminal pane's coalesced
+                // resize (90ms), not this layer.
                 RepaintBoundary(
                   child: ClipRect(
                     child: AnimatedContainer(
