@@ -5,6 +5,7 @@ import 'package:shadcn_flutter/shadcn_flutter.dart';
 import 'package:xenterm_app/bridge/native_bridge.dart';
 import 'package:xenterm_app/screens/logs/logs_screen.dart';
 import 'package:xenterm_app/theme/app_theme.dart';
+import 'package:xenterm_app/widgets/primitives.dart';
 
 Widget _app(Widget child) => ShadcnApp(
   theme: ThemeData(colorScheme: xtDarkScheme()),
@@ -43,6 +44,14 @@ List<String?> _captureClipboard(WidgetTester tester) {
 Future<void> _rightClick(WidgetTester tester, Finder finder) async {
   await tester.tap(finder, buttons: kSecondaryButton);
   await tester.pumpAndSettle();
+}
+
+/// Fails unless [rect] is fully inside a [window] inset by 8 px.
+void _expectInside(Rect rect, Size window, {double margin = 8}) {
+  expect(rect.left, greaterThanOrEqualTo(margin - 0.01));
+  expect(rect.top, greaterThanOrEqualTo(margin - 0.01));
+  expect(rect.right, lessThanOrEqualTo(window.width - margin + 0.01));
+  expect(rect.bottom, lessThanOrEqualTo(window.height - margin + 0.01));
 }
 
 SessionLogEntry _entry(String file, {int minutes = 0}) => SessionLogEntry(
@@ -129,6 +138,10 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Refresh'), findsOneWidget);
     expect(find.text('Delete all'), findsOneWidget);
+    _expectInside(
+      tester.getRect(find.byType(XtMenuPopup)),
+      const Size(600, 800),
+    );
 
     await tester.tap(find.text('Refresh'));
     await tester.pumpAndSettle();

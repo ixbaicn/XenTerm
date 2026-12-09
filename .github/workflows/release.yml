@@ -288,5 +288,5 @@ jobs:
           gh release create beta dist/* \
             --repo "$GITHUB_REPOSITORY" \
             --prerelease \
-            --title "Beta (${SHORT_SHA})" \
-            --notes "自动构建的预览版（beta），来自 commit ${SHORT_SHA}。每次代码提交都会替换此预览版，始终只保留最新一个。"
+            --title "Beta (${{ needs.prepare.outputs.xt_version }})" \
+            --notes "自动构建的预览版（beta），来自 commit ${SHORT_SHA}，版本 ${{ needs.prepare.outputs.xt_version }}。每次代码提交都会替换此预览版，始终只保留最新一个。"

@@ -314,16 +314,13 @@ class _SerialDetailsPanelState extends State<SerialDetailsPanel> {
                           '': 'None',
                           for (final group in widget.groups) group: group,
                         },
-                        onChanged: (value) =>
-                            setState(() => _group = value),
+                        onChanged: (value) => setState(() => _group = value),
                       ),
                       HostSectionTitle(AppLanguage.tr(context, 'Baud rate')),
                       XtSelectField<int>(
                         key: const ValueKey('serial-baud'),
                         value: _baud,
-                        options: {
-                          for (final rate in _baudRates) rate: '$rate',
-                        },
+                        options: {for (final rate in _baudRates) rate: '$rate'},
                         onChanged: (value) => setState(() => _baud = value),
                       ),
                       GestureDetector(
@@ -432,10 +429,7 @@ class _SerialDetailsPanelState extends State<SerialDetailsPanel> {
                             HostPanelField(
                               key: const ValueKey('serial-user'),
                               controller: _user,
-                              placeholder: AppLanguage.tr(
-                                context,
-                                'Username',
-                              ),
+                              placeholder: AppLanguage.tr(context, 'Username'),
                               leading: LucideIcons.user,
                             ),
                             const SizedBox(height: 10),
@@ -524,181 +518,130 @@ class _PortComboField extends StatefulWidget {
 }
 
 class _PortComboFieldState extends State<_PortComboField> {
-  final OverlayPortalController _menu = OverlayPortalController();
-  final LayerLink _link = LayerLink();
-  BuildContext? _anchorContext;
   double _width = 0;
 
-  void _toggle() {
-    if (_menu.isShowing) {
-      _menu.hide();
-    } else {
-      _menu.show();
-    }
-  }
-
-  void _pick(SerialPortInfo port) {
+  void _pick(SerialPortInfo port, VoidCallback close) {
     widget.controller.text = port.name;
     widget.controller.selection = TextSelection.collapsed(
       offset: port.name.length,
     );
-    _menu.hide();
+    close();
   }
 
   @override
   Widget build(BuildContext context) {
-    return OverlayPortal(
-      controller: _menu,
-      overlayChildBuilder: _overlay,
-      child: CompositedTransformTarget(
-        link: _link,
-        child: LayoutBuilder(
-          builder: (context, constraints) {
-            _anchorContext = context;
-            if (constraints.maxWidth.isFinite) {
-              _width = constraints.maxWidth;
-            }
-            return XtField(
-              key: const ValueKey('serial-port'),
-              controller: widget.controller,
-              placeholder: AppLanguage.tr(
-                context,
-                'COM3 or /dev/ttyUSB0',
-              ),
-              leading: Icon(
-                LucideIcons.ethernetPort,
-                size: 14,
-                color: XtColors.textTertiary(context),
-              ),
-              trailing: GestureDetector(
-                key: const ValueKey('serial-port-toggle'),
-                behavior: HitTestBehavior.opaque,
-                onTap: _toggle,
-                child: SizedBox(
-                  width: 22,
-                  height: 22,
-                  child: Center(
-                    child: widget.loading
-                        ? const SizedBox(
-                            width: 12,
-                            height: 12,
-                            child: CircularProgressIndicator(strokeWidth: 1.5),
-                          )
-                        : Icon(
-                            _menu.isShowing
-                                ? LucideIcons.chevronUp
-                                : LucideIcons.chevronDown,
-                            size: 15,
-                            color: XtColors.textTertiary(context),
-                          ),
-                  ),
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        if (constraints.maxWidth.isFinite && constraints.maxWidth > 0) {
+          _width = constraints.maxWidth;
+        }
+        final popupWidth = _width > 0 ? _width : 320.0;
+        return XtPopupAnchor(
+          gap: 6,
+          maxWidth: popupWidth,
+          maxHeight: 260,
+          builder: (context, open, toggle) => XtField(
+            key: const ValueKey('serial-port'),
+            controller: widget.controller,
+            placeholder: AppLanguage.tr(context, 'COM3 or /dev/ttyUSB0'),
+            leading: Icon(
+              LucideIcons.ethernetPort,
+              size: 14,
+              color: XtColors.textTertiary(context),
+            ),
+            trailing: GestureDetector(
+              key: const ValueKey('serial-port-toggle'),
+              behavior: HitTestBehavior.opaque,
+              onTap: toggle,
+              child: SizedBox(
+                width: 22,
+                height: 22,
+                child: Center(
+                  child: widget.loading
+                      ? const SizedBox(
+                          width: 12,
+                          height: 12,
+                          child: CircularProgressIndicator(strokeWidth: 1.5),
+                        )
+                      : Icon(
+                          open
+                              ? LucideIcons.chevronUp
+                              : LucideIcons.chevronDown,
+                          size: 15,
+                          color: XtColors.textTertiary(context),
+                        ),
                 ),
               ),
-            );
-          },
-        ),
-      ),
-    );
-  }
-
-  Widget _overlay(BuildContext context) {
-    final screen = MediaQuery.sizeOf(context);
-    final box = _anchorContext?.findRenderObject() as RenderBox?;
-    var maxHeight = 260.0;
-    if (box != null && box.hasSize) {
-      final origin = box.localToGlobal(Offset.zero);
-      final below = screen.height - (origin.dy + box.size.height + 6);
-      maxHeight = (below - 10).clamp(100.0, 260.0);
-    }
-    return Stack(
-      children: [
-        Positioned.fill(
-          child: GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTap: _menu.hide,
-            child: const ColoredBox(color: Colors.transparent),
-          ),
-        ),
-        CompositedTransformFollower(
-          link: _link,
-          targetAnchor: Alignment.bottomLeft,
-          followerAnchor: Alignment.topLeft,
-          offset: const Offset(0, 6),
-          showWhenUnlinked: false,
-          child: Align(
-            alignment: Alignment.topLeft,
-            child: XtMenuPopup(
-              width: _width > 0 ? _width : 320,
-              maxHeight: maxHeight,
-              children: [
-                if (widget.ports.isEmpty)
-                  Padding(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 9,
-                      vertical: 10,
-                    ),
-                    child: Text(
-                      widget.loading
-                          ? AppLanguage.tr(
-                              context,
-                              'Scanning serial ports…',
-                            )
-                          : AppLanguage.tr(
-                              context,
-                              'No serial ports detected — type a device path',
-                            ),
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: XtColors.textTertiary(context),
-                      ),
-                    ),
-                  )
-                else
-                  for (final port in widget.ports)
-                    XtMenuEntry(
-                      key: ValueKey('serial-port-${port.name}'),
-                      label: port.name,
-                      selected: widget.controller.text == port.name,
-                      trailing: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          if (widget.controller.text == port.name) ...[
-                            Icon(
-                              LucideIcons.check,
-                              size: 13,
-                              color: XtColors.accent(context),
-                            ),
-                            const SizedBox(width: 6),
-                          ],
-                          Text(
-                            port.kind,
-                            style: TextStyle(
-                              fontSize: 11,
-                              color: XtColors.textTertiary(context),
-                            ),
-                          ),
-                        ],
-                      ),
-                      onTap: () => _pick(port),
-                    ),
-                Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 4),
-                  child: const XtDivider(),
-                ),
-                XtMenuEntry(
-                  key: const ValueKey('serial-port-refresh'),
-                  icon: LucideIcons.refreshCw,
-                  label: AppLanguage.tr(context, 'Refresh ports'),
-                  onTap: () {
-                    _menu.hide();
-                    widget.onRefresh();
-                  },
-                ),
-              ],
             ),
           ),
-        ),
-      ],
+          overlayBuilder: (context, close) => XtMenuPopup(
+            width: popupWidth,
+            maxHeight: 260,
+            children: [
+              if (widget.ports.isEmpty)
+                Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 9,
+                    vertical: 10,
+                  ),
+                  child: Text(
+                    widget.loading
+                        ? AppLanguage.tr(context, 'Scanning serial ports…')
+                        : AppLanguage.tr(
+                            context,
+                            'No serial ports detected — type a device path',
+                          ),
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: XtColors.textTertiary(context),
+                    ),
+                  ),
+                )
+              else
+                for (final port in widget.ports)
+                  XtMenuEntry(
+                    key: ValueKey('serial-port-${port.name}'),
+                    label: port.name,
+                    selected: widget.controller.text == port.name,
+                    trailing: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (widget.controller.text == port.name) ...[
+                          Icon(
+                            LucideIcons.check,
+                            size: 13,
+                            color: XtColors.accent(context),
+                          ),
+                          const SizedBox(width: 6),
+                        ],
+                        Text(
+                          port.kind,
+                          style: TextStyle(
+                            fontSize: 11,
+                            color: XtColors.textTertiary(context),
+                          ),
+                        ),
+                      ],
+                    ),
+                    onTap: () => _pick(port, close),
+                  ),
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 4),
+                child: const XtDivider(),
+              ),
+              XtMenuEntry(
+                key: const ValueKey('serial-port-refresh'),
+                icon: LucideIcons.refreshCw,
+                label: AppLanguage.tr(context, 'Refresh ports'),
+                onTap: () {
+                  close();
+                  widget.onRefresh();
+                },
+              ),
+            ],
+          ),
+        );
+      },
     );
   }
 }

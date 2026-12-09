@@ -62,7 +62,7 @@ fn releases(agent: &ureq::Agent) -> Result<Vec<Value>> {
 /// Pick the release that belongs to the running build's channel.
 ///
 /// Stable releases are tagged `vX.Y.Z`; the rolling beta release is tagged
-/// `beta` with a `Beta (<sha7>)` title. A fork or a build without a release
+/// `beta` with a `Beta (<full xt-beta version>)` title. A fork or a build without a release
 /// feed simply reports "no update information" rather than guessing.
 fn select_release(releases: &[Value], channel: Channel) -> Option<RemoteRelease> {
     match channel {
@@ -95,22 +95,17 @@ fn select_release(releases: &[Value], channel: Channel) -> Option<RemoteRelease>
             {
                 return None;
             }
+            // The rolling beta release title carries the exact version string
+            // baked into the artifacts (`Beta (xt-beta-<hash>-T<timestamp>)`),
+            // so the comparison never guesses a build identity from the
+            // publish time.
             let title = release.get("name").and_then(Value::as_str)?;
-            let sha = title.strip_prefix("Beta (")?.strip_suffix(')')?;
-            let is_hash = sha.len() == 7
-                && sha
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-            if !is_hash {
+            let version = title.strip_prefix("Beta (")?.strip_suffix(')')?;
+            if VersionInfo::parse(version)?.channel != Channel::Beta {
                 return None;
             }
-            let published = release.get("published_at").and_then(Value::as_str)?;
-            let timestamp = chrono::DateTime::parse_from_rfc3339(published)
-                .ok()?
-                .timestamp()
-                .max(0) as u64;
             Some(RemoteRelease {
-                version: format!("xt-beta-{sha}-T{timestamp}"),
+                version: version.to_string(),
                 url: release.get("html_url")?.as_str()?.to_string(),
             })
         }),
@@ -223,12 +218,26 @@ mod tests {
     }
 
     #[test]
-    fn beta_reads_the_hash_and_publish_time() {
-        let list = vec![release("beta", "Beta (abcdef0)", true)];
+    fn beta_reads_the_embedded_title_version() {
+        let list = vec![release("beta", "Beta (xt-beta-abcdef0-T1796656735)", true)];
         let picked = select_release(&list, Channel::Beta).expect("beta release");
-        let parsed = VersionInfo::parse(&picked.version).expect("well-formed beta version");
-        assert_eq!(parsed.hash(), Some("abcdef0"));
-        assert!(parsed.timestamp().is_some());
+        // The publish time in the fixture is 2026-01-02; the title timestamp
+        // must win because that is what the installed artifact contains.
+        assert_eq!(picked.version, "xt-beta-abcdef0-T1796656735");
+        assert_eq!(
+            update_decision(&picked.version, &picked.version),
+            Some(UpdateDecision::Current)
+        );
+        assert_eq!(
+            update_decision(&picked.version, "xt-beta-abcdef0-T1796656740"),
+            Some(UpdateDecision::Update)
+        );
+    }
+
+    #[test]
+    fn legacy_beta_title_without_the_version_is_ignored() {
+        let list = vec![release("beta", "Beta (abcdef0)", true)];
+        assert!(select_release(&list, Channel::Beta).is_none());
     }
 
     #[test]

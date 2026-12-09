@@ -382,10 +382,10 @@ class _LogsScreenState extends State<LogsScreen> {
 /// The compact toolbar's overflow menu: refresh and "delete all" live here once
 /// the header is too narrow to show both icon buttons next to the title.
 ///
-/// The shared [XtMenuAnchor] opens below the trigger's left edge, so in a
-/// narrow window a right-aligned trigger would push the popup off-screen. This
-/// local anchor hangs the popup from the trigger's right edge instead.
-class _LogsOverflowMenu extends StatefulWidget {
+/// Right-aligned triggers used to need a local right-anchored follower so the
+/// popup did not leave the window. [XtPopupAnchor] now clamps every popup to
+/// the window, so this is just the shared anchor with `alignEnd`.
+class _LogsOverflowMenu extends StatelessWidget {
   final bool hasLogs;
   final VoidCallback onRefresh;
   final VoidCallback onClear;
@@ -397,89 +397,43 @@ class _LogsOverflowMenu extends StatefulWidget {
   });
 
   @override
-  State<_LogsOverflowMenu> createState() => _LogsOverflowMenuState();
-}
-
-class _LogsOverflowMenuState extends State<_LogsOverflowMenu> {
-  final OverlayPortalController _menu = OverlayPortalController();
-  final LayerLink _link = LayerLink();
-
-  void _toggle() => setState(() {
-    if (_menu.isShowing) {
-      _menu.hide();
-    } else {
-      _menu.show();
-    }
-  });
-
-  void _hide() {
-    if (!_menu.isShowing) return;
-    setState(_menu.hide);
-  }
-
-  @override
   Widget build(BuildContext context) {
-    return OverlayPortal(
-      controller: _menu,
-      overlayChildBuilder: _overlay,
-      child: CompositedTransformTarget(
-        link: _link,
-        child: XtIconButton(
-          key: const ValueKey('logs-overflow'),
-          icon: LucideIcons.ellipsis,
-          tooltip: AppLanguage.tr(context, 'More actions'),
-          onPressed: _toggle,
-        ),
+    return XtPopupAnchor(
+      alignEnd: true,
+      gap: 8,
+      maxWidth: 200,
+      builder: (context, open, toggle) => XtIconButton(
+        key: const ValueKey('logs-overflow'),
+        icon: LucideIcons.ellipsis,
+        tooltip: AppLanguage.tr(context, 'More actions'),
+        selected: open,
+        onPressed: toggle,
       ),
-    );
-  }
-
-  Widget _overlay(BuildContext context) {
-    return Stack(
-      children: [
-        Positioned.fill(
-          child: GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTap: _hide,
-            child: const ColoredBox(color: Colors.transparent),
+      overlayBuilder: (context, close) => XtMenuPopup(
+        width: 200,
+        children: [
+          XtMenuEntry(
+            key: const ValueKey('logs-overflow-refresh'),
+            icon: LucideIcons.refreshCw,
+            label: AppLanguage.tr(context, 'Refresh'),
+            onTap: () {
+              close();
+              onRefresh();
+            },
           ),
-        ),
-        CompositedTransformFollower(
-          link: _link,
-          targetAnchor: Alignment.bottomRight,
-          followerAnchor: Alignment.topRight,
-          offset: const Offset(0, 8),
-          showWhenUnlinked: false,
-          child: Align(
-            alignment: Alignment.topRight,
-            child: XtMenuPopup(
-              width: 200,
-              children: [
-                XtMenuEntry(
-                  key: const ValueKey('logs-overflow-refresh'),
-                  icon: LucideIcons.refreshCw,
-                  label: AppLanguage.tr(context, 'Refresh'),
-                  onTap: () {
-                    _hide();
-                    widget.onRefresh();
-                  },
-                ),
-                if (widget.hasLogs)
-                  XtMenuEntry(
-                    key: const ValueKey('logs-overflow-clear'),
-                    icon: LucideIcons.trash2,
-                    label: AppLanguage.tr(context, 'Delete all'),
-                    danger: true,
-                    onTap: () {
-                      _hide();
-                      widget.onClear();
-                    },
-                  ),
-              ],
+          if (hasLogs)
+            XtMenuEntry(
+              key: const ValueKey('logs-overflow-clear'),
+              icon: LucideIcons.trash2,
+              label: AppLanguage.tr(context, 'Delete all'),
+              danger: true,
+              onTap: () {
+                close();
+                onClear();
+              },
             ),
-          ),
-        ),
-      ],
+        ],
+      ),
     );
   }
 }

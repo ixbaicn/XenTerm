@@ -8,6 +8,7 @@ import 'package:xenterm_app/screens/hosts/host_details_panel.dart';
 import 'package:xenterm_app/screens/hosts/hosts_screen.dart';
 import 'package:xenterm_app/theme/app_field.dart';
 import 'package:xenterm_app/theme/app_theme.dart';
+import 'package:xenterm_app/widgets/primitives.dart';
 
 const _hosts = <Host>[
   Host(id: 'h1', label: 'alpha', address: '10.0.0.1'),
@@ -75,6 +76,13 @@ void main() {
     expect(find.byKey(const ValueKey('overflow-terminal')), findsOneWidget);
     expect(find.byKey(const ValueKey('overflow-serial')), findsOneWidget);
     expect(find.byKey(const ValueKey('overflow-layout')), findsOneWidget);
+    // The right-aligned overflow popup must be clamped inside the window
+    // instead of following the trigger off the right edge.
+    final popup = tester.getRect(find.byType(XtMenuPopup));
+    expect(popup.left, greaterThanOrEqualTo(7.99));
+    expect(popup.right, lessThanOrEqualTo(600 - 8 + 0.01));
+    expect(popup.top, greaterThanOrEqualTo(7.99));
+    expect(popup.bottom, lessThanOrEqualTo(800 - 8 + 0.01));
 
     // The overflow entries still call the screen's existing actions.
     await tester.tap(find.byKey(const ValueKey('overflow-terminal')));
@@ -389,7 +397,12 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Refresh'), findsOneWidget);
 
-    await tester.tap(find.text('New host').last);
+    await tester.tap(
+      find.descendant(
+        of: find.byKey(const ValueKey('xt-context-menu-panel')),
+        matching: find.text('New host'),
+      ),
+    );
     await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey('hosts-details-overlay')), findsOneWidget);
     expect(find.text('Host Details'), findsOneWidget);

@@ -26,7 +26,7 @@ class SplitMenuEntry {
 
 /// [+ Label | ▾] — two segments 2px apart; the chevron rotates while open and
 /// an empty [menuItems] list hides the chevron entirely.
-class SplitButton extends StatefulWidget {
+class SplitButton extends StatelessWidget {
   final String label;
   final IconData icon;
   final VoidCallback? onPressed;
@@ -41,30 +41,15 @@ class SplitButton extends StatefulWidget {
   });
 
   @override
-  State<SplitButton> createState() => _SplitButtonState();
-}
-
-class _SplitButtonState extends State<SplitButton> {
-  final OverlayPortalController _menu = OverlayPortalController();
-  final LayerLink _link = LayerLink();
-
-  void _toggleMenu() => setState(() {
-    if (_menu.isShowing) {
-      _menu.hide();
-    } else {
-      _menu.show();
-    }
-  });
-
-  @override
   Widget build(BuildContext context) {
     const outer = Radius.circular(XtRadius.card);
     const inner = Radius.circular(2);
+    final menu = menuItems ?? const <SplitMenuEntry>[];
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
         _SplitSegment(
-          onTap: widget.onPressed,
+          onTap: onPressed,
           radius: const BorderRadius.only(
             topLeft: outer,
             bottomLeft: outer,
@@ -75,14 +60,10 @@ class _SplitButtonState extends State<SplitButton> {
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Icon(
-                widget.icon,
-                size: 14,
-                color: XtColors.textPrimary(context),
-              ),
+              Icon(icon, size: 14, color: XtColors.textPrimary(context)),
               const SizedBox(width: 8),
               Text(
-                widget.label,
+                label,
                 style: Theme.of(context).typography.medium.copyWith(
                   fontSize: 14,
                   color: XtColors.textPrimary(context),
@@ -91,12 +72,13 @@ class _SplitButtonState extends State<SplitButton> {
             ],
           ),
         ),
-        if (widget.menuItems?.isNotEmpty ?? false) ...[
+        if (menu.isNotEmpty) ...[
           const SizedBox(width: 2),
-          CompositedTransformTarget(
-            link: _link,
-            child: _SplitSegment(
-              onTap: _toggleMenu,
+          XtPopupAnchor(
+            gap: 8,
+            maxWidth: 300,
+            builder: (context, open, toggle) => _SplitSegment(
+              onTap: toggle,
               radius: const BorderRadius.only(
                 topLeft: inner,
                 bottomLeft: inner,
@@ -105,7 +87,7 @@ class _SplitButtonState extends State<SplitButton> {
               ),
               padding: const EdgeInsets.symmetric(horizontal: 10),
               child: AnimatedRotation(
-                turns: _menu.isShowing ? 0.5 : 0,
+                turns: open ? 0.5 : 0,
                 duration: XtMotion.micro,
                 curve: XtMotion.easeOut,
                 child: Icon(
@@ -115,47 +97,22 @@ class _SplitButtonState extends State<SplitButton> {
                 ),
               ),
             ),
-          ),
-          OverlayPortal(controller: _menu, overlayChildBuilder: _overlay),
-        ],
-      ],
-    );
-  }
-
-  Widget _overlay(BuildContext context) {
-    return Stack(
-      children: [
-        Positioned.fill(
-          child: GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTap: () => setState(_menu.hide),
-            child: const ColoredBox(color: Colors.transparent),
-          ),
-        ),
-        CompositedTransformFollower(
-          link: _link,
-          targetAnchor: Alignment.bottomLeft,
-          followerAnchor: Alignment.topLeft,
-          offset: const Offset(0, 8),
-          showWhenUnlinked: false,
-          child: Align(
-            alignment: Alignment.topLeft,
-            child: XtMenuPopup(
+            overlayBuilder: (context, close) => XtMenuPopup(
               width: 300,
               children: [
-                for (final item in widget.menuItems!)
+                for (final item in menu)
                   XtMenuEntry(
                     icon: item.icon,
                     label: item.label,
                     onTap: () {
-                      setState(_menu.hide);
+                      close();
                       item.onTap();
                     },
                   ),
               ],
             ),
           ),
-        ),
+        ],
       ],
     );
   }

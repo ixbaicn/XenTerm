@@ -5,6 +5,7 @@ import 'package:xenterm_app/data/hosts.dart';
 import 'package:xenterm_app/screens/hosts/serial_details_panel.dart';
 import 'package:xenterm_app/theme/app_field.dart';
 import 'package:xenterm_app/theme/app_theme.dart';
+import 'package:xenterm_app/widgets/primitives.dart';
 
 Widget _app(Widget child) => ShadcnApp(
   theme: ThemeData(colorScheme: xtDarkScheme()),
@@ -48,6 +49,13 @@ void main() {
     // The port field is a dropdown: open it and pick another detected device.
     await tester.tap(find.byKey(const ValueKey('serial-port-toggle')));
     await tester.pumpAndSettle();
+    // The port dropdown must be clamped inside the surface, even though the
+    // field sits in a narrow drawer.
+    final portPopup = tester.getRect(find.byType(XtMenuPopup));
+    expect(portPopup.left, greaterThanOrEqualTo(7.99));
+    expect(portPopup.top, greaterThanOrEqualTo(7.99));
+    expect(portPopup.right, lessThanOrEqualTo(800 - 8 + 0.01));
+    expect(portPopup.bottom, lessThanOrEqualTo(1200 - 8 + 0.01));
     expect(find.byKey(const ValueKey('serial-port-COM3')), findsOne);
     expect(find.byKey(const ValueKey('serial-port-COM7')), findsOne);
     await tester.tap(find.byKey(const ValueKey('serial-port-COM7')));

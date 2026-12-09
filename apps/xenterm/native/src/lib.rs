@@ -782,6 +782,39 @@ pub extern "C" fn xenterm_session_mouse(handle: u64, json: *const c_char) -> i32
     }
 }
 
+/// Scrolls the terminal viewport, e.g. from the wheel or Shift+PageUp.
+///
+/// `json` is `{"lines": <i32>}`: positive scrolls back into the scrollback,
+/// negative returns toward the live prompt. The core clamps to the available
+/// history, does nothing on the alternate screen, and returns 1 when the
+/// visible grid moved (0 for an unknown handle, malformed JSON, or no move).
+#[no_mangle]
+pub extern "C" fn xenterm_session_scroll(handle: u64, json: *const c_char) -> i32 {
+    let raw = unsafe { take_c(json) };
+    let value: serde_json::Value = match serde_json::from_str(&raw) {
+        Ok(value) => value,
+        Err(_) => return 0,
+    };
+    let lines = match value
+        .get("lines")
+        .and_then(|v| v.as_i64())
+        .and_then(|v| i32::try_from(v).ok())
+    {
+        Some(lines) => lines,
+        None => return 0,
+    };
+    match session(handle) {
+        Some(session) => {
+            if session.scroll_lines(lines) {
+                1
+            } else {
+                0
+            }
+        }
+        None => 0,
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn xenterm_session_resize(handle: u64, cols: u32, rows: u32) -> i32 {
     match session(handle) {
@@ -1885,5 +1918,29 @@ pub extern "C" fn xenterm_sftp_close(handle: u64) -> i32 {
 pub extern "C" fn xenterm_string_free(ptr: *mut c_char) {
     if !ptr.is_null() {
         drop(unsafe { CString::from_raw(ptr) });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The scroll FFI must validate its JSON before it touches a session, and
+    /// an unknown handle is a no-op rather than a panic (the Dart side may
+    /// scroll a pane whose session just closed).
+    #[test]
+    fn session_scroll_validates_arguments_and_unknown_handles() {
+        let unknown = u64::MAX;
+        for payload in ["{}", "not json", r#"{"lines":"3"}"#, r#"{"lines":3}"#] {
+            let raw = CString::new(payload).unwrap();
+            assert_eq!(
+                xenterm_session_scroll(unknown, raw.as_ptr()),
+                0,
+                "payload {payload:?} must not move an unknown session"
+            );
+        }
+        // Out-of-range values must not wrap into a valid line count.
+        let raw = CString::new(r#"{"lines": 5000000000}"#).unwrap();
+        assert_eq!(xenterm_session_scroll(unknown, raw.as_ptr()), 0);
     }
 }
