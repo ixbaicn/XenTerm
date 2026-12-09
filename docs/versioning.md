@@ -63,6 +63,21 @@
   远端版本串后交给 `update_decision` 判定；设置 → 关于 可立即检查，自动检查可在设置中
   关闭，启动时仅在发现新版本时于顶部提示并提供链接
 
+### 更新产物选择与校验（§8 补充）
+
+发现新版本后，`update.rs` 再按运行平台与架构从该 release 的 assets 中选**唯一**一个可安装产物：
+
+| 平台 / 架构 | 产物名（`<version>`） | 安装方式 |
+| --- | --- | --- |
+| Windows x86_64 | `xenterm-<version>-windows-x86_64.msi` | `msiexec /i <文件> /passive /norestart`，随后应用退出以便替换文件 |
+| macOS aarch64 / x86_64 | `xenterm-<version>-macos-<arch>-desktop.zip`（兼容 `.dmg`） | 解压后用 ditto 替换 `/Applications/XenTerm.app`（先备份、失败回滚）；不在 `/Applications` 或不可写时在访达中显示解压结果供手动拖入；`.dmg` 直接 `open` |
+| Linux x86_64（aarch64 同理） | `xenterm-<version>-linux-x86_64-desktop.tar.gz`（兼容 `.deb` / `.AppImage`） | 解压后运行包内 `install-linux.sh`；用户目录安装直接执行，系统安装经 `pkexec` 提权；`.deb` 走 `apt-get`/`dpkg`，AppImage 赋予可执行权限后启动 |
+
+- `<version>`：稳定版为 `vX.Y.Z`，beta 为 `beta-<hash7>`（即 `xt-beta-<hash7>-T<时间戳>` 去掉 `xt-` 前缀与 `-T…` 后缀后的产物名）
+- 找不到匹配产物（例如尚未发布的架构）时返回 `available=false`，消息说明“无可用安装包，请手动下载”，不抛错
+- 下载 URL 只来自本次检查结果并由核心保存，FFI 不接受调用方传入的 URL；下载前清空临时目录，校验 HTTP 200、长度与 `size` 一致、`digest`（`sha256:<hex>`）存在时校验 SHA-256，任何失败都会删除文件并给出具体错误
+- 安装前重新计算 SHA-256；只执行核心从官方 release 下载并校验过的产物，Windows 安装参数固定
+
 <a name="english"></a>
 
 ## English
@@ -104,3 +119,26 @@ repository.
   `Beta (<full xt-beta version>)` title (the title carries the exact embedded version)), builds the remote version string and hands it to
   `update_decision`. Settings → About can check on demand; automatic checks can
   be disabled and, at startup, only a newer build produces the top banner.
+- **Update assets and verification (§8, one-click update)** — after a decision of
+  "update", `update.rs` picks exactly one installable asset for the running
+  platform/architecture: `xenterm-<version>-windows-x86_64.msi` on Windows
+  x86_64 (path: `msiexec /i <file> /passive /norestart`, then the app exits so
+  the installer can replace its files); `xenterm-<version>-macos-<arch>-desktop.zip`
+  on macOS arm64/x86_64 (a `.dmg` is accepted as well; the zip is extracted and
+  `/Applications/XenTerm.app` is replaced with a backup/rollback, or Finder is
+  opened for a manual drag when the app is elsewhere or the folder is not
+  writable); `xenterm-<version>-linux-x86_64-desktop.tar.gz` on Linux x86_64
+  (`.deb`/`.AppImage` accepted too; the bundle's `install-linux.sh` runs after
+  extraction — directly for a per-user install, through `pkexec` for a system
+  install; a `.deb` goes through `apt-get`/`dpkg`; an AppImage is made
+  executable and started). `<version>` is `vX.Y.Z` for stable and
+  `beta-<hash7>` for the rolling beta (the `xt-beta-<hash7>-T<timestamp>`
+  version minus the `xt-` prefix and `-T…` suffix).
+- A release without a matching asset reports `available=false` and "no
+  installable package, download it manually" — it is not an error. The download
+  URL is chosen and stored by the core on that check; the FFI never accepts a
+  caller-supplied URL. Downloads start from an empty temporary directory and
+  must return HTTP 200 with a length equal to the API `size`, and their SHA-256
+  must match the reported `digest` (`sha256:<hex>`) when present; any failure
+  deletes the file and reports the concrete error. The hash is re-verified
+  before installing, and the Windows installer arguments are fixed.

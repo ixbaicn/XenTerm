@@ -27,6 +27,10 @@ Future<void> _pumpAtWindow(
   Future<String?> Function(Map<String, dynamic>)? saveSettings,
   Future<Map<String, dynamic>> Function({required bool upload})? webdavSync,
   Future<Map<String, dynamic>> Function()? checkForUpdate,
+  Future<bool> Function()? startUpdateDownload,
+  Future<Map<String, dynamic>> Function()? updateDownloadStatus,
+  Future<Map<String, dynamic>> Function()? installUpdate,
+  void Function(int code)? exitApp,
 }) async {
   tester.view.physicalSize = window;
   tester.view.devicePixelRatio = 1.0;
@@ -44,6 +48,10 @@ Future<void> _pumpAtWindow(
           saveSettings: saveSettings ?? (_) async => null,
           webdavSync: webdavSync,
           checkForUpdate: checkForUpdate,
+          startUpdateDownload: startUpdateDownload,
+          updateDownloadStatus: updateDownloadStatus,
+          installUpdate: installUpdate,
+          exitApp: exitApp,
         ),
       ),
     ),
@@ -550,6 +558,12 @@ void main() {
           'available': true,
           'url': 'https://github.com/ixbaicn/XenTerm/releases/tag/v0.8.0',
           'message': 'A newer version is available',
+          'download_url':
+              'https://github.com/ixbaicn/XenTerm/releases/download/v0.8.0/'
+              'xenterm-v0.8.0-linux-x86_64-desktop.tar.gz',
+          'asset_name': 'xenterm-v0.8.0-linux-x86_64-desktop.tar.gz',
+          'asset_size': 1000,
+          'asset_sha256': 'ab' * 32,
         };
       },
     );
@@ -581,6 +595,186 @@ void main() {
       findsOneWidget,
     );
     expect(find.byType(SelectableText), findsOneWidget);
+  });
+
+  testWidgets('one-click update downloads, shows progress and installs', (
+    tester,
+  ) async {
+    SharedPreferences.setMockInitialValues({});
+    final fonts = AppFonts();
+    addTearDown(fonts.dispose);
+    final controller = CoreSettingsController()
+      ..settings = const CoreSettings()
+      ..loaded = true;
+    addTearDown(controller.dispose);
+    var starts = 0;
+    var statusReads = 0;
+    var installs = 0;
+    int? exitCode;
+    const installMessage = 'Installer started; XenTerm will exit';
+    const assetPath =
+        '/tmp/xenterm-update/xenterm-v0.8.0-linux-x86_64-desktop.tar.gz';
+
+    await _pumpAtWindow(
+      tester,
+      const Size(1280, 1000),
+      fonts: fonts,
+      controller: controller,
+      checkForUpdate: () async => {
+        'ok': true,
+        'current': 'xt-v0.7.3',
+        'latest': 'xt-v0.8.0',
+        'available': true,
+        'url': 'https://github.com/ixbaicn/XenTerm/releases/tag/v0.8.0',
+        'message': 'A newer version is available',
+        'download_url':
+            'https://github.com/ixbaicn/XenTerm/releases/download/v0.8.0/'
+            'xenterm-v0.8.0-linux-x86_64-desktop.tar.gz',
+        'asset_name': 'xenterm-v0.8.0-linux-x86_64-desktop.tar.gz',
+        'asset_size': 1000,
+        'asset_sha256': 'ab' * 32,
+      },
+      startUpdateDownload: () async {
+        starts++;
+        return true;
+      },
+      updateDownloadStatus: () async {
+        statusReads++;
+        if (statusReads == 1) {
+          return {
+            'state': 'downloading',
+            'received': 400,
+            'total': 1000,
+            'path': null,
+            'error': null,
+          };
+        }
+        return {
+          'state': 'ready',
+          'received': 1000,
+          'total': 1000,
+          'path': assetPath,
+          'error': null,
+        };
+      },
+      installUpdate: () async {
+        installs++;
+        return {'ok': true, 'message': installMessage};
+      },
+      exitApp: (code) => exitCode = code,
+    );
+
+    await tester.tap(find.text('About').last);
+    await tester.pumpAndSettle();
+    final checkNow = find.byKey(const ValueKey('setting-update-check-now'));
+    await tester.ensureVisible(checkNow);
+    await tester.pumpAndSettle();
+    await tester.tap(checkNow);
+    await tester.pumpAndSettle();
+
+    final download = find.byKey(const ValueKey('setting-update-download'));
+    await tester.ensureVisible(download);
+    await tester.pumpAndSettle();
+    expect(download, findsOneWidget);
+    await tester.tap(download);
+    await tester.pump();
+    await tester.pump();
+    expect(starts, 1);
+    expect(find.text('Downloading the update…'), findsOneWidget);
+    expect(find.textContaining('400 B / 1000 B · 40%'), findsOneWidget);
+
+    // The 1s poll timer fetches the second snapshot: ready.
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pump();
+    expect(statusReads, greaterThanOrEqualTo(2));
+    final install = find.byKey(const ValueKey('setting-update-install'));
+    await tester.ensureVisible(install);
+    await tester.pumpAndSettle();
+    expect(install, findsOneWidget);
+    expect(find.textContaining(assetPath), findsOneWidget);
+    await tester.tap(install);
+    await tester.pump();
+    expect(installs, 1);
+    // The injected exit hook keeps the test process alive while still proving
+    // the Windows/macOS path exits with 0 after the install message.
+    await tester.pump(const Duration(milliseconds: 700));
+    expect(exitCode, 0);
+    expect(find.text(installMessage), findsOneWidget);
+  });
+
+  testWidgets('a failed update download shows the error and can retry', (
+    tester,
+  ) async {
+    SharedPreferences.setMockInitialValues({});
+    final fonts = AppFonts();
+    addTearDown(fonts.dispose);
+    final controller = CoreSettingsController()
+      ..settings = const CoreSettings()
+      ..loaded = true;
+    addTearDown(controller.dispose);
+    var starts = 0;
+
+    await _pumpAtWindow(
+      tester,
+      const Size(1280, 1000),
+      fonts: fonts,
+      controller: controller,
+      checkForUpdate: () async => {
+        'ok': true,
+        'current': 'xt-v0.7.3',
+        'latest': 'xt-v0.8.0',
+        'available': true,
+        'url': 'https://github.com/ixbaicn/XenTerm/releases/tag/v0.8.0',
+        'message': 'A newer version is available',
+        'download_url':
+            'https://github.com/ixbaicn/XenTerm/releases/download/v0.8.0/'
+            'xenterm-v0.8.0-windows-x86_64.msi',
+        'asset_name': 'xenterm-v0.8.0-windows-x86_64.msi',
+        'asset_size': 1000,
+        'asset_sha256': 'ab' * 32,
+      },
+      startUpdateDownload: () async {
+        starts++;
+        return true;
+      },
+      updateDownloadStatus: () async => {
+        'state': 'failed',
+        'received': 120,
+        'total': 1000,
+        'path': null,
+        'error': 'network down',
+      },
+    );
+
+    await tester.tap(find.text('About').last);
+    await tester.pumpAndSettle();
+    final checkNow = find.byKey(const ValueKey('setting-update-check-now'));
+    await tester.ensureVisible(checkNow);
+    await tester.pumpAndSettle();
+    await tester.tap(checkNow);
+    await tester.pumpAndSettle();
+
+    final download = find.byKey(const ValueKey('setting-update-download'));
+    await tester.ensureVisible(download);
+    await tester.pumpAndSettle();
+    await tester.tap(download);
+    await tester.pump();
+    await tester.pump();
+    expect(starts, 1);
+    expect(find.text('network down'), findsOneWidget);
+    final retry = find.byKey(const ValueKey('setting-update-download'));
+    expect(retry, findsOneWidget);
+    await tester.tap(retry);
+    await tester.pump();
+    await tester.pump();
+    expect(starts, 2);
+    // The release page stays available for the manual path.
+    expect(
+      find.textContaining(
+        'https://github.com/ixbaicn/XenTerm/releases/tag/v0.8.0',
+      ),
+      findsOneWidget,
+    );
   });
 
   testWidgets('a password draft typed during the save is kept', (tester) async {

@@ -325,6 +325,9 @@ async fn run_sftp(
 
     // Open a dedicated SSH connection for SFTP.
     let config = Arc::new(client::Config {
+        // File operations are small request/response packets; Nagle would add
+        // an ACK round trip to each one (same reason as the shell connection).
+        nodelay: true,
         // Keep the idle SFTP connection alive (#160). Without a keepalive, an idle
         // SFTP connection (no file ops for a while) gets silently dropped by
         // NAT / firewall / server idle timeouts; afterwards every operation fails

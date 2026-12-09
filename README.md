@@ -243,7 +243,8 @@ if a key later changes.
 ### Terminal
 
 - **Full VT/ANSI emulation** — `htop`, `btop`, `vim`, `tmux` and friends render
-  correctly full-screen, over a 100,000-line scrollback.
+  correctly full-screen, over a 100,000-line scrollback with a draggable
+  scrollbar (wheel and Shift+PageUp/PageDown also work).
 - **Command bar** — an optional bottom bar for sending whole commands, with a
   persisted history (↑/↓ to recall, clear on demand) and a Settings → Terminal toggle.
 - **Desktop interactions** — right-click menus on hosts, files, tabs, logs and
@@ -293,8 +294,17 @@ if a key later changes.
 
 ### Interface and theme
 
-- **Update check** — Settings → About can check GitHub Releases on demand;
-  with automatic checks enabled, a newer build is announced at startup.
+- **Update check and one-click update** — Settings → About checks GitHub
+  Releases on demand; with automatic checks enabled, a newer build is announced
+  at startup. For a newer build XenTerm picks the release asset built for the
+  running platform and architecture, downloads it in the background with a
+  progress bar, verifies the release's SHA-256 digest, then installs it with the
+  platform's native mechanism: `msiexec /i … /passive /norestart` for the
+  Windows MSI, an in-place `/Applications/XenTerm.app` replacement (backup and
+  rollback included) on macOS, and the bundle's `install-linux.sh` on Linux
+  (per-user install, `pkexec` for a system install, apt/dpkg for a `.deb`, or an
+  executable AppImage). When a release has no matching package, the card says
+  so and keeps the release-page link for a manual download.
 
 - **One window, one working set** — a navigation rail with Home, Keychain, Tunnels,
   Snippets, Known Hosts and Logs, a settings page, and title-bar tabs for every open

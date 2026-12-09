@@ -77,8 +77,19 @@ crates/xenterm/
    `clearCommandHistory`（核心侧是内存操作加一次落盘，耗时可接受），**没有**使用
    `Isolate.run`；`push` 失败时命令栏在输入框下方单独提示，且不会重发命令；`clear`
    失败时保留现有历史列表。
-   `Isolate.run` 只用于 WebDAV 手动同步（`xenterm_webdav_sync`）与更新检查
-   （`xenterm_check_update`）这类网络/磁盘慢操作，结果以 JSON 返回。
+   `Isolate.run` 只用于 WebDAV 手动同步（`xenterm_webdav_sync`）与更新这类网络/磁盘慢操作，
+   结果以 JSON 返回。
+7. 更新的一条龙由三个函数组成，URL 与安装路径都不经过界面：
+   - `xenterm_check_update() -> *mut c_char`：JSON，除 `current/latest/available/url/message`
+     外还返回本次可下载的 `download_url`、`asset_name`、`asset_size`、`asset_sha256`（无可安装
+     产物时为空），核心同时把它保存为后续下载的唯一来源。
+   - `xenterm_update_download_start() -> i32`：无参数，启动核心线程下载上次检查选中的产物；
+     `1` 表示已开始。进度与结果用 `xenterm_update_download_status() -> *mut c_char` 轮询：
+     `{"state":"idle|downloading|ready|failed","received","total","path","error"}`（进程内内存
+     快照，可 1 秒轮询一次）。
+   - `xenterm_update_install() -> *mut c_char`：校验下载文件的大小与 SHA-256 后按平台安装，
+     返回 `{"ok":true,"message":...}` 或 `{"ok":false,"error":...}`；Windows 启动 MSI 后由界
+     面退出进程、macOS 替换 App bundle、Linux 执行包内安装脚本/包管理器。
 
 SFTP 是同一模式的第二条通道：`xenterm_sftp_start/version/snapshot/list/refresh/
 download/upload/mkdir/delete/toggle_tree/close/answer_prompt`，目录树与传输进度都在
