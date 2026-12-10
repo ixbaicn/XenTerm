@@ -396,12 +396,13 @@ jobs:
           cache: true
       # A device build needs a Development Team and provisioning profile, which
       # a public runner does not have. The simulator build compiles the same
-      # Dart code and links the same Rust static library for arm64 iOS.
+      # Dart code and links the same Rust static library (arm64 iOS); it has to
+      # be a debug build because release mode is not supported on the simulator.
       - name: Build the iOS simulator app
         working-directory: apps/xenterm
         run: |
           flutter pub get
-          flutter build ios --release --simulator
+          flutter build ios --debug --simulator
       - name: Package Runner.app
         run: |
           cd apps/xenterm/build/ios/iphonesimulator

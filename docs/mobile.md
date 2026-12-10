@@ -62,8 +62,8 @@ flutter build apk --release --split-per-abi
 rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
 cd apps/xenterm
 # 真机安装需要 Development Team 与 Provisioning Profile；没有签名身份时
-# 用模拟器构建验证编译与静态库链接：
-flutter build ios --release --simulator
+# 用模拟器 debug 构建验证编译与静态库链接（模拟器不支持 release）：
+flutter build ios --debug --simulator
 ```
 
 Xcode 的 `Build Rust Bridge` 阶段（`Runner.xcodeproj`）在编译前运行
@@ -77,9 +77,9 @@ CI 只产出未签名的 `Runner.app`；上架需要 Apple Developer 账号与 P
 
 - `Android build`：Ubuntu + JDK 21 + NDK 28 + 三个 Rust target，
   `flutter build apk --release --split-per-abi`，上传 `android-apk`。
-- `iOS build (simulator)`：macOS 15 + `flutter build ios --release --simulator`，
-  上传 `ios-app`（Runner.app 的 zip）。真机签名构建需要 Development Team，
-  公开 runner 没有签名身份。
+- `iOS build (simulator)`：macOS 15 + `flutter build ios --debug --simulator`，
+  上传 `ios-app`（Runner.app 的 zip）。模拟器只支持 debug；真机签名构建需要
+  Development Team，公开 runner 没有签名身份。
 
 ## 已知限制
 
