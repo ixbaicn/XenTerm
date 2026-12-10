@@ -246,6 +246,7 @@
 			);
 			name = "Build Rust Bridge";
 			outputPaths = (
+				"$(SRCROOT)/Frameworks/libxenterm_bridge.a",
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
