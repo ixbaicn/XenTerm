@@ -41,7 +41,6 @@ anyhow = "1"
 thiserror = "1"
 directories = "5"
 chrono = { version = "0.4", features = ["serde"] }
-sysinfo = "0.33"
 uuid = { version = "1", features = ["v4", "serde"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "io-util", "net", "time", "fs", "signal"] }
 # russh 0.61.2 fixes RUSTSEC-2026-0154 (unbounded ssh-agent frame allocation;
@@ -117,6 +116,11 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 
 # Use jemalloc on Unix-like desktop/mobile targets. Unsupported targets keep
 # Rust's portable System allocator without pulling in platform dependencies.
+# Local resource sampling (CPU/memory/disks/networks). Not available on iOS:
+# the aarch64-apple-ios libc does not expose the Mach APIs sysinfo uses.
+[target.'cfg(not(target_os = "ios"))'.dependencies]
+sysinfo = "0.33"
+
 [target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd", target_os = "dragonfly"))'.dependencies]
 jemallocator = "0.5"
 
