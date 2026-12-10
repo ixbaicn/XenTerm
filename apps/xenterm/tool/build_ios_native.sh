@@ -46,7 +46,7 @@ mkdir -p "$OUT_DIR"
 
 build_target() {
   local triple="$1"
-  local args=(build -p xenterm-bridge --no-default-features --target "$triple")
+  local args=(build --locked -p xenterm-bridge --no-default-features --target "$triple")
   [[ "$PROFILE" == "release" ]] && args+=(--release)
   echo "==> cargo ${args[*]}"
   cargo "${args[@]}"

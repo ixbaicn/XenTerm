@@ -828,6 +828,17 @@ class _TerminalViewState extends State<TerminalView>
     );
   }
 
+  /// A tap on the grid focuses the right thing: the IME on mobile (the
+  /// terminal can only receive text through it) and the hardware-key handler
+  /// on desktop.
+  void _onTerminalTap() {
+    if (isMobilePlatform) {
+      _imeKey.currentState?.show();
+      return;
+    }
+    _focus.requestFocus();
+  }
+
   void _onPointerDown(PointerDownEvent event) {
     _focus.requestFocus();
     // Touch: a tap on the grid is how the soft keyboard is summoned.
@@ -1219,7 +1230,7 @@ class _TerminalViewState extends State<TerminalView>
                       ],
                       child: GestureDetector(
                         behavior: HitTestBehavior.opaque,
-                        onTap: _focus.requestFocus,
+                        onTap: _onTerminalTap,
                         child: _TerminalCanvas(
                           frame: _frame,
                           search: _searchQuery,

@@ -26,6 +26,7 @@ import '../platform/platform.dart';
 /// store is first touched. Desktop leaves it null and keeps the portable-first
 /// resolution.
 String? _coreDataDir;
+String? _coreDataDirError;
 
 /// Resolves the mobile data directory once, before any core-backed screen
 /// loads. Desktop keeps the existing portable/system directory logic.
@@ -34,20 +35,43 @@ Future<void> prepareCoreStorage() async {
   try {
     final directory = await getApplicationSupportDirectory();
     _coreDataDir = directory.path;
-  } catch (_) {
-    // No plugin support (tests) or an unwritable sandbox: the bridge reports
-    // the storage error to the screen that needs it.
+    _coreDataDirError = null;
+  } catch (error) {
+    // The sandbox path is the only writable location on mobile: falling back
+    // to the portable-first default would scatter data into a directory the
+    // app cannot own, so the failure is remembered and every core call below
+    // reports it instead of reading/writing the wrong profile.
     _coreDataDir = null;
+    _coreDataDirError = '$error';
   }
 }
 
 /// Runs [body] on a worker isolate with the bridge loaded and, on mobile, the
 /// app sandbox pinned as the data directory before the store is touched.
+///
+/// The pin is process-wide state in Rust, not per isolate, so every isolate
+/// that touches the core repeats it after loading its own bridge instance.
 Future<T> _coreIsolate<T>(T Function(NativeBridge bridge) body) {
   final dataDir = _coreDataDir;
-  return _coreIsolate((bridge) {
-    if (dataDir != null) {
-      bridge.setDataDir(dataDir);
+  final dataDirError = _coreDataDirError;
+  final requiresDataDir = isMobilePlatform;
+  return Isolate.run(() {
+    final bridge = NativeBridge.tryLoad();
+    if (bridge == null) {
+      throw NativeBridgeError(NativeBridge.unavailableMessage());
+    }
+    if (requiresDataDir) {
+      if (dataDir == null) {
+        throw NativeBridgeError(
+          'The app data directory could not be resolved'
+          '${dataDirError == null ? '' : ': $dataDirError'}',
+        );
+      }
+      if (!bridge.setDataDir(dataDir)) {
+        throw NativeBridgeError(
+          'The app data directory could not be pinned: $dataDir',
+        );
+      }
     }
     return body(bridge);
   });

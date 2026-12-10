@@ -7,6 +7,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:xenterm_app/bridge/native_bridge.dart' show CoreSettings;
 import 'package:xenterm_app/data/hosts.dart';
 import 'package:xenterm_app/main.dart';
+import 'package:xenterm_app/platform/platform.dart';
 import 'package:xenterm_app/screens/settings/settings_screen.dart';
 import 'package:xenterm_app/shell/root_shell.dart';
 import 'package:xenterm_app/terminal/core_settings.dart';
@@ -53,6 +54,72 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('toggle-sidebar')));
     await tester.pumpAndSettle();
     expect(tester.getSize(find.byKey(const ValueKey('nav-rail'))).width, 0);
+  });
+
+  testWidgets('mobile: the rail is an overlay drawer that closes on select', (
+    tester,
+  ) async {
+    debugPlatformOverride = true;
+    addTearDown(() => debugPlatformOverride = null);
+    _useWindow(tester, const Size(390, 844));
+    await tester.pumpWidget(XenTermApp(hostsLoader: () async => kSampleHosts));
+    await tester.pumpAndSettle();
+
+    // Closed by default: no persistent rail squeezes the terminal width.
+    expect(find.byKey(const ValueKey('mobile-rail-drawer')), findsNothing);
+
+    await tester.tap(find.byKey(const ValueKey('toggle-sidebar')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('mobile-rail-drawer')), findsOneWidget);
+    expect(find.byKey(const ValueKey('mobile-rail-scrim')), findsOneWidget);
+    expect(find.text('Keychain').hitTestable(), findsOneWidget);
+
+    // Choosing a destination dismisses the drawer and its scrim.
+    await tester.tap(find.text('Keychain').hitTestable());
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('mobile-rail-drawer')), findsNothing);
+    expect(find.byKey(const ValueKey('mobile-rail-scrim')), findsNothing);
+  });
+
+  testWidgets('mobile: tapping the terminal keeps the IME focused', (
+    tester,
+  ) async {
+    debugPlatformOverride = true;
+    addTearDown(() => debugPlatformOverride = null);
+    _useWindow(tester, const Size(390, 844));
+    await tester.pumpWidget(XenTermApp(hostsLoader: () async => kSampleHosts));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('gateway-test02'));
+    await tester.pumpAndSettle();
+
+    final ime = find.byKey(const ValueKey('terminal-ime-field'));
+    expect(ime, findsOneWidget);
+
+    // A completed tap (press + release) must leave the IME as the primary
+    // focus; grabbing the terminal's hardware-key focus node instead would
+    // close the platform input connection right after opening it.
+    final view = tester.getTopLeft(find.byKey(const ValueKey('terminal-view')));
+    // A corner of the grid, clear of the centred "bridge unavailable" card.
+    await tester.tapAt(view + const Offset(24, 140));
+    await tester.pumpAndSettle();
+    final focus = tester.binding.focusManager.primaryFocus;
+    expect(focus?.debugLabel, 'terminal-ime');
+  });
+
+  testWidgets('mobile: tapping the scrim closes the drawer', (tester) async {
+    debugPlatformOverride = true;
+    addTearDown(() => debugPlatformOverride = null);
+    _useWindow(tester, const Size(390, 844));
+    await tester.pumpWidget(XenTermApp(hostsLoader: () async => kSampleHosts));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const ValueKey('toggle-sidebar')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('mobile-rail-drawer')), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('mobile-rail-scrim')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('mobile-rail-drawer')), findsNothing);
   });
 
   testWidgets('a wide window keeps the rail open by default', (tester) async {

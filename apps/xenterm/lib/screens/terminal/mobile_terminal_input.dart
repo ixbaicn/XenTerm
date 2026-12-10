@@ -40,9 +40,21 @@ class MobileTerminalInput extends StatefulWidget {
 }
 
 class MobileTerminalInputState extends State<MobileTerminalInput> {
-  final TextEditingController _controller = TextEditingController();
+  /// A zero-width character kept at the front of the field.
+  ///
+  /// A soft-keyboard Backspace removes the last character of the field; when
+  /// the field is empty there is nothing to remove and the IME reports no
+  /// change, so a shell could never receive DEL. The sentinel keeps the field
+  /// non-empty, and its deletion is the signal for "backspace on empty".
+  static const String _sentinel = '\u200b';
+
+  final TextEditingController _controller = TextEditingController(
+    text: _sentinel,
+  );
   final FocusNode _focus = FocusNode(debugLabel: 'terminal-ime');
-  String _last = '';
+
+  /// The text already sent to the PTY (sentinel excluded).
+  String _sent = '';
   bool _ctrl = false;
 
   bool get ctrl => _ctrl;
@@ -55,7 +67,9 @@ class MobileTerminalInputState extends State<MobileTerminalInput> {
   /// Opens the soft keyboard (terminal tap on mobile).
   void show() {
     if (!_focus.hasFocus) _focus.requestFocus();
-    _controller.selection = const TextSelection.collapsed(offset: 0);
+    _controller.selection = TextSelection.collapsed(
+      offset: _controller.text.length,
+    );
     SystemChannels.textInput.invokeMethod<void>('TextInput.show');
   }
 
@@ -84,36 +98,70 @@ class MobileTerminalInputState extends State<MobileTerminalInput> {
 
   void _onChanged(String value) {
     final editing = _controller.value;
-    // Mid-composition text is not a committed keystroke yet.
+    // Mid-composition text is not a committed keystroke yet: sending pinyin
+    // letters before the candidate is picked would reach the shell as garbage.
+    // The baseline stays at what was last committed, so the commit is diffed
+    // against it once composition ends.
     if (editing.composing.isValid && !editing.composing.isCollapsed) {
-      _last = value;
       return;
     }
-    final previous = _last;
-    if (value.length > previous.length && value.startsWith(previous)) {
-      final appended = value.substring(previous.length);
-      for (final rune in appended.runes) {
-        widget.onBytes(_encodeRune(rune, _ctrl));
-      }
-    } else if (value.length < previous.length) {
-      final deleted = previous.length - value.length;
+
+    var buffer = value.replaceAll(_sentinel, '');
+    // Backspace with an empty buffer deletes the sentinel: that is the IME's
+    // only observable signal for "delete one character past the buffer".
+    if (!value.contains(_sentinel)) {
+      buffer = '';
+      _controller.value = const TextEditingValue(
+        text: _sentinel,
+        selection: TextSelection.collapsed(offset: 1),
+      );
+      widget.onBytes(const [0x7f]);
+      _sent = '';
+      return;
+    }
+
+    final sentRunes = _sent.runes.toList(growable: false);
+    final bufferRunes = buffer.runes.toList(growable: false);
+    var common = 0;
+    while (common < sentRunes.length &&
+        common < bufferRunes.length &&
+        sentRunes[common] == bufferRunes[common]) {
+      common++;
+    }
+    // Count grapheme deletions in code points, not UTF-16 units: deleting one
+    // emoji (two code units) is still one Backspace for the terminal.
+    final deleted = sentRunes.length - common;
+    if (deleted > 0) {
       widget.onBytes(List<int>.filled(deleted, 0x7f));
     }
-    _last = value;
-    // The field has to keep the text: a soft-keyboard backspace deletes from
-    // it, and clearing after every keystroke would make Backspace a no-op. The
-    // field is invisible — the terminal paints the echo — so this is only an
-    // input buffer. Trim it before it grows without bound.
+    for (var index = common; index < bufferRunes.length; index++) {
+      widget.onBytes(_encodeRune(bufferRunes[index], _ctrl));
+    }
+    _sent = buffer;
+
+    // Keep the buffer bounded; the sentinel and the baseline start over.
     if (value.length > 4096) {
-      _controller.value = TextEditingValue.empty;
-      _last = '';
+      _controller.value = const TextEditingValue(
+        text: _sentinel,
+        selection: TextSelection.collapsed(offset: 1),
+      );
+      _sent = '';
     }
   }
 
+  /// Turns a typed character into the bytes a PTY expects.
+  ///
+  /// Ctrl+letter is the classic `& 0x1f` control code; Ctrl+@ is NUL and
+  /// Ctrl+? is DEL, matching the hardware-keyboard encoding in the terminal
+  /// view (both are the two cases `& 0x1f` gets wrong).
   static List<int> _encodeRune(int rune, bool ctrl) {
-    if (ctrl && rune >= 0x40 && rune <= 0x7f) {
-      final upper = rune & 0x1f;
-      return [upper == 0 ? 0x7f : upper];
+    if (ctrl) {
+      if (rune == 0x40) return const [0x00]; // Ctrl+@
+      if (rune == 0x3f) return const [0x7f]; // Ctrl+?
+      if (rune == 0x20) return const [0x00]; // Ctrl+Space
+      if ((rune >= 0x41 && rune <= 0x5f) || (rune >= 0x61 && rune <= 0x7a)) {
+        return [rune & 0x1f];
+      }
     }
     if (rune == 0x0d || rune == 0x0a) return [13];
     return utf8.encode(String.fromCharCode(rune));
@@ -249,11 +297,13 @@ class _MobileKeyBarState extends State<MobileKeyBar> {
             ], key: const ValueKey('mobile-key-end')),
             _key('PgUp', const [
               27,
+              91,
               53,
               126,
             ], key: const ValueKey('mobile-key-pgup')),
             _key('PgDn', const [
               27,
+              91,
               54,
               126,
             ], key: const ValueKey('mobile-key-pgdn')),

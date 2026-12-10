@@ -54,6 +54,36 @@ pub(crate) fn start_session_in_tab(tab_id: &str, session: Session, ctx: &Connect
             return;
         }
     };
+    // The desktop build can be compiled without one of the local backends
+    // (the mobile build disables both): report the unsupported kind through the
+    // same closed event the transport errors use instead of naming a module
+    // that was compiled out.
+    #[cfg(not(feature = "local-pty"))]
+    if session.kind == SessionKind::Local {
+        if let Ok(route) = ctx.route.lock() {
+            route.sink.deliver_for_generation(
+                tab_id,
+                monitor_generation,
+                vec![SessionEvent::Closed(
+                    "local shell sessions are not available in this build".to_string(),
+                )],
+            );
+        }
+        return;
+    }
+    #[cfg(not(feature = "serial"))]
+    if session.kind == SessionKind::Serial {
+        if let Ok(route) = ctx.route.lock() {
+            route.sink.deliver_for_generation(
+                tab_id,
+                monitor_generation,
+                vec![SessionEvent::Closed(
+                    "serial sessions are not available in this build".to_string(),
+                )],
+            );
+        }
+        return;
+    }
     let (handle, rx) = match session.kind {
         SessionKind::Ssh => spawn_session(
             ctx.runtime.handle(),
@@ -63,6 +93,7 @@ pub(crate) fn start_session_in_tab(tab_id: &str, session: Session, ctx: &Connect
             initial_cols,
             initial_rows,
         ),
+        #[cfg(feature = "serial")]
         SessionKind::Serial => crate::terminal::serial::spawn_serial_session(
             ctx.runtime.handle(),
             tab_id.to_string(),
@@ -75,6 +106,7 @@ pub(crate) fn start_session_in_tab(tab_id: &str, session: Session, ctx: &Connect
             initial_cols,
             initial_rows,
         ),
+        #[cfg(feature = "local-pty")]
         SessionKind::Local => crate::terminal::local::spawn_local_session(
             ctx.runtime.handle(),
             tab_id.to_string(),
@@ -82,6 +114,8 @@ pub(crate) fn start_session_in_tab(tab_id: &str, session: Session, ctx: &Connect
             initial_cols,
             initial_rows,
         ),
+        #[cfg(not(all(feature = "serial", feature = "local-pty")))]
+        _ => unreachable!("unavailable session kinds are rejected above"),
     };
     let terminal_reply_tx = handle.commands.clone();
     // Asked of the caller rather than of the window: this path is framework-neutral

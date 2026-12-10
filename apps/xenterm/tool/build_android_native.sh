@@ -99,7 +99,7 @@ for abi in ${ABIS//,/ }; do
   export "AR_${triple//-/_}=$AR"
   export "CARGO_TARGET_${key}_LINKER=$clang"
   echo "==> cargo build $PROFILE for $abi ($triple)"
-  cargo_args=(build -p xenterm-bridge --no-default-features --target "$triple")
+  cargo_args=(build --locked -p xenterm-bridge --no-default-features --target "$triple")
   [[ "$PROFILE" == "release" ]] && cargo_args+=(--release)
   cargo "${cargo_args[@]}"
   dest="$REPO_ROOT/apps/xenterm/android/app/src/main/jniLibs/$abi"

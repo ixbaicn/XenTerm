@@ -190,6 +190,79 @@ mod tests {
     fn args(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| s.to_string()).collect()
     }
+
+    const CHILD_DIR_ENV: &str = "XENTERM_PROFILE_CHILD_DIR";
+    const CHILD_MODE_ENV: &str = "XENTERM_PROFILE_CHILD_MODE";
+    const CHILD_TEST: &str =
+        "config::config::profile::tests::configure_explicit_data_dir_child";
+
+    fn run_child(directory: &Path, mode: &str) -> std::process::Output {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([CHILD_TEST, "--exact", "--nocapture"])
+            .env(CHILD_DIR_ENV, directory)
+            .env(CHILD_MODE_ENV, mode)
+            .output()
+            .expect("spawn profile child")
+    }
+
+    /// The data-directory pin is a process-wide OnceLock, so the contract is
+    /// verified in child processes: pinning success (and idempotence) and
+    /// failure on a path that cannot be a profile.
+    #[test]
+    fn configure_explicit_data_dir_child() {
+        let Some(directory) = std::env::var_os(CHILD_DIR_ENV) else {
+            return;
+        };
+        let directory = PathBuf::from(directory);
+        let mode = std::env::var(CHILD_MODE_ENV).unwrap();
+        match mode.as_str() {
+            "pin" => {
+                configure_explicit_data_dir(&directory).unwrap();
+                assert!(has_explicit_data_dir());
+                // A second call is the embedder repeating its startup step.
+                configure_explicit_data_dir(&directory).unwrap();
+            }
+            "reject" => {
+                assert!(configure_explicit_data_dir(&directory).is_err());
+                assert!(!has_explicit_data_dir());
+            }
+            other => panic!("unknown child mode: {other}"),
+        }
+    }
+
+    #[test]
+    fn explicit_data_dir_pins_an_existing_directory() {
+        let directory = std::env::temp_dir().join(format!(
+            "xenterm-explicit-profile-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let output = run_child(&directory, "pin");
+        let _ = std::fs::remove_dir_all(&directory);
+        assert!(
+            output.status.success(),
+            "child failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn explicit_data_dir_rejects_a_file_path() {
+        let file = std::env::temp_dir().join(format!(
+            "xenterm-explicit-profile-file-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&file);
+        std::fs::write(&file, b"not a directory").unwrap();
+        let output = run_child(&file, "reject");
+        let _ = std::fs::remove_file(&file);
+        assert!(
+            output.status.success(),
+            "child failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
     #[test]
     fn explicit_directory_precedes_environment_and_preserves_command_arguments() {
         let a = args(&[

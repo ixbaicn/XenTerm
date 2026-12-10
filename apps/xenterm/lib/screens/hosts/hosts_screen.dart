@@ -1151,7 +1151,9 @@ class _HostsScreenState extends State<HostsScreen> {
                 host: _drawerHost!,
                 hosts: _hosts,
                 onClose: _closeDrawer,
-                onSwitchToSerial: _drawerHost!.id.isEmpty
+                // Serial sessions only exist in the desktop build; the mobile
+                // connection-type picker must not offer them.
+                onSwitchToSerial: isDesktopPlatform && _drawerHost!.id.isEmpty
                     ? _switchDraftToSerial
                     : null,
                 onKindChanged: _drawerHost!.id.isEmpty

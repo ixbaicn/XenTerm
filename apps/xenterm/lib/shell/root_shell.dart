@@ -302,6 +302,9 @@ class _RootShellState extends State<RootShell> {
         // in the title bar brings them back.
         _activeHostId = null;
         _terminalSftp = false;
+        // The mobile rail is an overlay drawer: choosing a destination has to
+        // dismiss it and its scrim, unlike the persistent desktop rail.
+        if (isMobilePlatform) _railUserChoice = false;
       }),
     );
     if (isMobilePlatform) {
@@ -311,6 +314,7 @@ class _RootShellState extends State<RootShell> {
           if (railOpen) ...[
             Positioned.fill(
               child: GestureDetector(
+                key: const ValueKey('mobile-rail-scrim'),
                 behavior: HitTestBehavior.opaque,
                 onTap: () => setState(() => _railUserChoice = false),
                 child: const ColoredBox(color: Color(0x99000000)),
@@ -321,7 +325,11 @@ class _RootShellState extends State<RootShell> {
               top: 0,
               bottom: 0,
               width: XtMetrics.navRailWidth,
-              child: ColoredBox(color: XtColors.chrome(context), child: rail),
+              child: ColoredBox(
+                key: const ValueKey('mobile-rail-drawer'),
+                color: XtColors.chrome(context),
+                child: rail,
+              ),
             ),
           ],
         ],
