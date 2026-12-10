@@ -47,3 +47,29 @@ kotlin {
 flutter {
     source = "../.."
 }
+
+// ── Rust bridge ────────────────────────────────────────────────────────────
+// The core lives in Rust; `tool/build_android_native.sh` cross-compiles it with
+// the NDK and stages `jniLibs/<abi>/libxenterm_bridge.so` before Gradle packages
+// the APK. The Dart side opens that library by name (see
+// lib/bridge/native_bridge.dart), so it has to be inside the APK.
+val buildRustBridge by tasks.registering(Exec::class) {
+    group = "build"
+    description = "Cross-compiles the Rust core into jniLibs for the target ABIs"
+
+    val appDir = project.projectDir          // apps/xenterm/android/app
+    val desktopDir = appDir.parentFile.parentFile // apps/xenterm
+    workingDir = desktopDir
+
+    commandLine("bash", "tool/build_android_native.sh", "--release")
+
+    // The NDK is located from ANDROID_SDK_ROOT/ANDROID_HOME by the script
+    // itself (AGP 9 deprecates reading it off the android extension here).
+    environment("CARGO_TARGET_DIR", layout.buildDirectory.dir("cargo-target").get().asFile.absolutePath)
+}
+
+tasks.configureEach {
+    if (name == "preBuild") {
+        dependsOn(buildRustBridge)
+    }
+}

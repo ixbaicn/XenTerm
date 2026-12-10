@@ -1,0 +1,90 @@
+# 移动端（Android / iOS）预览
+
+## 定位
+
+移动端复用同一套 Rust 核心与 Flutter UI：SSH / Telnet / SFTP、会话库、密钥、
+Known Hosts、日志、快捷命令与资源监控都是共享代码。差异只在窗口与输入：
+
+| | 桌面 | 移动 |
+| --- | --- | --- |
+| 窗口 | 自绘标题栏、拖拽/最小化/最大化、窗口管理器 | 无，使用系统 SafeArea |
+| 导航 | 左侧 182px 导航栏 | 汉堡按钮 + 覆盖式抽屉 |
+| 输入 | 硬件键盘（`HardwareKeyboard`） | 软键盘（IME）+ 终端按键条（Esc/Tab/Ctrl/方向键…） |
+| 菜单 | 右键 | 长按 |
+| 更新 | GitHub Releases 一键下载安装 | 走应用商店（一键更新入口隐藏） |
+| 会话类型 | SSH / Telnet / 本地 Shell / 串口 | SSH / Telnet（本地 Shell、串口无 PTY/串口后端） |
+| MCP / WebDAV | 可用 | 桌面专属功能，界面给出说明 |
+
+当前里程碑目标是 **可构建、可连接 SSH 终端与 SFTP 的预览版**，尚未配置签名、商店
+发布与真机回归。
+
+## 架构
+
+```
+Flutter (Dart) ──dart:ffi──> libxenterm_bridge
+                               ├─ Android: .so（jniLibs/<abi>）
+                               └─ iOS: .a 静态库链接进 Runner，DynamicLibrary.process()
+                                      ↓
+                               Rust 核心 (crates/xenterm)
+```
+
+- Rust 侧：`crates/xenterm` 的特性 `local-pty` / `serial` 只在桌面构建开启；移动端用
+  `--no-default-features` 构建 `xenterm-bridge`，因此不编译 `portable-pty`（termios 无
+  Android 后端）、`serialport`、MCP 服务与系统钥匙串后端。凭据使用 profile 文件内的
+  加密存储（移动端数据目录由 `path_provider` 指定并通过 `xenterm_set_data_dir` pin 住）。
+- Dart 侧：`lib/platform/platform.dart` 统一平台判断；`window_manager` 只在桌面调用；
+  移动端数据目录在 `prepareCoreStorage()` 中解析，并在每个工作 isolate 里于首次访问
+  store 之前 pin 住。
+
+## 构建
+
+### Android
+
+前置：JDK 17+、Android SDK（platform 36、build-tools 36）、NDK 28.2.13676358，
+以及 Rust 的 Android targets：
+
+```bash
+rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+export ANDROID_SDK_ROOT=/path/to/android-sdk
+cd apps/xenterm
+flutter build apk --release --split-per-abi
+```
+
+`android/app/build.gradle.kts` 在 `preBuild` 前执行 `tool/build_android_native.sh`，
+用 NDK 交叉编译 `xenterm-bridge` 并把 `libxenterm_bridge.so` 放进
+`jniLibs/<abi>/`，APK 因此自带核心。只想验证 Rust 侧时可单独运行该脚本。
+
+### iOS
+
+前置：macOS + Xcode 命令行工具、Rust targets：
+
+```bash
+rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
+cd apps/xenterm
+flutter build ios --release --no-codesign
+```
+
+Xcode 的 `Build Rust Bridge` 阶段（`Runner.xcodeproj`）在编译前运行
+`tool/build_ios_native.sh`，把静态库写入 `ios/Frameworks/libxenterm_bridge.a` 并以
+`-force_load` 链接；Dart 端用 `DynamicLibrary.process()` 取符号。未配置签名，
+CI 只产出未签名的 `Runner.app`；上架需要 Apple Developer 账号与 Provisioning。
+
+### CI
+
+`.github/workflows/ci.yml` 新增两个作业（与桌面并行）：
+
+- `Android build`：Ubuntu + JDK 21 + NDK 28 + 三个 Rust target，
+  `flutter build apk --release --split-per-abi`，上传 `android-apk`。
+- `iOS build (unsigned)`：macOS 15 + `flutter build ios --release --no-codesign`，
+  上传 `ios-app`（Runner.app 的 zip）。
+
+## 已知限制
+
+- 没有模拟器/真机自动化测试；CI 只验证编译与打包。
+- 软键盘输入通过 `TextInputClient` + 差异发送实现：组合输入（拼音/日文）在候选词
+  确认后才发送，删改按 DEL 发送；尚未覆盖所有 IME 边界（例如部分输入法的长按删词）。
+- 终端缺少鼠标追踪场景（触屏不做 hover），但点击/拖动仍按网格上报给请求鼠标的 TUI。
+- 本地 Shell、串口、WSL、一键更新、MCP 服务、WebDAV 同步为桌面专属，移动端隐藏或
+  显示“仅桌面可用”。
+- Android release 仍使用 debug 签名（模板默认）；发布前需要配置 keystore。
+- iOS 未设置 App Group/钥匙串访问组，凭据保存在应用沙盒内的加密 profile 中。

@@ -293,10 +293,22 @@ impl TerminalSession {
     ) -> Result<Arc<TerminalSession>, String> {
         let tab_id = session.id.clone();
         let is_local = session.kind == SessionKind::Local;
+        // Desktop-only session kinds are feature-gated: a build without them
+        // (the mobile app) reports a clear error instead of compiling code it
+        // cannot run.
+        #[cfg(not(feature = "local-pty"))]
+        if session.kind == SessionKind::Local {
+            return Err("local shell sessions are not available in this build".to_string());
+        }
+        #[cfg(not(feature = "serial"))]
+        if session.kind == SessionKind::Serial {
+            return Err("serial sessions are not available in this build".to_string());
+        }
         let (handle, mut events) = match session.kind {
             SessionKind::Ssh => {
                 crate::ssh::spawn_session(runtime, tab_id, session, jump, cols as u32, rows as u32)
             }
+            #[cfg(feature = "serial")]
             SessionKind::Serial => {
                 crate::terminal::serial::spawn_serial_session(runtime, session.id.clone(), session)
             }
@@ -307,6 +319,7 @@ impl TerminalSession {
                 cols as u32,
                 rows as u32,
             ),
+            #[cfg(feature = "local-pty")]
             SessionKind::Local => crate::terminal::local::spawn_local_session(
                 runtime,
                 tab_id,
@@ -314,6 +327,8 @@ impl TerminalSession {
                 cols as u32,
                 rows as u32,
             ),
+            #[cfg(not(all(feature = "serial", feature = "local-pty")))]
+            _ => unreachable!("unavailable session kinds are rejected above"),
         };
 
         let session = Arc::new(TerminalSession {
@@ -928,6 +943,7 @@ pub struct SerialPortInfo {
 
 /// Enumerate serial ports (best effort: an OS error reads as no ports and the
 /// dialog still accepts a typed device path).
+#[cfg(feature = "serial")]
 pub fn serial_ports() -> Vec<SerialPortInfo> {
     use serialport::SerialPortType;
     serialport::available_ports()
@@ -955,6 +971,12 @@ pub fn serial_ports() -> Vec<SerialPortInfo> {
             }
         })
         .collect()
+}
+
+/// No serial ports in builds without the desktop serial backend.
+#[cfg(not(feature = "serial"))]
+pub fn serial_ports() -> Vec<SerialPortInfo> {
+    Vec::new()
 }
 
 /// What one SSH-config import changed.

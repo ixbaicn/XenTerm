@@ -12,3 +12,10 @@ GeneratedPluginRegistrant.java
 key.properties
 **/*.keystore
 **/*.jks
+
+# Rust cross-compile output for the Android bridge (produced by Gradle).
+/cargo-target/
+/app/src/main/jniLibs/
+
+# Gradle/AGP output for this module (not the Flutter app build).
+/build/

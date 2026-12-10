@@ -59,6 +59,32 @@ pub fn configure_profile_from_env() -> Result<bool> {
     configure_profile(&mut args)
 }
 
+/// Pin the data directory explicitly before any store access.
+///
+/// Mobile embedders (and any host without an argv/env to parse) resolve their
+/// sandbox directory in the UI layer and hand it here once per process. The
+/// directory gets the same create/canonicalise/preflight sequence as
+/// `--data-dir`, so a rejected profile is never written to and
+/// `has_explicit_data_dir()` becomes true (which also disables the OS keyring
+/// and keeps credentials in the encrypted profile file).
+pub fn configure_explicit_data_dir(path: &Path) -> Result<()> {
+    if DATA_DIR.get().is_some() || PINNED_DATA_DIR.get().is_some() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(path).context("failed to create explicit data directory")?;
+    let path = path
+        .canonicalize()
+        .context("failed to resolve explicit data directory")?;
+    if !path.is_dir() {
+        bail!("explicit data directory must be a directory");
+    }
+    super::ConfigStore::preflight_explicit_profile(&path)?;
+    PINNED_DATA_DIR
+        .set(path)
+        .map_err(|_| anyhow::anyhow!("configuration directory is already initialized"))?;
+    Ok(())
+}
+
 /// Inspect only these commands' local option positions. A filename, remote
 /// command, or option after `--` must never switch startup into preview mode.
 fn migration_preview(command: &[String]) -> bool {

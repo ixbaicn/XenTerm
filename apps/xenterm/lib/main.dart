@@ -14,10 +14,12 @@ import 'package:flutter/scheduler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:window_manager/legacy.dart';
 
+import 'bridge/native_bridge.dart';
 import 'data/hosts.dart';
 import 'l10n/app_language.dart';
 import 'shell/root_shell.dart';
 import 'shell/window_activity.dart';
+import 'platform/platform.dart';
 import 'terminal/core_settings.dart';
 import 'theme/app_fonts.dart';
 import 'theme/app_theme.dart';
@@ -108,7 +110,12 @@ Future<void> main() async {
   if (_frameStatsEnabled) _installFrameStats();
   final fonts = AppFonts();
   await fonts.load();
-  await windowManager.ensureInitialized();
+  // Mobile: resolve the sandbox data directory before anything touches the
+  // core store (the bridge has no argv/env to carry `--data-dir`).
+  await prepareCoreStorage();
+  if (isDesktopPlatform) {
+    await windowManager.ensureInitialized();
+  }
 
   // Pick the opaque window colour before the first frame: a translucent window
   // is what makes live resize / zoom / minimize cost extra compositor work on
@@ -118,34 +125,36 @@ Future<void> main() async {
   final windowBackground =
       restoreLight ? XtPalette.paperBase : XtPalette.black900;
 
-  // The shell draws its own titlebar (session tabs live in it), so the native
-  // frame is hidden; dragging is re-provided by the shell's drag region and
-  // the platform's resize borders stay active.
-  final options = WindowOptions(
-    title: 'XenTerm',
-    titleBarStyle: TitleBarStyle.hidden,
-    minimumSize: const Size(940, 600),
-    backgroundColor: windowBackground,
-  );
-  await windowManager
-      .waitUntilReadyToShow(options, () async {
-        await windowManager.show();
-        await windowManager.focus();
-      })
-      // A platform channel that never answers (a wedged native host, a
-      // compositor stall) must not leave the app with no window forever: show
-      // the first frame anyway and let the window manager catch up.
-      .timeout(
-        const Duration(seconds: 3),
-        onTimeout: () {
-          unawaited(windowManager.show());
-        },
-      );
+  if (isDesktopPlatform) {
+    // The shell draws its own titlebar (session tabs live in it), so the native
+    // frame is hidden; dragging is re-provided by the shell's drag region and
+    // the platform's resize borders stay active.
+    final options = WindowOptions(
+      title: 'XenTerm',
+      titleBarStyle: TitleBarStyle.hidden,
+      minimumSize: const Size(940, 600),
+      backgroundColor: windowBackground,
+    );
+    await windowManager
+        .waitUntilReadyToShow(options, () async {
+          await windowManager.show();
+          await windowManager.focus();
+        })
+        // A platform channel that never answers (a wedged native host, a
+        // compositor stall) must not leave the app with no window forever: show
+        // the first frame anyway and let the window manager catch up.
+        .timeout(
+          const Duration(seconds: 3),
+          onTimeout: () {
+            unawaited(windowManager.show());
+          },
+        );
 
-  // Some platforms (macOS with a hidden titlebar) force the window translucent
-  // when the titlebar style is applied; restore opacity after that.
-  await configureWindowSurface(windowBackground);
-  WindowActivityObserver.install(windowActivity);
+    // Some platforms (macOS with a hidden titlebar) force the window translucent
+    // when the titlebar style is applied; restore opacity after that.
+    await configureWindowSurface(windowBackground);
+    WindowActivityObserver.install(windowActivity);
+  }
 
   runApp(XenTermApp(fonts: fonts));
 }

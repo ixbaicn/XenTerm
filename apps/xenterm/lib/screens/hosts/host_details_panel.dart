@@ -342,10 +342,11 @@ class _HostDetailsPanelState extends State<HostDetailsPanel> {
                         XtSelectField<String>(
                           key: const ValueKey('host-kind'),
                           value: widget.host.protocol,
-                          options: const {
+                          options: {
                             'ssh': 'SSH',
                             'telnet': 'Telnet',
-                            'serial': 'Serial',
+                            if (widget.onSwitchToSerial != null)
+                              'serial': 'Serial',
                           },
                           onChanged: (value) {
                             if (value == 'serial') {

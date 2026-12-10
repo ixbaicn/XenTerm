@@ -8,6 +8,7 @@
 //! below mark the bridge surface waiting for the frontend's callers — remove
 //! them module by module as the bridge grows real ones.
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[allow(dead_code)]
 pub mod app;
 
@@ -56,6 +57,7 @@ pub mod tunnel;
 #[allow(dead_code)]
 pub mod version;
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[allow(dead_code)]
 pub mod webdav;
 
@@ -72,6 +74,7 @@ mod arch_guards;
 /// imports it. The network request runs without the store lock held so the UI
 /// keeps reading settings while the server is slow; the returned status line
 /// may save the imported sessions.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn webdav_sync(
     store: &std::sync::Mutex<crate::config::ConfigStore>,
     upload: bool,

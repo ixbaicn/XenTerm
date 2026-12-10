@@ -37,6 +37,7 @@ import 'package:flutter/services.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart';
 
 import '../../bridge/native_bridge.dart';
+import '../../platform/platform.dart';
 import '../../data/host_os_registry.dart';
 import '../../data/hosts.dart';
 import '../../l10n/app_language.dart';
@@ -48,6 +49,7 @@ import '../../theme/app_theme.dart';
 import '../../widgets/primitives.dart';
 import 'command_bar.dart';
 import 'connection_prompt.dart';
+import 'mobile_terminal_input.dart';
 import 'terminal_tools_panel.dart';
 
 /// Concrete monospace families, in preference order. The generic `monospace`
@@ -372,6 +374,12 @@ class _TerminalViewState extends State<TerminalView>
 
   final FocusNode _focus = FocusNode(debugLabel: 'terminal');
   final FocusNode _searchFocus = FocusNode(debugLabel: 'terminal-search');
+
+  /// The soft-keyboard bridge (mobile only). Its state is the TextInput client
+  /// the Android/iOS keyboard talks to.
+  final GlobalKey<MobileTerminalInputState> _imeKey =
+      GlobalKey<MobileTerminalInputState>();
+  bool _imeCtrl = false;
 
   @override
   void initState() {
@@ -822,6 +830,8 @@ class _TerminalViewState extends State<TerminalView>
 
   void _onPointerDown(PointerDownEvent event) {
     _focus.requestFocus();
+    // Touch: a tap on the grid is how the soft keyboard is summoned.
+    if (isMobilePlatform) _imeKey.currentState?.show();
     if (!_mouseForwarding) return;
     final button = _mouseButton(event.buttons);
     // Secondary click belongs to the desktop context menu, not to the remote
@@ -1239,11 +1249,36 @@ class _TerminalViewState extends State<TerminalView>
 
     final column = Column(
       children: [
-        Expanded(child: terminal),
-        // The old desktop UI's command bar. It sits below the canvas (not
-        // over it), so it never covers the grid or intercepts its
-        // pointer/key handling; Settings decides whether it shows.
-        if (!core.hideCmdBar)
+        Expanded(
+          child: isMobilePlatform
+              ? Stack(
+                  children: [
+                    Positioned.fill(child: terminal),
+                    // Tiny, invisible TextInput client: the soft keyboard
+                    // writes into it and [MobileTerminalInput] translates the
+                    // committed text into PTY bytes.
+                    Positioned(
+                      left: 0,
+                      bottom: 0,
+                      child: MobileTerminalInput(key: _imeKey, onBytes: _send),
+                    ),
+                  ],
+                )
+              : terminal,
+        ),
+        // Touch key bar: the Esc/Tab/Ctrl/arrow keys a phone keyboard lacks.
+        if (isMobilePlatform)
+          MobileKeyBar(
+            onBytes: _send,
+            ctrl: _imeCtrl,
+            onCtrlChanged: (value) {
+              setState(() => _imeCtrl = value);
+              _imeKey.currentState?.ctrl = value;
+            },
+          ),
+        // The desktop command bar sits below the canvas; the mobile key bar
+        // already owns that space, so it is desktop-only.
+        if (!isMobilePlatform && !core.hideCmdBar)
           CommandBar(session: _session, onSent: _onCommandBarSent),
       ],
     );

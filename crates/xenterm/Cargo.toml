@@ -13,8 +13,12 @@ rust-version = "1.88"
 # This crate is the service core. `headless` is kept as an alias because CI,
 # scripts and existing automation say `--features headless` — it means the
 # same thing as the default build now.
-default = ["remote-mcp", "secrets-native"]
-headless = ["remote-mcp"]
+default = ["remote-mcp", "secrets-native", "local-pty", "serial"]
+headless = ["remote-mcp", "local-pty", "serial"]
+# Desktop-only session kinds. The mobile build turns these off: `portable-pty`
+# (termios) and `serialport` have no Android/iOS backend.
+local-pty = ["dep:portable-pty"]
+serial = ["dep:serialport"]
 remote-mcp = ["dep:rmcp", "dep:axum", "dep:jsonwebtoken", "dep:tokio-util", "dep:url"]
 # OS keychain backends for the credential store. Optional because the pure
 # service build (containers, CI) has no keychain to talk to.
@@ -52,7 +56,7 @@ rand = "0.8"
 async-trait = "0.1"
 futures = "0.3"
 rio-vt = { version = "=0.5.32", default-features = false }
-portable-pty = "0.8"
+portable-pty = { version = "0.8", optional = true }
 # Rendering, selection and find share the terminal engine's grapheme-width
 # table so their columns agree with the native grid (#132).
 # Split terminal output into complete emoji grapheme clusters (ZWJ sequences,
@@ -87,7 +91,7 @@ fontdb = "0.16"
 # Cross-platform serial port access for the Serial session type (#14, #17).
 # Opens COM3 / /dev/ttyUSB0 etc.; on Linux the default `libudev` feature is
 # used for port enumeration (CI installs libudev-dev).
-serialport = "4"
+serialport = { version = "4", optional = true }
 # ChaCha20-Poly1305 AEAD for encrypting passwords at rest in sessions.json.
 # rand (OsRng) and base64 are already pulled in by other deps above.
 chacha20poly1305 = "0.10"
@@ -113,7 +117,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 
 # Use jemalloc on Unix-like desktop/mobile targets. Unsupported targets keep
 # Rust's portable System allocator without pulling in platform dependencies.
-[target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd", target_os = "dragonfly"))'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd", target_os = "dragonfly"))'.dependencies]
 jemallocator = "0.5"
 
 # Embeds assets/xenterm.ico into the .exe so Explorer / taskbar / shortcuts

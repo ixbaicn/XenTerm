@@ -12,6 +12,7 @@ import 'package:shadcn_flutter/shadcn_flutter.dart';
 import '../../bridge/native_bridge.dart';
 import '../../data/host_os_registry.dart';
 import '../../data/hosts.dart';
+import '../../platform/platform.dart';
 import '../../l10n/app_language.dart';
 import '../../theme/app_field.dart';
 import '../../theme/app_theme.dart';
@@ -884,7 +885,9 @@ class _HostsScreenState extends State<HostsScreen> {
             ),
           ],
         ),
-        if (!compact) ...[
+        // Local shells and serial ports are desktop session kinds; the mobile
+        // build has no PTY/serial backend at all.
+        if (!compact && isDesktopPlatform) ...[
           const SizedBox(width: 20),
           GhostAction(
             key: const ValueKey('toolbar-terminal'),
@@ -917,6 +920,7 @@ class _HostsScreenState extends State<HostsScreen> {
               onPressed: toggle,
             ),
             childrenBuilder: (context, close) => [
+              if (isDesktopPlatform) ...[
               XtMenuEntry(
                 key: const ValueKey('overflow-terminal'),
                 icon: LucideIcons.terminal,
@@ -935,6 +939,7 @@ class _HostsScreenState extends State<HostsScreen> {
                   _quickSerial();
                 },
               ),
+              ],
               XtMenuEntry(
                 key: const ValueKey('overflow-layout'),
                 icon: _layout == HostsLayout.cards
