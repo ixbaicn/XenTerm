@@ -190,8 +190,12 @@ icon for distributions that want to register the application.
 | macOS 11+ | Apple Silicon (aarch64), Intel (x86_64) | `.zip` with `XenTerm.app` |
 | Linux | x86_64 | `.tar.gz`, AUR `xenterm-bin` |
 
-iOS and Android are scaffolded in the Flutter project but are not part of the
-desktop release build.
+iOS and Android run as a preview: they share the same Rust core and Flutter UI
+(SSH / Telnet / SFTP, session store, keys, known hosts, logs and monitoring), with
+a soft-keyboard input path and an Esc/Tab/Ctrl/arrow key bar, and long-press
+instead of right-click. Local shells, serial ports, WSL, one-click updates, MCP
+and WebDAV stay desktop-only. See [docs/mobile.md](docs/mobile.md) for the build
+steps, CI jobs and known limits.
 
 ## Getting started
 

@@ -43,6 +43,32 @@ fn profile() -> Result<(), String> {
     }
 }
 
+/// Pins the data directory before any store access.
+///
+/// Mobile hosts have no argv or environment to carry `--data-dir`, so the Dart
+/// side resolves the app sandbox directory (`path_provider`) and calls this
+/// once per isolate before touching the store. Returns 1 on success.
+#[no_mangle]
+pub extern "C" fn xenterm_set_data_dir(path: *const c_char) -> i32 {
+    if path.is_null() {
+        return 0;
+    }
+    let raw = unsafe { take_c(path) };
+    if raw.trim().is_empty() {
+        return 0;
+    }
+    match xenterm::config::configure_explicit_data_dir(std::path::Path::new(&raw)) {
+        Ok(()) => {
+            let _ = PROFILE.set(Ok(()));
+            1
+        }
+        Err(error) => {
+            tracing::warn!("xenterm_set_data_dir({raw}) failed: {error}");
+            0
+        }
+    }
+}
+
 fn store() -> Result<&'static Mutex<xenterm::config::ConfigStore>, String> {
     profile()?;
     match STORE.get_or_init(|| {
@@ -1666,6 +1692,10 @@ pub extern "C" fn xenterm_settings_set(json: *const c_char) -> *mut c_char {
 
 /// Runs one manual WebDAV sync. `upload` pushes the current configuration,
 /// otherwise the remote copy is fetched and imported.
+///
+/// Desktop-only: the sync implementation lives in the core's desktop module,
+/// and the mobile build has no WebDAV surface.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[no_mangle]
 pub extern "C" fn xenterm_webdav_sync(upload: i32) -> *mut c_char {
     let result = (|| -> Result<String, String> {

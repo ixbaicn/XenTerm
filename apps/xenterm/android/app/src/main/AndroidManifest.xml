@@ -1,6 +1,9 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- SSH / Telnet / SFTP and the release/update checks need the network in
+         release builds; the debug manifest only adds it for tooling. -->
+    <uses-permission android:name="android.permission.INTERNET"/>
     <application
-        android:label="xenterm_app"
+        android:label="XenTerm"
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher">
         <activity

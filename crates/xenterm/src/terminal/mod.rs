@@ -15,6 +15,7 @@ mod encoding;
 mod input;
 #[path = "impls/json_output.rs"]
 mod json_output;
+#[cfg(feature = "local-pty")]
 #[path = "impls/local.rs"]
 pub(crate) mod local;
 #[path = "impls/output_highlight.rs"]
@@ -25,6 +26,7 @@ mod presentation;
 mod render;
 #[path = "impls/render_gate.rs"]
 mod render_gate;
+#[cfg(feature = "serial")]
 #[path = "impls/serial.rs"]
 pub(crate) mod serial;
 #[path = "impls/telnet.rs"]

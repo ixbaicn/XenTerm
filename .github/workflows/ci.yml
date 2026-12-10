@@ -7,6 +7,7 @@ name: CI
 #   - migration-e2e:   migration CLI regressions on all three OSes
 #   - windows-ssh:     Windows command-stack / SSH e2e
 #   - flutter:         flutter analyze + widget tests of the desktop UI
+#   - android / ios:   mobile builds (Rust cross-compiled; iOS unsigned)
 #   - flutter-desktop: real three-platform desktop build + bridge bundling and
 #                      archive packaging smoke (catches "UI missing" releases)
 #   - linux-installer: Linux install/uninstall/upgrade test suite for the
@@ -176,6 +177,11 @@ jobs:
           - { os: macos-15, platform: macos, name: macos }
     steps:
       - uses: actions/checkout@v4
+      # The Windows runner image no longer ships `unzip`, which
+      # subosito/flutter-action's setup.sh uses to extract the SDK archive.
+      - name: Install unzip for the Flutter action
+        if: runner.os == 'Windows'
+        run: choco install unzip -y --no-progress
       - name: Install Linux desktop build dependencies
         if: runner.os == 'Linux'
         run: |
@@ -334,6 +340,83 @@ jobs:
       - run: python crates/xenterm/tests/remote_mcp_e2e.py --exe target/debug/xenterm --path /mcp
       - run: python crates/xenterm/tests/remote_mcp_e2e.py --exe target/debug/xenterm --nginx /usr/sbin/nginx --path /xenterm/mcp
       - run: python crates/xenterm/tests/remote_mcp_e2e.py --exe target/debug/xenterm --nginx /usr/sbin/nginx --path /xenterm/mcp --protocol-version 2025-11-25
+
+  android:
+    name: Android build
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    env:
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+      ANDROID_HOME: /usr/local/lib/android/sdk
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Install Android NDK and build tools
+        # The ubuntu-22.04 image already carries the Android SDK; only the NDK
+        # and the compile/build-tools level for Flutter 3.50 need installing.
+        env:
+          ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+          ANDROID_HOME: /usr/local/lib/android/sdk
+        run: |
+          export PATH="$ANDROID_SDK_ROOT/cmdline-tools/latest/bin:$PATH"
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager --install "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: 3.50.2
+          cache: true
+      - name: Build the release APKs
+        working-directory: apps/xenterm
+        env:
+          ANDROID_NDK_ROOT: ${{ env.ANDROID_SDK_ROOT }}/ndk/28.2.13676358
+        run: |
+          flutter pub get
+          flutter build apk --release --split-per-abi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: apps/xenterm/build/app/outputs/flutter-apk/*.apk
+          if-no-files-found: error
+
+  ios:
+    name: iOS build (simulator)
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: 3.50.2
+          cache: true
+      # A device build needs a Development Team and provisioning profile, which
+      # a public runner does not have. The simulator build compiles the same
+      # Dart code and links the same Rust static library (arm64 iOS); it has to
+      # be a debug build because release mode is not supported on the simulator.
+      - name: Build the iOS simulator app
+        working-directory: apps/xenterm
+        run: |
+          flutter pub get
+          flutter build ios --debug --simulator
+      - name: Package Runner.app
+        run: |
+          cd apps/xenterm/build/ios/iphonesimulator
+          ditto -c -k --keepParent Runner.app XenTerm-ios-simulator.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-app
+          path: apps/xenterm/build/ios/iphonesimulator/XenTerm-ios-simulator.zip
+          if-no-files-found: error
 
   windows-ssh:
     name: Windows SSH command stack
