@@ -177,6 +177,11 @@ jobs:
           - { os: macos-15, platform: macos, name: macos }
     steps:
       - uses: actions/checkout@v4
+      # The Windows runner image no longer ships `unzip`, which
+      # subosito/flutter-action's setup.sh uses to extract the SDK archive.
+      - name: Install unzip for the Flutter action
+        if: runner.os == 'Windows'
+        run: choco install unzip -y --no-progress
       - name: Install Linux desktop build dependencies
         if: runner.os == 'Linux'
         run: |
