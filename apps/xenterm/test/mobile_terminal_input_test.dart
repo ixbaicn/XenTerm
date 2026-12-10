@@ -170,6 +170,30 @@ void main() {
     expect(ctrl, isTrue);
   });
 
+  testWidgets('trimming the input buffer does not send DELs', (tester) async {
+    final sent = <List<int>>[];
+    await tester.pumpWidget(
+      _app(MobileTerminalInput(onBytes: sent.add)),
+    );
+    final field = find.byKey(const ValueKey('terminal-ime-field'));
+
+    // Cross the internal 4096-character trim boundary in one IME update.
+    final padding = 'x' * 4096;
+    await tester.enterText(field, '$_sentinel$padding');
+    await tester.pump();
+    // The typed characters are sent; the local trim itself is silent.
+    expect(sent.where((bytes) => bytes.length == 1 && bytes[0] == 0x7f), isEmpty);
+    sent.clear();
+
+    // The field was reset to the sentinel, so the next character is appended
+    // to an empty buffer and must not be diffed into a DEL burst.
+    await tester.enterText(field, '${_sentinel}a');
+    await tester.pump();
+    expect(sent, [
+      [0x61],
+    ]);
+  });
+
   testWidgets('an IME composition is only sent after it commits', (
     tester,
   ) async {

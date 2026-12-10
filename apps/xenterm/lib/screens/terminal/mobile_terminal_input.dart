@@ -55,6 +55,13 @@ class MobileTerminalInputState extends State<MobileTerminalInput> {
 
   /// The text already sent to the PTY (sentinel excluded).
   String _sent = '';
+
+  /// Set while [_controller] is rewritten programmatically. shadcn's TextField
+  /// invokes `onChanged` synchronously from its controller listener, so without
+  /// this guard the reset would diff the old baseline against the new field and
+  /// send a burst of DELs that the user never typed.
+  bool _resetting = false;
+
   bool _ctrl = false;
 
   bool get ctrl => _ctrl;
@@ -97,6 +104,7 @@ class MobileTerminalInputState extends State<MobileTerminalInput> {
   }
 
   void _onChanged(String value) {
+    if (_resetting) return;
     final editing = _controller.value;
     // Mid-composition text is not a committed keystroke yet: sending pinyin
     // letters before the candidate is picked would reach the shell as garbage.
@@ -110,13 +118,8 @@ class MobileTerminalInputState extends State<MobileTerminalInput> {
     // Backspace with an empty buffer deletes the sentinel: that is the IME's
     // only observable signal for "delete one character past the buffer".
     if (!value.contains(_sentinel)) {
-      buffer = '';
-      _controller.value = const TextEditingValue(
-        text: _sentinel,
-        selection: TextSelection.collapsed(offset: 1),
-      );
+      _restoreSentinel();
       widget.onBytes(const [0x7f]);
-      _sent = '';
       return;
     }
 
@@ -141,12 +144,23 @@ class MobileTerminalInputState extends State<MobileTerminalInput> {
 
     // Keep the buffer bounded; the sentinel and the baseline start over.
     if (value.length > 4096) {
-      _controller.value = const TextEditingValue(
-        text: _sentinel,
-        selection: TextSelection.collapsed(offset: 1),
-      );
-      _sent = '';
+      _restoreSentinel();
     }
+  }
+
+  /// Rewrites the field to just the sentinel without emitting bytes.
+  ///
+  /// The baseline is cleared *before* the controller write, and [_resetting]
+  /// suppresses the synchronous `onChanged` that shadcn's TextField fires from
+  /// its controller listener.
+  void _restoreSentinel() {
+    _sent = '';
+    _resetting = true;
+    _controller.value = const TextEditingValue(
+      text: _sentinel,
+      selection: TextSelection.collapsed(offset: 1),
+    );
+    _resetting = false;
   }
 
   /// Turns a typed character into the bytes a PTY expects.

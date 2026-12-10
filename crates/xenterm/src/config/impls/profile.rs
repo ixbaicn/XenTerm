@@ -68,8 +68,19 @@ pub fn configure_profile_from_env() -> Result<bool> {
 /// `has_explicit_data_dir()` becomes true (which also disables the OS keyring
 /// and keeps credentials in the encrypted profile file).
 pub fn configure_explicit_data_dir(path: &Path) -> Result<()> {
-    if DATA_DIR.get().is_some() || PINNED_DATA_DIR.get().is_some() {
-        return Ok(());
+    // Repeats are normal (one call per worker isolate). Only the same canonical
+    // directory is a no-op; a process is never repointed at a second profile.
+    if let Some(pinned) = PINNED_DATA_DIR.get() {
+        let requested = path
+            .canonicalize()
+            .context("failed to resolve explicit data directory")?;
+        if &requested == pinned {
+            return Ok(());
+        }
+        bail!("configuration directory is already initialized");
+    }
+    if DATA_DIR.get().is_some() {
+        bail!("configuration directory is already initialized");
     }
     std::fs::create_dir_all(path).context("failed to create explicit data directory")?;
     let path = path
@@ -79,10 +90,15 @@ pub fn configure_explicit_data_dir(path: &Path) -> Result<()> {
         bail!("explicit data directory must be a directory");
     }
     super::ConfigStore::preflight_explicit_profile(&path)?;
-    PINNED_DATA_DIR
-        .set(path)
-        .map_err(|_| anyhow::anyhow!("configuration directory is already initialized"))?;
-    Ok(())
+    match PINNED_DATA_DIR.set(path.clone()) {
+        Ok(()) => Ok(()),
+        // Mobile loads settings and hosts concurrently, so two workers can
+        // race here. The first pin wins; the second still asked for the same
+        // canonical directory and must succeed, while a genuinely different
+        // profile keeps failing closed.
+        Err(_) if PINNED_DATA_DIR.get() == Some(&path) => Ok(()),
+        Err(_) => bail!("configuration directory is already initialized"),
+    }
 }
 
 /// Inspect only these commands' local option positions. A filename, remote
@@ -193,8 +209,7 @@ mod tests {
 
     const CHILD_DIR_ENV: &str = "XENTERM_PROFILE_CHILD_DIR";
     const CHILD_MODE_ENV: &str = "XENTERM_PROFILE_CHILD_MODE";
-    const CHILD_TEST: &str =
-        "config::config::profile::tests::configure_explicit_data_dir_child";
+    const CHILD_TEST: &str = "config::config::profile::tests::configure_explicit_data_dir_child";
 
     fn run_child(directory: &Path, mode: &str) -> std::process::Output {
         std::process::Command::new(std::env::current_exe().unwrap())
@@ -222,6 +237,34 @@ mod tests {
                 // A second call is the embedder repeating its startup step.
                 configure_explicit_data_dir(&directory).unwrap();
             }
+            "concurrent-same" => {
+                let mut handles = Vec::new();
+                for _ in 0..4 {
+                    let path = directory.clone();
+                    handles.push(std::thread::spawn(move || {
+                        configure_explicit_data_dir(&path)
+                    }));
+                }
+                for handle in handles {
+                    handle.join().unwrap().unwrap();
+                }
+                assert!(has_explicit_data_dir());
+            }
+            "concurrent-different" => {
+                let other = directory.join("other-profile");
+                std::fs::create_dir_all(&other).unwrap();
+                let first = directory.clone();
+                let second = other.clone();
+                let a = std::thread::spawn(move || configure_explicit_data_dir(&first));
+                let b = std::thread::spawn(move || configure_explicit_data_dir(&second));
+                let results = [a.join().unwrap(), b.join().unwrap()];
+                assert_eq!(
+                    results.iter().filter(|result| result.is_err()).count(),
+                    1,
+                    "exactly one differing pin must fail closed"
+                );
+                assert!(PINNED_DATA_DIR.get().is_some());
+            }
             "reject" => {
                 assert!(configure_explicit_data_dir(&directory).is_err());
                 assert!(!has_explicit_data_dir());
@@ -232,13 +275,45 @@ mod tests {
 
     #[test]
     fn explicit_data_dir_pins_an_existing_directory() {
+        let directory =
+            std::env::temp_dir().join(format!("xenterm-explicit-profile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let output = run_child(&directory, "pin");
+        let _ = std::fs::remove_dir_all(&directory);
+        assert!(
+            output.status.success(),
+            "child failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn explicit_data_dir_is_idempotent_under_concurrent_load() {
         let directory = std::env::temp_dir().join(format!(
-            "xenterm-explicit-profile-{}",
+            "xenterm-explicit-profile-race-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir_all(&directory).unwrap();
-        let output = run_child(&directory, "pin");
+        let output = run_child(&directory, "concurrent-same");
+        let _ = std::fs::remove_dir_all(&directory);
+        assert!(
+            output.status.success(),
+            "child failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn explicit_data_dir_rejects_a_competing_profile() {
+        let directory = std::env::temp_dir().join(format!(
+            "xenterm-explicit-profile-competing-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let output = run_child(&directory, "concurrent-different");
         let _ = std::fs::remove_dir_all(&directory);
         assert!(
             output.status.success(),

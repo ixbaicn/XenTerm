@@ -840,9 +840,10 @@ class _TerminalViewState extends State<TerminalView>
   }
 
   void _onPointerDown(PointerDownEvent event) {
-    _focus.requestFocus();
-    // Touch: a tap on the grid is how the soft keyboard is summoned.
-    if (isMobilePlatform) _imeKey.currentState?.show();
+    // Desktop focuses its hardware-key handler on press. Mobile waits for the
+    // completed tap in `_onTerminalTap`: dragging the scrollbar or selecting
+    // text also runs through this listener and must not summon the keyboard.
+    if (!isMobilePlatform) _focus.requestFocus();
     if (!_mouseForwarding) return;
     final button = _mouseButton(event.buttons);
     // Secondary click belongs to the desktop context menu, not to the remote
