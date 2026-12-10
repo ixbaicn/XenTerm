@@ -381,7 +381,7 @@ jobs:
           if-no-files-found: error
 
   ios:
-    name: iOS build (unsigned)
+    name: iOS build (simulator)
     runs-on: macos-15
     timeout-minutes: 45
     steps:
@@ -394,19 +394,22 @@ jobs:
           channel: stable
           flutter-version: 3.50.2
           cache: true
-      - name: Build the unsigned iOS app
+      # A device build needs a Development Team and provisioning profile, which
+      # a public runner does not have. The simulator build compiles the same
+      # Dart code and links the same Rust static library for arm64 iOS.
+      - name: Build the iOS simulator app
         working-directory: apps/xenterm
         run: |
           flutter pub get
-          flutter build ios --release --no-codesign
+          flutter build ios --release --simulator
       - name: Package Runner.app
         run: |
-          cd apps/xenterm/build/ios/iphoneos
-          ditto -c -k --keepParent Runner.app XenTerm-ios-unsigned.zip
+          cd apps/xenterm/build/ios/iphonesimulator
+          ditto -c -k --keepParent Runner.app XenTerm-ios-simulator.zip
       - uses: actions/upload-artifact@v4
         with:
           name: ios-app
-          path: apps/xenterm/build/ios/iphoneos/XenTerm-ios-unsigned.zip
+          path: apps/xenterm/build/ios/iphonesimulator/XenTerm-ios-simulator.zip
           if-no-files-found: error
 
   windows-ssh:
