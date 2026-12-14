@@ -244,4 +244,6 @@ const Map<String, String> zhCommon = <String, String>{
   'The update has been installed.': '更新已安装。',
   'The update has been installed. Restart XenTerm to finish.':
       '更新已安装，请重启 XenTerm 完成更新。',
+
+  '{feature} is available in the desktop app.': '{feature} 仅在桌面版中可用。',
 };

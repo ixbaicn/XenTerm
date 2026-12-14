@@ -9,6 +9,8 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:window_manager/legacy.dart';
 
+import '../platform/platform.dart';
+
 /// Whether the native window is currently in a compositor-driven transition
 /// (live resize, zoom/maximize, minimize/restore).
 ///
@@ -86,6 +88,9 @@ class WindowActivityObserver with WindowListener {
   WindowActivityObserver(this.activity);
 
   static WindowActivityObserver? install(WindowActivity activity) {
+    // Mobile has no window manager: polling never needs to pause for a native
+    // window transition.
+    if (!isDesktopPlatform) return null;
     try {
       final observer = WindowActivityObserver(activity);
       windowManager.addListener(observer);

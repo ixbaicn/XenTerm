@@ -5,6 +5,7 @@
 
 use std::time::Duration;
 
+#[cfg(not(target_os = "ios"))]
 use sysinfo::{Disks, Networks, System};
 
 use super::system_types::{
@@ -15,6 +16,7 @@ use super::system_types::{
 use crate::session::protocol::GpuUsage;
 use crate::session::protocol::ProcInfo;
 
+#[cfg(not(target_os = "ios"))]
 impl SystemSampler {
     pub fn new() -> Self {
         let mut sys = System::new_all();
@@ -143,6 +145,22 @@ impl SystemSampler {
             gpus,
             gpu_unsupported,
         }
+    }
+}
+
+#[cfg(target_os = "ios")]
+impl SystemSampler {
+    pub fn new() -> Self {
+        Self
+    }
+
+    pub fn recommended_interval() -> Duration {
+        Duration::from_millis(1000)
+    }
+
+    /// No local sampling on iOS; the panel keeps its empty state.
+    pub fn sample(&mut self) -> SystemSnapshot {
+        SystemSnapshot::default()
     }
 }
 

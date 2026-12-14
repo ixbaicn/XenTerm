@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::session::protocol::{GpuUsage, ProcInfo, SystemDetails};
 
+#[cfg(not(target_os = "ios"))]
 use sysinfo::{Disks, Networks, System};
 
 /// Snapshot passed to the UI each tick.
@@ -30,6 +31,7 @@ pub struct SystemSnapshot {
 }
 
 /// Stateful sampler. Construct once per process and poll via [`Self::sample`].
+#[cfg(not(target_os = "ios"))]
 pub struct SystemSampler {
     pub(super) sys: System,
     pub(super) nets: Networks,
@@ -42,6 +44,12 @@ pub struct SystemSampler {
     /// machine stops paying for a process spawn every tick.
     pub(super) gpu_supported: Option<bool>,
 }
+
+/// iOS has no sysinfo backend (Mach APIs are not exposed by its libc); the
+/// sampler stays as an empty handle so callers compile and simply see a zeroed
+/// snapshot.
+#[cfg(target_os = "ios")]
+pub struct SystemSampler;
 
 /// One filesystem row for the resource panel: where it is mounted, how full it is,
 /// and the free/total figure already formatted for a narrow column.

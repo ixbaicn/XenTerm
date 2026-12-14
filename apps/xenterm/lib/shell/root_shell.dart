@@ -7,6 +7,7 @@ import 'dart:isolate';
 
 import 'package:shadcn_flutter/shadcn_flutter.dart';
 
+import '../platform/platform.dart';
 import '../theme/app_theme.dart';
 import '../widgets/lucide_extra_icons.dart';
 import '../widgets/primitives.dart';
@@ -97,6 +98,9 @@ class _RootShellState extends State<RootShell> {
   /// network call lives in an isolate; no bridge (tests, unsupported hosts)
   /// or a failed request simply leaves the banner hidden.
   Future<void> _maybeCheckUpdates() async {
+    // Mobile stores own their updates (App Store / Play); the desktop release
+    // feed is not a valid install source there.
+    if (!isDesktopPlatform) return;
     if (_updateCheckStarted || !mounted || !widget.settings.loaded) return;
     if (!widget.settings.settings.updateCheckEnabled) return;
     _updateCheckStarted = true;
@@ -187,130 +191,173 @@ class _RootShellState extends State<RootShell> {
     final railOpen = _railOpen(context);
     return Scaffold(
       backgroundColor: XtColors.page(context),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          // The title bar repaints on tab hover/close affordances; keeping it
-          // in its own layer stops those frames from touching the workspace.
-          RepaintBoundary(
-            child: TitleBar(
-              openHosts: _openHosts,
-              activeHostId: _activeHostId,
-              onSelectHost: (id) => setState(() {
-                _activeHostId = id;
-                _terminalSftp = false;
-              }),
-              onCloseHost: _closeHost,
-              onNewTab: _requestNewHost,
-              showSftp: _terminalSftp,
-              onToggleSftp: () =>
-                  setState(() => _terminalSftp = !_terminalSftp),
-              onToggleSidebar: () => _toggleRail(context),
-            ),
-          ),
-          if (_updateReport != null && !_updateDismissed)
-            Container(
-              color: XtColors.sunken(context),
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-              child: Row(
-                children: [
-                  Icon(
-                    LucideIcons.download,
-                    size: 16,
-                    color: XtColors.accent(context),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    // Selectable so the release URL can be copied out of the
-                    // banner; the app ships without a URL launcher.
-                    child: SelectableText(
-                      '${AppLanguage.tr(context, 'A newer XenTerm build is available')}'
-                      ': ${_updateReport!['latest'] ?? ''} — '
-                      '${_updateReport!['url'] ?? ''}',
-                      style: Theme.of(context).typography.normal.copyWith(
-                        fontSize: 12,
-                        color: XtColors.textPrimary(context),
-                      ),
-                    ),
-                  ),
-                  XtActionButton(
-                    label: AppLanguage.tr(context, 'Dismiss'),
-                    onPressed: () => setState(() => _updateDismissed = true),
-                  ),
-                ],
+      child: SafeArea(
+        top: isMobilePlatform,
+        bottom: isMobilePlatform,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            // The title bar repaints on tab hover/close affordances; keeping it
+            // in its own layer stops those frames from touching the workspace.
+            RepaintBoundary(
+              child: TitleBar(
+                openHosts: _openHosts,
+                activeHostId: _activeHostId,
+                onSelectHost: (id) => setState(() {
+                  _activeHostId = id;
+                  _terminalSftp = false;
+                }),
+                onCloseHost: _closeHost,
+                onNewTab: _requestNewHost,
+                showSftp: _terminalSftp,
+                onToggleSftp: () =>
+                    setState(() => _terminalSftp = !_terminalSftp),
+                onToggleSidebar: () => _toggleRail(context),
               ),
             ),
-          Expanded(
-            child: Row(
-              children: [
-                // Collapsible rail: fixed-width content clipped by an
-                // animated 0⇄182px box (no squashing mid-animation).
-                //
-                // The RepaintBoundary isolates PAINT only: a width animation
-                // still re-lays-out the Row (and therefore the workspace) on
-                // every frame, because layout is the parent's job. What keeps
-                // that from reaching the PTY is the terminal pane's coalesced
-                // resize (90ms), not this layer.
-                RepaintBoundary(
-                  child: ClipRect(
-                    child: AnimatedContainer(
-                      key: const ValueKey('nav-rail'),
-                      duration: XtMotion.micro,
-                      curve: XtMotion.easeOut,
-                      width: railOpen ? XtMetrics.navRailWidth : 0,
-                      child: OverflowBox(
-                        alignment: Alignment.centerLeft,
-                        minWidth: XtMetrics.navRailWidth,
-                        maxWidth: XtMetrics.navRailWidth,
-                        child: _NavRail(
-                          active: _active,
-                          destinations: _destinations,
-                          onSelect: (d) => setState(() {
-                            _active = d;
-                            // Choosing a screen in the rail parks the session
-                            // tabs; clicking a tab in the title bar brings them
-                            // back.
-                            _activeHostId = null;
-                            _terminalSftp = false;
-                          }),
+            if (isDesktopPlatform && _updateReport != null && !_updateDismissed)
+              Container(
+                color: XtColors.sunken(context),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: 8,
+                ),
+                child: Row(
+                  children: [
+                    Icon(
+                      LucideIcons.download,
+                      size: 16,
+                      color: XtColors.accent(context),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      // Selectable so the release URL can be copied out of the
+                      // banner; the app ships without a URL launcher.
+                      child: SelectableText(
+                        '${AppLanguage.tr(context, 'A newer XenTerm build is available')}'
+                        ': ${_updateReport!['latest'] ?? ''} — '
+                        '${_updateReport!['url'] ?? ''}',
+                        style: Theme.of(context).typography.normal.copyWith(
+                          fontSize: 12,
+                          color: XtColors.textPrimary(context),
                         ),
                       ),
                     ),
-                  ),
+                    XtActionButton(
+                      label: AppLanguage.tr(context, 'Dismiss'),
+                      onPressed: () => setState(() => _updateDismissed = true),
+                    ),
+                  ],
                 ),
-                Expanded(
-                  // Every open workspace stays mounted (offstage when not in
-                  // front), so switching session tabs never reconnects and
-                  // background PTYs keep running. Their UI polling is paused
-                  // through `active`, so a hidden tab costs no frames.
-                  child: Stack(
-                    children: [
-                      for (final host in _openHosts)
-                        Positioned.fill(
-                          child: Offstage(
-                            offstage: host.id != _activeHostId,
-                            child: TerminalScreen(
-                              key: ValueKey('workspace-${host.id}'),
-                              host: host,
-                              fonts: widget.fonts,
-                              settings: widget.settings,
-                              showSftp:
-                                  host.id == _activeHostId && _terminalSftp,
-                              commandBus: _commands,
-                              active: host.id == _activeHostId,
-                            ),
+              ),
+            Expanded(
+              child: _withRail(
+                context,
+                railOpen: railOpen,
+                workspace: Stack(
+                  children: [
+                    for (final host in _openHosts)
+                      Positioned.fill(
+                        child: Offstage(
+                          offstage: host.id != _activeHostId,
+                          child: TerminalScreen(
+                            key: ValueKey('workspace-${host.id}'),
+                            host: host,
+                            fonts: widget.fonts,
+                            settings: widget.settings,
+                            showSftp: host.id == _activeHostId && _terminalSftp,
+                            commandBus: _commands,
+                            active: host.id == _activeHostId,
                           ),
                         ),
-                      if (_activeHostId == null)
-                        Positioned.fill(child: _screenFor(_active)),
-                    ],
-                  ),
+                      ),
+                    if (_activeHostId == null)
+                      Positioned.fill(child: _screenFor(_active)),
+                  ],
                 ),
-              ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// The navigation rail plus the workspace.
+  ///
+  /// Desktop animates the rail's width in a Row. Mobile shows the same rail as
+  /// an overlay drawer over the workspace, so a 400px-wide phone never loses a
+  /// third of its terminal to a permanently visible rail.
+  Widget _withRail(
+    BuildContext context, {
+    required bool railOpen,
+    required Widget workspace,
+  }) {
+    final rail = _NavRail(
+      active: _active,
+      destinations: _destinations,
+      onSelect: (d) => setState(() {
+        _active = d;
+        // Choosing a screen in the rail parks the session tabs; clicking a tab
+        // in the title bar brings them back.
+        _activeHostId = null;
+        _terminalSftp = false;
+        // The mobile rail is an overlay drawer: choosing a destination has to
+        // dismiss it and its scrim, unlike the persistent desktop rail.
+        if (isMobilePlatform) _railUserChoice = false;
+      }),
+    );
+    if (isMobilePlatform) {
+      return Stack(
+        children: [
+          Positioned.fill(child: workspace),
+          if (railOpen) ...[
+            Positioned.fill(
+              child: GestureDetector(
+                key: const ValueKey('mobile-rail-scrim'),
+                behavior: HitTestBehavior.opaque,
+                onTap: () => setState(() => _railUserChoice = false),
+                child: const ColoredBox(color: Color(0x99000000)),
+              ),
+            ),
+            Positioned(
+              left: 0,
+              top: 0,
+              bottom: 0,
+              width: XtMetrics.navRailWidth,
+              child: ColoredBox(
+                key: const ValueKey('mobile-rail-drawer'),
+                color: XtColors.chrome(context),
+                child: rail,
+              ),
+            ),
+          ],
+        ],
+      );
+    }
+    return Row(
+      children: [
+        // Collapsible rail: fixed-width content clipped by an animated
+        // 0⇄182px box (no squashing mid-animation). The RepaintBoundary
+        // isolates paint only; the terminal pane coalesces PTY resizes.
+        RepaintBoundary(
+          child: ClipRect(
+            child: AnimatedContainer(
+              key: const ValueKey('nav-rail'),
+              duration: XtMotion.micro,
+              curve: XtMotion.easeOut,
+              width: railOpen ? XtMetrics.navRailWidth : 0,
+              child: OverflowBox(
+                alignment: Alignment.centerLeft,
+                minWidth: XtMetrics.navRailWidth,
+                maxWidth: XtMetrics.navRailWidth,
+                child: rail,
+              ),
             ),
           ),
-        ],
-      ),
+        ),
+        Expanded(child: workspace),
+      ],
     );
   }
 

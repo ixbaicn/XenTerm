@@ -32,3 +32,6 @@ Runner/GeneratedPluginRegistrant.*
 !default.mode2v3
 !default.pbxuser
 !default.perspectivev3
+
+# Rust static library built by the Xcode "Build Rust Bridge" phase.
+Frameworks/libxenterm_bridge.a

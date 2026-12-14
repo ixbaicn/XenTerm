@@ -18,6 +18,7 @@ import 'package:shadcn_flutter/shadcn_flutter.dart';
 import 'package:window_manager/legacy.dart';
 
 import '../data/hosts.dart';
+import '../platform/platform.dart';
 import '../l10n/app_language.dart';
 import '../theme/app_theme.dart';
 import '../widgets/primitives.dart';
@@ -70,7 +71,8 @@ class _TitleBarState extends State<TitleBar> with WindowListener {
   @override
   void initState() {
     super.initState();
-    if (_isMacOS) {
+    // Mobile has no window manager: no native fullscreen state to track.
+    if (isDesktopPlatform && _isMacOS) {
       windowManager.addListener(this);
       _readFullScreenState();
     }
@@ -89,7 +91,7 @@ class _TitleBarState extends State<TitleBar> with WindowListener {
 
   @override
   void dispose() {
-    if (_isMacOS) windowManager.removeListener(this);
+    if (isDesktopPlatform && _isMacOS) windowManager.removeListener(this);
     super.dispose();
   }
 
@@ -195,21 +197,30 @@ class _TitleBarState extends State<TitleBar> with WindowListener {
           return Stack(
             children: [
               Positioned.fill(
-                child: DragToMoveArea(
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onDoubleTap: () async {
-                      if (await windowManager.isMaximized()) {
-                        await windowManager.unmaximize();
-                      } else {
-                        await windowManager.maximize();
-                      }
-                    },
-                    child: ColoredBox(
-                      color: xtTitleBarColor(Theme.of(context).brightness),
-                    ),
-                  ),
-                ),
+                child: isDesktopPlatform
+                    // Desktop: the whole bar drags the window and a double
+                    // click toggles maximize. Mobile keeps just the coloured
+                    // strip; there is no window to move.
+                    ? DragToMoveArea(
+                        child: GestureDetector(
+                          behavior: HitTestBehavior.opaque,
+                          onDoubleTap: () async {
+                            if (await windowManager.isMaximized()) {
+                              await windowManager.unmaximize();
+                            } else {
+                              await windowManager.maximize();
+                            }
+                          },
+                          child: ColoredBox(
+                            color: xtTitleBarColor(
+                              Theme.of(context).brightness,
+                            ),
+                          ),
+                        ),
+                      )
+                    : ColoredBox(
+                        color: xtTitleBarColor(Theme.of(context).brightness),
+                      ),
               ),
               Padding(
                 padding: EdgeInsets.only(
@@ -268,7 +279,7 @@ class _TitleBarState extends State<TitleBar> with WindowListener {
                       newTabButton,
                       const Spacer(),
                     ],
-                    if (!_isMacOS) const _WindowControls(),
+                    if (isDesktopPlatform && !_isMacOS) const _WindowControls(),
                   ],
                 ),
               ),

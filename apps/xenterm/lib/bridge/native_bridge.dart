@@ -14,8 +14,68 @@ import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
+import 'package:path_provider/path_provider.dart';
 
 import '../data/hosts.dart';
+import '../platform/platform.dart';
+
+/// The mobile app sandbox directory pinned into the native core.
+///
+/// It is a plain top-level value on purpose: `Isolate.run` entries below capture
+/// it into the isolate so the bridge there pins the same profile before its
+/// store is first touched. Desktop leaves it null and keeps the portable-first
+/// resolution.
+String? _coreDataDir;
+String? _coreDataDirError;
+
+/// Resolves the mobile data directory once, before any core-backed screen
+/// loads. Desktop keeps the existing portable/system directory logic.
+Future<void> prepareCoreStorage() async {
+  if (!isMobilePlatform) return;
+  try {
+    final directory = await getApplicationSupportDirectory();
+    _coreDataDir = directory.path;
+    _coreDataDirError = null;
+  } catch (error) {
+    // The sandbox path is the only writable location on mobile: falling back
+    // to the portable-first default would scatter data into a directory the
+    // app cannot own, so the failure is remembered and every core call below
+    // reports it instead of reading/writing the wrong profile.
+    _coreDataDir = null;
+    _coreDataDirError = '$error';
+  }
+}
+
+/// Runs [body] on a worker isolate with the bridge loaded and, on mobile, the
+/// app sandbox pinned as the data directory before the store is touched.
+///
+/// The pin is process-wide state in Rust, not per isolate, so every isolate
+/// that touches the core repeats it after loading its own bridge instance.
+Future<T> _coreIsolate<T>(T Function(NativeBridge bridge) body) {
+  final dataDir = _coreDataDir;
+  final dataDirError = _coreDataDirError;
+  final requiresDataDir = isMobilePlatform;
+  return Isolate.run(() {
+    final bridge = NativeBridge.tryLoad();
+    if (bridge == null) {
+      throw NativeBridgeError(NativeBridge.unavailableMessage());
+    }
+    if (requiresDataDir) {
+      if (dataDir == null) {
+        throw NativeBridgeError(
+          'The app data directory could not be resolved'
+          '${dataDirError == null ? '' : ': $dataDirError'}',
+        );
+      }
+      if (!bridge.setDataDir(dataDir)) {
+        throw NativeBridgeError(
+          'The app data directory could not be pinned: $dataDir',
+        );
+      }
+    }
+    return body(bridge);
+  });
+}
 
 typedef _PtrFnC = Pointer<Utf8> Function();
 typedef _PtrFn = Pointer<Utf8> Function();
@@ -110,6 +170,19 @@ class NativeBridge {
   static NativeBridge? tryLoad() {
     if (_attempted) return _instance;
     _attempted = true;
+    // iOS links the bridge as a static library into Runner, so it is not a
+    // separate image to open: its symbols live in the process itself.
+    if (Platform.isIOS) {
+      try {
+        _instance = NativeBridge._(DynamicLibrary.process());
+        loadError = null;
+        return _instance;
+      } catch (error) {
+        _instance = null;
+        loadError = 'xenterm_bridge symbols not linked into the app: $error';
+        return null;
+      }
+    }
     final override = Platform.environment['XENTERM_BRIDGE_PATH'];
     final name = _defaultName();
     final candidates = override != null && override.isNotEmpty
@@ -362,6 +435,9 @@ class NativeBridge {
   );
   late final _StrFn _settingsSet = _lib.lookupFunction<_StrFnC, _StrFn>(
     'xenterm_settings_set',
+  );
+  late final _JsonInt _setDataDir = _lib.lookupFunction<_JsonIntC, _JsonInt>(
+    'xenterm_set_data_dir',
   );
   late final _IndexDelete _quickDelete = _lib
       .lookupFunction<_IndexDeleteC, _IndexDelete>(
@@ -705,6 +781,18 @@ class NativeBridge {
       jsonDecode(_callWith(_settingsSet, jsonEncode(values)))
           as Map<String, dynamic>;
 
+  /// Pins [path] as the profile directory for this isolate's bridge instance.
+  /// Mobile calls this before the first store access; it is a no-op when the
+  /// directory was already resolved.
+  bool setDataDir(String path) {
+    final pointer = path.toNativeUtf8();
+    try {
+      return _setDataDir(pointer) == 1;
+    } finally {
+      malloc.free(pointer);
+    }
+  }
+
   /// The persisted command-bar history, oldest first.
   List<String> commandHistory() {
     final pointer = _commandHistory();
@@ -898,11 +986,7 @@ class QuickCommand {
 
 /// Reads the saved quick commands from the core off the UI thread.
 Future<List<QuickCommand>> loadQuickCommandsFromCore() {
-  return Isolate.run(() {
-    final bridge = NativeBridge.tryLoad();
-    if (bridge == null) {
-      throw NativeBridgeError(NativeBridge.unavailableMessage());
-    }
+  return _coreIsolate((bridge) {
     final raw = bridge.quickCommandsJson();
     if (raw == null) {
       throw const NativeBridgeError(
@@ -924,11 +1008,7 @@ Future<CoreWriteResult> saveQuickCommandToCore({
   required String group,
   required bool sendEnter,
 }) {
-  return Isolate.run(() {
-    final bridge = NativeBridge.tryLoad();
-    if (bridge == null) {
-      throw NativeBridgeError(NativeBridge.unavailableMessage());
-    }
+  return _coreIsolate((bridge) {
     final result = bridge.upsertQuickCommand({
       'index': index,
       'name': name,
@@ -951,11 +1031,7 @@ Future<CoreWriteResult> saveQuickCommandToCore({
 
 /// Deletes one quick command by its current index.
 Future<CoreWriteResult> deleteQuickCommandFromCore(int index) {
-  return Isolate.run(() {
-    final bridge = NativeBridge.tryLoad();
-    if (bridge == null) {
-      throw NativeBridgeError(NativeBridge.unavailableMessage());
-    }
+  return _coreIsolate((bridge) {
     final result = bridge.deleteQuickCommand(index);
     if (result['ok'] != true) {
       return CoreWriteResult(
@@ -1159,11 +1235,7 @@ class SessionLogContent {
 }
 
 Future<List<SessionLogEntry>> loadSessionLogsFromCore() {
-  return Isolate.run(() {
-    final bridge = NativeBridge.tryLoad();
-    if (bridge == null) {
-      throw NativeBridgeError(NativeBridge.unavailableMessage());
-    }
+  return _coreIsolate((bridge) {
     final raw = bridge.logsJson();
     if (raw == null) {
       throw const NativeBridgeError('The core could not list session logs');
@@ -1176,11 +1248,7 @@ Future<List<SessionLogEntry>> loadSessionLogsFromCore() {
 }
 
 Future<SessionLogContent> readSessionLogFromCore(String file) {
-  return Isolate.run(() {
-    final bridge = NativeBridge.tryLoad();
-    if (bridge == null) {
-      throw NativeBridgeError(NativeBridge.unavailableMessage());
-    }
+  return _coreIsolate((bridge) {
     final result = bridge.readLog(file);
     if (result['ok'] != true) {
       throw NativeBridgeError(
@@ -1200,11 +1268,7 @@ Future<SessionLogContent> readSessionLogFromCore(String file) {
 }
 
 Future<CoreWriteResult> deleteSessionLogFromCore(String file) {
-  return Isolate.run(() {
-    final bridge = NativeBridge.tryLoad();
-    if (bridge == null) {
-      throw NativeBridgeError(NativeBridge.unavailableMessage());
-    }
+  return _coreIsolate((bridge) {
     final result = bridge.deleteLog(file);
     if (result['ok'] != true) {
       return CoreWriteResult(
@@ -1310,11 +1374,7 @@ class CoreSettings {
 }
 
 Future<CoreSettings> loadSettingsFromCore() {
-  return Isolate.run(() {
-    final bridge = NativeBridge.tryLoad();
-    if (bridge == null) {
-      throw NativeBridgeError(NativeBridge.unavailableMessage());
-    }
+  return _coreIsolate((bridge) {
     final raw = bridge.settingsJson();
     if (raw == null) {
       throw const NativeBridgeError('The core could not load settings');
@@ -1326,11 +1386,7 @@ Future<CoreSettings> loadSettingsFromCore() {
 }
 
 Future<CoreWriteResult> saveSettingsToCore(Map<String, dynamic> values) {
-  return Isolate.run(() {
-    final bridge = NativeBridge.tryLoad();
-    if (bridge == null) {
-      throw NativeBridgeError(NativeBridge.unavailableMessage());
-    }
+  return _coreIsolate((bridge) {
     final result = bridge.setSettings(values);
     if (result['ok'] != true) {
       return CoreWriteResult(
@@ -1389,11 +1445,7 @@ class KeyInfo {
 }
 
 Future<List<KeyInfo>> loadKeysFromCore() {
-  return Isolate.run(() {
-    final bridge = NativeBridge.tryLoad();
-    if (bridge == null) {
-      throw NativeBridgeError(NativeBridge.unavailableMessage());
-    }
+  return _coreIsolate((bridge) {
     final raw = bridge.keysJson();
     if (raw == null) {
       throw const NativeBridgeError('The core could not load keys');
@@ -1409,11 +1461,7 @@ Future<CoreWriteResult> updateKeyInCore({
   required String oldPath,
   required String newPath,
 }) {
-  return Isolate.run(() {
-    final bridge = NativeBridge.tryLoad();
-    if (bridge == null) {
-      throw NativeBridgeError(NativeBridge.unavailableMessage());
-    }
+  return _coreIsolate((bridge) {
     final result = bridge.updateKey(oldPath, newPath);
     return CoreWriteResult(
       ok: result['ok'] == true,
@@ -1423,11 +1471,7 @@ Future<CoreWriteResult> updateKeyInCore({
 }
 
 Future<CoreWriteResult> deleteKeyFromCore(String path) {
-  return Isolate.run(() {
-    final bridge = NativeBridge.tryLoad();
-    if (bridge == null) {
-      throw NativeBridgeError(NativeBridge.unavailableMessage());
-    }
+  return _coreIsolate((bridge) {
     final result = bridge.deleteKey(path);
     return CoreWriteResult(
       ok: result['ok'] == true,
@@ -1484,11 +1528,7 @@ class ForwardRule {
 }
 
 Future<List<ForwardRule>> loadForwardsFromCore() {
-  return Isolate.run(() {
-    final bridge = NativeBridge.tryLoad();
-    if (bridge == null) {
-      throw NativeBridgeError(NativeBridge.unavailableMessage());
-    }
+  return _coreIsolate((bridge) {
     final raw = bridge.forwardsJson();
     if (raw == null) {
       throw const NativeBridgeError('The core could not load port forwards');
@@ -1531,11 +1571,7 @@ class JumpChain {
 }
 
 Future<List<JumpChain>> loadJumpChainsFromCore() {
-  return Isolate.run(() {
-    final bridge = NativeBridge.tryLoad();
-    if (bridge == null) {
-      throw NativeBridgeError(NativeBridge.unavailableMessage());
-    }
+  return _coreIsolate((bridge) {
     final raw = bridge.jumpChainsJson();
     if (raw == null) {
       throw const NativeBridgeError('The core could not load jump chains');
@@ -1561,11 +1597,7 @@ Future<CoreWriteResult> saveForwardToCore({
   required String host,
   required String hostPort,
 }) {
-  return Isolate.run(() {
-    final bridge = NativeBridge.tryLoad();
-    if (bridge == null) {
-      throw NativeBridgeError(NativeBridge.unavailableMessage());
-    }
+  return _coreIsolate((bridge) {
     final result = bridge.upsertForward({
       'session_id': sessionId,
       'index': index,
@@ -1593,11 +1625,7 @@ Future<CoreWriteResult> deleteForwardFromCore({
   required String sessionId,
   required int index,
 }) {
-  return Isolate.run(() {
-    final bridge = NativeBridge.tryLoad();
-    if (bridge == null) {
-      throw NativeBridgeError(NativeBridge.unavailableMessage());
-    }
+  return _coreIsolate((bridge) {
     final result = bridge.deleteForward({
       'session_id': sessionId,
       'index': index,
@@ -1641,11 +1669,7 @@ class KnownHost {
 
 /// Reads the remembered host keys from the core off the UI thread.
 Future<List<KnownHost>> loadKnownHostsFromCore() {
-  return Isolate.run(() {
-    final bridge = NativeBridge.tryLoad();
-    if (bridge == null) {
-      throw NativeBridgeError(NativeBridge.unavailableMessage());
-    }
+  return _coreIsolate((bridge) {
     final raw = bridge.knownHostsJson();
     if (raw == null) {
       throw const NativeBridgeError('The core could not load known hosts');
@@ -1659,11 +1683,7 @@ Future<List<KnownHost>> loadKnownHostsFromCore() {
 
 /// Forgets one `host:port` entry in the core's TOFU store.
 Future<CoreWriteResult> deleteKnownHostFromCore(String id) {
-  return Isolate.run(() {
-    final bridge = NativeBridge.tryLoad();
-    if (bridge == null) {
-      throw NativeBridgeError(NativeBridge.unavailableMessage());
-    }
+  return _coreIsolate((bridge) {
     final result = bridge.deleteKnownHost(id);
     if (result['ok'] != true) {
       return CoreWriteResult(
@@ -1679,11 +1699,7 @@ Future<CoreWriteResult> deleteKnownHostFromCore(String id) {
 /// the hosts-screen model. Throws [NativeBridgeError] with a user-facing
 /// message when the bridge or the store is unavailable.
 Future<List<Host>> loadHostsFromCore() {
-  return Isolate.run(() {
-    final bridge = NativeBridge.tryLoad();
-    if (bridge == null) {
-      throw NativeBridgeError(NativeBridge.unavailableMessage());
-    }
+  return _coreIsolate((bridge) {
     final raw = bridge.sessionsJson();
     if (raw == null) {
       throw const NativeBridgeError(
@@ -1714,11 +1730,7 @@ class SerialPortInfo {
 
 /// Serial ports currently attached to this machine.
 Future<List<SerialPortInfo>> loadSerialPortsFromCore() {
-  return Isolate.run(() {
-    final bridge = NativeBridge.tryLoad();
-    if (bridge == null) {
-      throw NativeBridgeError(NativeBridge.unavailableMessage());
-    }
+  return _coreIsolate((bridge) {
     final raw = bridge.serialPortsJson();
     if (raw == null) {
       throw const NativeBridgeError('The core could not list serial ports');
@@ -1755,11 +1767,7 @@ Future<CoreWriteResult> saveSessionToCore({
   String encoding = '',
   List<Map<String, dynamic>> triggers = const [],
 }) {
-  return Isolate.run(() {
-    final bridge = NativeBridge.tryLoad();
-    if (bridge == null) {
-      throw NativeBridgeError(NativeBridge.unavailableMessage());
-    }
+  return _coreIsolate((bridge) {
     final result = bridge.upsertSession({
       'id': id,
       'label': label,
@@ -1792,11 +1800,7 @@ Future<CoreWriteResult> saveSessionToCore({
 
 /// Deletes one saved session from the core's store.
 Future<CoreWriteResult> deleteSessionFromCore(String id) {
-  return Isolate.run(() {
-    final bridge = NativeBridge.tryLoad();
-    if (bridge == null) {
-      throw NativeBridgeError(NativeBridge.unavailableMessage());
-    }
+  return _coreIsolate((bridge) {
     final result = bridge.deleteSession(id);
     return CoreWriteResult(
       ok: result['ok'] == true,
@@ -1868,11 +1872,7 @@ class ProfileExport {
 }
 
 Future<ProfileExport> exportProfileFromCore() {
-  return Isolate.run(() {
-    final bridge = NativeBridge.tryLoad();
-    if (bridge == null) {
-      throw NativeBridgeError(NativeBridge.unavailableMessage());
-    }
+  return _coreIsolate((bridge) {
     final result = bridge.profileExport();
     if (result['ok'] != true) {
       throw NativeBridgeError((result['error'] as String?) ?? 'Export failed');
@@ -1902,11 +1902,7 @@ Future<ProfileImportResult> importProfileToCore(
   String json, {
   bool dryRun = false,
 }) {
-  return Isolate.run(() {
-    final bridge = NativeBridge.tryLoad();
-    if (bridge == null) {
-      throw NativeBridgeError(NativeBridge.unavailableMessage());
-    }
+  return _coreIsolate((bridge) {
     final result = bridge.profileImport(json, dryRun);
     if (result['ok'] != true) {
       throw NativeBridgeError((result['error'] as String?) ?? 'Import failed');
@@ -1936,11 +1932,7 @@ class HostGroup {
 
 /// Named host groups from the core (explicit folders ∪ groups in use).
 Future<List<HostGroup>> loadGroupsFromCore() {
-  return Isolate.run(() {
-    final bridge = NativeBridge.tryLoad();
-    if (bridge == null) {
-      throw NativeBridgeError(NativeBridge.unavailableMessage());
-    }
+  return _coreIsolate((bridge) {
     final raw = bridge.groupsJson();
     if (raw == null) {
       throw const NativeBridgeError('The core could not load host groups');
@@ -1953,11 +1945,7 @@ Future<List<HostGroup>> loadGroupsFromCore() {
 }
 
 Future<CoreWriteResult> createGroupInCore(String name) {
-  return Isolate.run(() {
-    final bridge = NativeBridge.tryLoad();
-    if (bridge == null) {
-      throw NativeBridgeError(NativeBridge.unavailableMessage());
-    }
+  return _coreIsolate((bridge) {
     final result = bridge.createGroup(name);
     return CoreWriteResult(
       ok: result['ok'] == true,
@@ -1967,11 +1955,7 @@ Future<CoreWriteResult> createGroupInCore(String name) {
 }
 
 Future<CoreWriteResult> renameGroupInCore(String old, String next) {
-  return Isolate.run(() {
-    final bridge = NativeBridge.tryLoad();
-    if (bridge == null) {
-      throw NativeBridgeError(NativeBridge.unavailableMessage());
-    }
+  return _coreIsolate((bridge) {
     final result = bridge.renameGroup(old, next);
     return CoreWriteResult(
       ok: result['ok'] == true,
@@ -1981,11 +1965,7 @@ Future<CoreWriteResult> renameGroupInCore(String old, String next) {
 }
 
 Future<CoreWriteResult> deleteGroupFromCore(String name) {
-  return Isolate.run(() {
-    final bridge = NativeBridge.tryLoad();
-    if (bridge == null) {
-      throw NativeBridgeError(NativeBridge.unavailableMessage());
-    }
+  return _coreIsolate((bridge) {
     final result = bridge.deleteGroup(name);
     return CoreWriteResult(
       ok: result['ok'] == true,
@@ -1995,11 +1975,7 @@ Future<CoreWriteResult> deleteGroupFromCore(String name) {
 }
 
 Future<CoreWriteResult> collapseGroupInCore(String name, bool collapsed) {
-  return Isolate.run(() {
-    final bridge = NativeBridge.tryLoad();
-    if (bridge == null) {
-      throw NativeBridgeError(NativeBridge.unavailableMessage());
-    }
+  return _coreIsolate((bridge) {
     final result = bridge.collapseGroup(name, collapsed);
     return CoreWriteResult(
       ok: result['ok'] == true,
@@ -2009,11 +1985,7 @@ Future<CoreWriteResult> collapseGroupInCore(String name, bool collapsed) {
 }
 
 Future<CoreWriteResult> moveSessionToGroupInCore(String id, String group) {
-  return Isolate.run(() {
-    final bridge = NativeBridge.tryLoad();
-    if (bridge == null) {
-      throw NativeBridgeError(NativeBridge.unavailableMessage());
-    }
+  return _coreIsolate((bridge) {
     final result = bridge.moveSessionToGroup(id, group);
     return CoreWriteResult(
       ok: result['ok'] == true,
@@ -2041,11 +2013,7 @@ class ImportResult {
 
 /// Imports hosts from OpenSSH config text (empty = `~/.ssh/config`).
 Future<ImportResult> importSshConfigToCore({String text = ''}) {
-  return Isolate.run(() {
-    final bridge = NativeBridge.tryLoad();
-    if (bridge == null) {
-      throw NativeBridgeError(NativeBridge.unavailableMessage());
-    }
+  return _coreIsolate((bridge) {
     final result = bridge.importSshConfig(text);
     return ImportResult(
       ok: result['ok'] == true,

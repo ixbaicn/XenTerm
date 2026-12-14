@@ -7,12 +7,21 @@ description = "The Flutter frontend's FFI bridge onto the xenterm service core (
 [lib]
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[features]
+# Desktop keeps the full core (MCP service, OS keyring, local PTY, serial).
+# Mobile builds pass `--no-default-features`: no MCP, no keyring backends and
+# no desktop-only session kinds, which is what lets them cross-compile.
+default = ["desktop"]
+desktop = ["xenterm/default"]
+mobile = []
+
 [dependencies]
 # The service core, and nothing else. This crate is a translation layer: it
 # maps the core's models onto C-ABI/JSON DTOs, and the core keeps zero
 # knowledge of any frontend (arch_guards enforces that boundary).
-xenterm = { path = "../../../crates/xenterm" }
+xenterm = { path = "../../../crates/xenterm", default-features = false }
 serde_json = "1"
+tracing = "0.1"
 # The bridge owns the tokio runtime the session workers run on. Same crate and
 # version as the core's dependency (Cargo unifies), not a second async stack.
 tokio = { version = "1", features = ["rt-multi-thread"] }

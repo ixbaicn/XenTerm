@@ -27,6 +27,7 @@ import '../../bridge/native_bridge.dart'
 import '../../l10n/app_language.dart';
 import '../../terminal/core_settings.dart';
 import '../../theme/app_field.dart';
+import '../../platform/platform.dart';
 import '../../theme/app_fonts.dart';
 import '../../theme/app_theme.dart';
 import '../../widgets/primitives.dart';
@@ -1045,7 +1046,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ),
         ],
       ),
-      _SectionCard(
+      // Mobile updates come from the App Store / Play, not from the desktop
+      // release feed, so the whole one-click update section is desktop-only.
+      if (isDesktopPlatform)
+        _SectionCard(
         title: 'Updates',
         children: [
           XtSwitchRow(
@@ -1171,8 +1175,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
     0 => _terminalTab(),
     1 => _sftpTab(),
     2 => _logsTab(),
-    3 => _mcpTab(),
-    4 => _syncTab(),
+    3 => isMobilePlatform ? _desktopOnlyTab('MCP') : _mcpTab(),
+    4 => isMobilePlatform ? _desktopOnlyTab('WebDAV sync') : _syncTab(),
     5 => _shortcutsTab(),
     _ => _aboutTab(),
   };
@@ -1498,6 +1502,22 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   /// WebDAV sync. The core owns the network request and the import; this page
   /// only selects the endpoint and triggers one manual upload or download.
+  /// A tab that only has meaning on the desktop build (the MCP service and
+  /// the WebDAV sync both live in the desktop-side core).
+  List<Widget> _desktopOnlyTab(String feature) => [
+    _SectionCard(
+      children: [
+        _SettingsText(
+          AppLanguage.tr(
+            context,
+            '{feature} is available in the desktop app.',
+            {'feature': feature},
+          ),
+        ),
+      ],
+    ),
+  ];
+
   List<Widget> _syncTab() {
     final core = _core;
     final hasPassword = core.webdavHasPassword;

@@ -11,10 +11,11 @@ library;
 import 'dart:math' as math;
 
 import 'package:flutter/services.dart'
-    show KeyDownEvent, KeyRepeatEvent, LogicalKeyboardKey;
+    show HapticFeedback, KeyDownEvent, KeyRepeatEvent, LogicalKeyboardKey;
 import 'package:shadcn_flutter/shadcn_flutter.dart';
 
 import '../l10n/app_language.dart';
+import '../platform/platform.dart';
 import '../theme/app_theme.dart';
 
 /// A surface card: theme surface fill, hairline border and [XtRadius.card].
@@ -1685,6 +1686,14 @@ class _XtContextMenuState extends State<XtContextMenu> {
         // the button is held past the tap deadline (the outer one wins and
         // replaces the row menu).
         onSecondaryTapUp: (details) => _openAt(details.globalPosition),
+        // Touch has no secondary button: the same menu opens on a long press,
+        // which is what every mobile list/row affordance uses.
+        onLongPressStart: usesTouchInput
+            ? (details) {
+                HapticFeedback.mediumImpact();
+                _openAt(details.globalPosition);
+              }
+            : null,
         child: widget.child,
       ),
     );
