@@ -56,6 +56,7 @@ rewrite and are kept for reference only.
 - **旧界面资源** / Removed the previous desktop UI sources, screenshots and component licences.
 
 ### Fixed / 修复
+- **Android 启动时报 `libc++_shared.so` 缺失** / Android builds could not load the bridge (`dlopen failed: library "libc++_shared.so" not found`): the Rust bridge's C++ runtime (simdutf, used by the terminal parser) was linked shared but never packaged. The Android build now reads the `.so`'s `NEEDED` entries and stages the NDK's `libc++_shared.so` beside `libxenterm_bridge.so` for every ABI, the APK job asserts both files are in each split APK, and the Dart loader opens the Android library directly from the APK instead of probing `/system/bin`. iOS links the system libc++ (`-lc++`) and needs no packaged runtime; the iOS job asserts `Runner` links the bridge and never references `libc++_shared`.
 - **性能探针统计口径错误** / The frame probe no longer adds independently sorted build/raster percentiles into a fake total: it sums each frame first, then reports honest `total`/`over16`/`over32` values.
 - **不可见的悬停按钮仍响应点击** / Hover-only actions (host edit pencil, group actions) are wrapped in `IgnorePointer` while transparent, so a click meant for the row underneath can no longer trigger them.
 - **启动期平台通道无超时** / The macOS opaque-surface call and the window-ready wait now time out and degrade instead of blocking the first frame forever.

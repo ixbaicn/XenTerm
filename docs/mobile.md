@@ -54,6 +54,13 @@ flutter build apk --release --split-per-abi
 用 NDK 交叉编译 `xenterm-bridge` 并把 `libxenterm_bridge.so` 放进
 `jniLibs/<abi>/`，APK 因此自带核心。只想验证 Rust 侧时可单独运行该脚本。
 
+桥接库内含 C++ 代码（`rio-vt` 的 `simdutf` 终端解析器），NDK 默认把它链接到共享
+C++ 运行时。Android 平台不提供 `libc++_shared.so`，所以脚本会读取 `.so` 的
+`NEEDED` 条目，把 NDK sysroot 里的 `libc++_shared.so` 一并放进 `jniLibs/<abi>/`；
+APK 少了它会在 `dlopen` 时报 `library "libc++_shared.so" not found`。CI 的
+Android 作业会检查 split APK 同时包含 `libxenterm_bridge.so` 与
+`libc++_shared.so`。
+
 ### iOS
 
 前置：macOS + Xcode 命令行工具、Rust targets：
@@ -71,12 +78,20 @@ Xcode 的 `Build Rust Bridge` 阶段（`Runner.xcodeproj`）在编译前运行
 `-force_load` 链接；Dart 端用 `DynamicLibrary.process()` 取符号。未配置签名，
 CI 只产出未签名的 `Runner.app`；上架需要 Apple Developer 账号与 Provisioning。
 
+iOS 不需要随包携带 C++ 运行时：C++ 代码链接的是系统自带的 libc++
+（`OTHER_LDFLAGS` 已加 `-lc++`），没有 `libc++_shared.so` 这一层；`Runner` 二进制
+只依赖系统 dylib。CI 的 iOS 作业会检查 `Runner` 确实链入了 bridge 符号
+（`_xenterm_check_update`）且没有引用 `libc++_shared`。
+
 ### CI
 
 `.github/workflows/ci.yml` 新增两个作业（与桌面并行）：
 
 - `Android build`：Ubuntu + JDK 21 + NDK 28 + 三个 Rust target，
   `flutter build apk --release --split-per-abi`，上传 `android-apk`。
+- `Android build` 构建后会核对每个 split APK 同时包含 `libxenterm_bridge.so` 与
+  `libc++_shared.so`；`iOS build (simulator)` 构建后会核对 `Runner` 链入了 bridge
+  符号且没有 `libc++_shared` 引用。
 - `iOS build (simulator)`：macOS 15 + `flutter build ios --debug --simulator`，
   上传 `ios-app`（Runner.app 的 zip）。模拟器只支持 debug；真机签名构建需要
   Development Team，公开 runner 没有签名身份。

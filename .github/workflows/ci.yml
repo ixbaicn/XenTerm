@@ -379,6 +379,22 @@ jobs:
         run: |
           flutter pub get
           flutter build apk --release --split-per-abi
+      - name: Verify the APKs carry the bridge runtime
+        # The bridge embeds C++ (simdutf) and links the shared libc++ runtime;
+        # an APK without libc++_shared.so passes every build step and then
+        # fails on a phone at dlopen. Catch that here.
+        working-directory: apps/xenterm
+        run: |
+          set -eu
+          shopt -s nullglob
+          apks=(build/app/outputs/flutter-apk/*.apk)
+          [ "${#apks[@]}" -gt 0 ] || { echo "no APK produced"; exit 1; }
+          for apk in "${apks[@]}"; do
+            echo "== $apk"
+            unzip -l "$apk" | grep -E 'lib/[^/]+/lib(xenterm_bridge|c\+\+_shared)\.so'
+            unzip -l "$apk" | grep -q 'lib/[^/]+/libxenterm_bridge\.so'
+            unzip -l "$apk" | grep -q 'lib/[^/]+/libc\+\+_shared\.so'
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: android-apk
@@ -408,6 +424,20 @@ jobs:
         run: |
           flutter pub get
           flutter build ios --debug --simulator
+      - name: Verify the app links the bridge runtime
+        # iOS links the system libc++ (there is no libc++_shared.so to package);
+        # assert the `-force_load` really kept the bridge symbols in Runner and
+        # that nothing expects a bundled shared C++ runtime.
+        run: |
+          set -eu
+          BIN=apps/xenterm/build/ios/iphonesimulator/Runner.app/Runner
+          nm -gU "$BIN" | grep -q '_xenterm_check_update'
+          if otool -L "$BIN" | grep -q 'libc++_shared'; then
+            echo "Runner unexpectedly references libc++_shared:" >&2
+            otool -L "$BIN" >&2
+            exit 1
+          fi
+          otool -L "$BIN" | grep -E 'libc\+\+|XenTerm' || true
       - name: Package Runner.app
         run: |
           cd apps/xenterm/build/ios/iphonesimulator

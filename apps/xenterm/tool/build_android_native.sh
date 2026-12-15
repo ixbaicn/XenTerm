@@ -81,7 +81,49 @@ clang_for_abi() {
     x86)         printf '%s' "$TOOLCHAIN/bin/i686-linux-android24-clang" ;;
   esac
 }
+sysroot_triple_for_abi() {
+  case "$1" in
+    arm64-v8a)   printf 'aarch64-linux-android' ;;
+    armeabi-v7a) printf 'arm-linux-androideabi' ;;
+    x86_64)      printf 'x86_64-linux-android' ;;
+    x86)         printf 'i686-linux-android' ;;
+    *) echo "unsupported ABI: $1" >&2; return 1 ;;
+  esac
+}
 upper_for_triple() { printf '%s' "$1" | tr 'a-z-' 'A-Z_'; }
+
+# Copies every shared library the bridge needs that Android does not provide.
+#
+# The Rust bridge includes C++ code (simdutf, pulled in by rio-vt's terminal
+# parser) and NDK clang links that against the shared C++ runtime by default.
+# Android does not ship libc++_shared.so, so an APK missing it fails at
+# dlopen with "library "libc++_shared.so" not found". System libraries are
+# left to the platform; anything else must come from the NDK sysroot and be
+# packaged beside the bridge, or the build fails here instead of on a phone.
+stage_needed_libs() {
+  local so="$1" abi="$2" dest="$3"
+  local sysroot_lib="$TOOLCHAIN/sysroot/usr/lib/$(sysroot_triple_for_abi "$abi")"
+  local readelf="$TOOLCHAIN/bin/llvm-readelf"
+  local needed lib
+  needed="$("$readelf" -d "$so" | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p')"
+  for lib in $needed; do
+    case "$lib" in
+      libc.so|libm.so|libdl.so|liblog.so|libandroid.so|libz.so|libnativewindow.so|libEGL.so|libGLESv2.so|libvulkan.so|libOpenSLES.so)
+        continue
+        ;;
+    esac
+    if [[ -f "$dest/$lib" ]]; then
+      continue
+    fi
+    if [[ -f "$sysroot_lib/$lib" ]]; then
+      cp "$sysroot_lib/$lib" "$dest/$lib"
+      echo "    packaged $lib from the NDK sysroot"
+    else
+      echo "error: $so needs $lib, which is neither a platform library nor in $sysroot_lib" >&2
+      exit 1
+    fi
+  done
+}
 
 cd "$REPO_ROOT"
 # Gradle may point CARGO_TARGET_DIR at the app's own build directory.
@@ -103,7 +145,11 @@ for abi in ${ABIS//,/ }; do
   [[ "$PROFILE" == "release" ]] && cargo_args+=(--release)
   cargo "${cargo_args[@]}"
   dest="$REPO_ROOT/apps/xenterm/android/app/src/main/jniLibs/$abi"
+  # Start clean so a library staged by an older build (or a previous NDK)
+  # never lingers in the APK.
+  rm -rf "$dest"
   mkdir -p "$dest"
   cp "$TARGET_DIR/$triple/$PROFILE/libxenterm_bridge.so" "$dest/libxenterm_bridge.so"
-  echo "    staged $dest/libxenterm_bridge.so"
+  stage_needed_libs "$dest/libxenterm_bridge.so" "$abi" "$dest"
+  echo "    staged $dest/libxenterm_bridge.so (+ runtime libraries)"
 done
