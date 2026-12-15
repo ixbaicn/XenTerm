@@ -379,6 +379,31 @@ jobs:
         run: |
           flutter pub get
           flutter build apk --release --split-per-abi
+      - name: Verify the APKs carry the bridge runtime
+        # The bridge embeds C++ (simdutf) and links the shared libc++ runtime;
+        # an APK without libc++_shared.so passes every build step and then
+        # fails on a phone at dlopen. Catch that here.
+        working-directory: apps/xenterm
+        run: |
+          set -eu
+          shopt -s nullglob
+          apks=(build/app/outputs/flutter-apk/*.apk)
+          [ "${#apks[@]}" -gt 0 ] || { echo "no APK produced"; exit 1; }
+          for apk in "${apks[@]}"; do
+            echo "== $apk"
+            # Capture once: piping unzip straight into `grep -q` lets grep exit
+            # early, SIGPIPEs unzip and fails the step under pipefail.
+            listing="$(unzip -l "$apk")"
+            printf '%s\n' "$listing" | grep -E 'lib/[^/]+/lib(xenterm_bridge|c\+\+_shared)\.so' || true
+            case "$listing" in
+              *"/libxenterm_bridge.so"*) ;;
+              *) echo "error: $apk does not contain libxenterm_bridge.so" >&2; exit 1 ;;
+            esac
+            case "$listing" in
+              *"/libc++_shared.so"*) ;;
+              *) echo "error: $apk does not contain libc++_shared.so (the bridge's C++ runtime)" >&2; exit 1 ;;
+            esac
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: android-apk
@@ -408,6 +433,37 @@ jobs:
         run: |
           flutter pub get
           flutter build ios --debug --simulator
+      - name: Verify the app links the bridge runtime
+        # iOS links the system libc++ (there is no libc++_shared.so to package);
+        # assert the `-force_load` really kept the bridge symbols in the app and
+        # that nothing expects a bundled shared C++ runtime.
+        run: |
+          set -eu
+          APP=apps/xenterm/build/ios/iphonesimulator/Runner.app
+          # Debug builds put the app's code in Runner.debug.dylib and leave
+          # Runner as a launcher stub, so inspect whichever binary has the code.
+          if [ -f "$APP/Runner.debug.dylib" ]; then
+            TARGET="$APP/Runner.debug.dylib"
+          else
+            TARGET="$APP/Runner"
+          fi
+          echo "inspecting $TARGET"
+          nm -gU "$TARGET" > /tmp/runner-symbols.txt
+          grep -q '_xenterm_check_update' /tmp/runner-symbols.txt || {
+            echo "error: bridge FFI symbols are missing from $TARGET" >&2
+            exit 1
+          }
+          echo "bridge FFI symbols: $(grep -cE ' _xenterm_[a-z_]+$' /tmp/runner-symbols.txt || true)"
+          otool -L "$TARGET" > /tmp/runner-dylibs.txt
+          cat /tmp/runner-dylibs.txt
+          if grep -q 'libc++_shared' /tmp/runner-dylibs.txt; then
+            echo "error: $TARGET references libc++_shared, which iOS does not ship" >&2
+            exit 1
+          fi
+          grep -q 'libc++' /tmp/runner-dylibs.txt || {
+            echo "error: $TARGET does not link the system libc++; expected libc++.1.dylib" >&2
+            exit 1
+          }
       - name: Package Runner.app
         run: |
           cd apps/xenterm/build/ios/iphonesimulator

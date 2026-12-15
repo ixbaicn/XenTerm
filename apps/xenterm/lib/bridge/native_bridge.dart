@@ -185,11 +185,21 @@ class NativeBridge {
     }
     final override = Platform.environment['XENTERM_BRIDGE_PATH'];
     final name = _defaultName();
+    // Android's linker resolves the library from the APK's native library
+    // directory by name. The desktop search paths are meaningless there
+    // (resolvedExecutable is /system/bin/app_process64), and probing them only
+    // produced confusing "/system/bin/libxenterm_bridge.so" lines in the error
+    // message shown to users.
     final candidates = override != null && override.isNotEmpty
         ? <String>[override]
+        : Platform.isAndroid
+        ? <String>[name]
         : librarySearchPaths(Platform.resolvedExecutable, name);
+    final attempts = candidates.contains(name)
+        ? candidates
+        : [...candidates, name];
     final errors = <String>[];
-    for (final path in [...candidates, name]) {
+    for (final path in attempts) {
       try {
         final lib = DynamicLibrary.open(path);
         _instance = NativeBridge._(lib);
