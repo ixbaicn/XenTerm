@@ -77,6 +77,7 @@
 - 找不到匹配产物（例如尚未发布的架构）时返回 `available=false`，消息说明“无可用安装包，请手动下载”，不抛错
 - 下载 URL 只来自本次检查结果并由核心保存，FFI 不接受调用方传入的 URL；下载前清空临时目录，校验 HTTP 200、长度与 `size` 一致、`digest`（`sha256:<hex>`）存在时校验 SHA-256，任何失败都会删除文件并给出具体错误
 - 安装前重新计算 SHA-256；只执行核心从官方 release 下载并校验过的产物，Windows 安装参数固定
+- 移动端预览产物（`xenterm-<version>-android-<abi>.apk`、`xenterm-<version>-ios-arm64-unsigned.ipa`）与桌面更新无关：移动端隐藏一键更新，由应用商店或手动安装更新；桌面更新选择只匹配上表列出的桌面包名
 
 <a name="english"></a>
 
@@ -142,3 +143,8 @@ repository.
   must match the reported `digest` (`sha256:<hex>`) when present; any failure
   deletes the file and reports the concrete error. The hash is re-verified
   before installing, and the Windows installer arguments are fixed.
+- The mobile preview assets (`xenterm-<version>-android-<abi>.apk`,
+  `xenterm-<version>-ios-arm64-unsigned.ipa`) are unrelated to desktop
+  self-updates: mobile hides one-click updates and is updated through the app
+  store or a manual install, while the desktop selector only matches the
+  desktop names above.

@@ -36,14 +36,21 @@ Release workflow 也会检查推送上来的 tag。比如 tag 名是 `v0.8.0` �
 
 ## 发布产物
 
-`v*` 标签构建并发布桌面应用：Flutter UI 与完整 Rust 核心（`xenterm_bridge` 动态库）
-打包在同一个压缩包里，解压即用。
+`v*` 标签构建并发布桌面应用与移动端预览：Flutter UI 与完整 Rust 核心
+（`xenterm_bridge`）打包在同一个压缩包里，解压即用；Android 与 iOS 产物随同一次
+Release 一起发布。
 
 | 平台 | 产物 |
 | --- | --- |
 | Windows x86_64 | `xenterm-<版本>-windows-x86_64-desktop.zip` 与 `xenterm-<版本>-windows-x86_64.msi` |
 | macOS aarch64 / x86_64 | `xenterm-<版本>-macos-<arch>-desktop.zip`（含 `XenTerm.app`） |
 | Linux x86_64 | `xenterm-<版本>-linux-x86_64-desktop.tar.gz` |
+| Android arm64-v8a / armeabi-v7a / x86_64 | `xenterm-<版本>-android-<abi>.apk`（release 构建，模板 debug 签名，可直接安装） |
+| iOS arm64 | `xenterm-<版本>-ios-arm64-unsigned.ipa`（未签名真机包，需自行签名后安装） |
+
+移动端产物由 `release.yml` 的 `Android APK` 与 `iOS IPA (unsigned)` 作业构建，校验
+桥接运行时后与桌面包一起挂到同一个 GitHub Release（稳定 tag 与滚动 `beta`）。签名与
+商店发布仍为手动流程，详见 [docs/mobile.md](mobile.md)。
 
 Windows 的 MSI 由 `packaging/windows/main.wxs` 定义、
 `apps/xenterm/tool/package_windows_installer.ps1` 生成（使用固定版本的 WiX Toolset 3.14.1，
@@ -201,14 +208,23 @@ fails before building.
 
 ### Artifacts
 
-A `v*` tag builds and publishes the desktop application: the Flutter UI and the
-whole Rust core (the `xenterm_bridge` library) inside one archive per platform.
+A `v*` tag builds and publishes the desktop application and the mobile preview:
+the Flutter UI and the whole Rust core (the `xenterm_bridge` library) inside one
+archive per platform, with the Android and iOS artifacts attached to the same
+release.
 
 | Platform | Artifact |
 | --- | --- |
 | Windows x86_64 | `xenterm-<version>-windows-x86_64-desktop.zip` and `xenterm-<version>-windows-x86_64.msi` |
 | macOS aarch64 / x86_64 | `xenterm-<version>-macos-<arch>-desktop.zip` with `XenTerm.app` |
 | Linux x86_64 | `xenterm-<version>-linux-x86_64-desktop.tar.gz` |
+| Android arm64-v8a / armeabi-v7a / x86_64 | `xenterm-<version>-android-<abi>.apk` (release build, template debug keystore; installs directly) |
+| iOS arm64 | `xenterm-<version>-ios-arm64-unsigned.ipa` (unsigned device build; sign it with your own team before installing) |
+
+The mobile artifacts are built by the `Android APK` and `iOS IPA (unsigned)` jobs
+in `release.yml`, verified for the bridge runtime, and attached to the same
+GitHub Release as the desktop archives (stable tags and the rolling `beta`).
+Signing and store publishing stay manual; see [docs/mobile.md](mobile.md).
 
 The Windows MSI is defined by `packaging/windows/main.wxs` and built by
 `apps/xenterm/tool/package_windows_installer.ps1` with the pinned WiX Toolset
