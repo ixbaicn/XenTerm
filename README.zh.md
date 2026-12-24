@@ -174,11 +174,15 @@ cd xenterm-*-linux-x86_64-desktop
 | Windows 10 / 11 | x86_64 | MSI、便携 zip |
 | macOS 11+ | Apple 芯片（aarch64）、Intel（x86_64） | 含 `XenTerm.app` 的 `.zip` |
 | Linux | x86_64 | `.tar.gz`、AUR `xenterm-bin` |
+| Android（预览） | arm64-v8a、armeabi-v7a、x86_64 | split APK（debug 签名，可直接安装） |
+| iOS 15+（预览） | arm64 | 未签名 IPA（需用自己的 Development Team 签名） |
 
 iOS 与 Android 已能构建并运行（预览）：共享同一套 Rust 核心与 Flutter 界面，提供 SSH /
 Telnet / SFTP、会话库、密钥、Known Hosts、日志与资源监控；移动端有软键盘输入通道与
 Esc/Tab/Ctrl/方向键按键条，长按代替右键。本地 Shell、串口、WSL、一键更新、MCP 与 WebDAV
-仍为桌面专属。构建方式、CI 作业与已知限制见 [docs/mobile.md](docs/mobile.md)。
+仍为桌面专属。发布工作流会把 `xenterm-<version>-android-<abi>.apk` 与
+`xenterm-<version>-ios-arm64-unsigned.ipa` 随 GitHub Release 一起发布；构建方式、CI
+作业与已知限制见 [docs/mobile.md](docs/mobile.md)。
 
 ## 快速开始
 

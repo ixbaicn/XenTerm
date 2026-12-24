@@ -2,7 +2,8 @@ name: Release
 
 # One workflow, one artifact set: the Flutter desktop application (UI + the
 # full Rust core inside xenterm_bridge) for Windows, Linux x86_64 and macOS
-# (Apple Silicon + Intel). Windows additionally ships a per-machine MSI
+# (Apple Silicon + Intel), plus the mobile preview builds: Android split APKs
+# and an unsigned iOS device IPA. Windows additionally ships a per-machine MSI
 # installer (packaging/windows/main.wxs) next to the portable zip: it uses the
 # system-declared Program Files directory, offers optional Start menu / desktop
 # / PATH integration, remembers the chosen install directory in the registry and
@@ -251,9 +252,200 @@ jobs:
           name: installer-${{ matrix.name }}
           path: ${{ env.MSI }}
 
+  # Mobile preview builds. They ride on the same release as the desktop
+  # artifacts: Android split APKs (release build with the template's debug
+  # keystore, installable directly) and an unsigned arm64 iOS device IPA that
+  # the user signs with their own Development Team. Signing identities and
+  # store publishing remain manual (see docs/mobile.md).
+  android:
+    name: Android APK
+    needs: prepare
+    if: needs.prepare.outputs.mode != 'beta' || github.repository == 'ixbaicn/XenTerm' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      XT_VERSION: ${{ needs.prepare.outputs.xt_version }}
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+      ANDROID_HOME: /usr/local/lib/android/sdk
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Install Android NDK and build tools
+        # The ubuntu-22.04 image already carries the Android SDK; only the NDK
+        # and the compile/build-tools level for Flutter 3.50 need installing.
+        run: |
+          export PATH="$ANDROID_SDK_ROOT/cmdline-tools/latest/bin:$PATH"
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager --install "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-android
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: 3.50.2
+          cache: true
+      - name: Resolve Flutter build name
+        id: appver
+        shell: bash
+        run: |
+          set -eu
+          V="$(sed -n '/^\[package\]/,/^\[/ s/^version = "\(.*\)"/\1/p' crates/xenterm/Cargo.toml | head -n 1)"
+          echo "name=$V" >> "$GITHUB_OUTPUT"
+      - name: Build release APKs
+        working-directory: apps/xenterm
+        env:
+          ANDROID_NDK_ROOT: ${{ env.ANDROID_SDK_ROOT }}/ndk/28.2.13676358
+        run: |
+          set -eu
+          flutter pub get
+          flutter build apk --release --split-per-abi \
+            --build-name=${{ steps.appver.outputs.name }} \
+            --build-number=${{ github.run_number }}
+      - name: Verify and rename the APKs
+        working-directory: apps/xenterm
+        # The bridge embeds C++ (simdutf) and links the shared libc++ runtime;
+        # an APK without libc++_shared.so passes every build step and then
+        # fails on a phone at dlopen. Verify before attaching it to a release.
+        run: |
+          set -eu
+          shopt -s nullglob
+          apks=(build/app/outputs/flutter-apk/*.apk)
+          [ "${#apks[@]}" -gt 0 ] || { echo "no APK produced" >&2; exit 1; }
+          for apk in "${apks[@]}"; do
+            listing="$(unzip -l "$apk")"
+            case "$listing" in
+              *"/libxenterm_bridge.so"*) ;;
+              *) echo "error: $apk does not contain libxenterm_bridge.so" >&2; exit 1 ;;
+            esac
+            case "$listing" in
+              *"/libc++_shared.so"*) ;;
+              *) echo "error: $apk does not contain libc++_shared.so (the bridge's C++ runtime)" >&2; exit 1 ;;
+            esac
+          done
+          out="$PWD/build/mobile-release"
+          rm -rf "$out"
+          mkdir -p "$out"
+          for abi in arm64-v8a armeabi-v7a x86_64; do
+            src="build/app/outputs/flutter-apk/app-${abi}-release.apk"
+            [ -f "$src" ] || { echo "error: missing $src" >&2; exit 1; }
+            cp "$src" "$out/xenterm-${VERSION}-android-${abi}.apk"
+          done
+          ls -lh "$out"
+      - name: Upload Android APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: mobile-android
+          path: apps/xenterm/build/mobile-release/*.apk
+          if-no-files-found: error
+
+  ios:
+    name: iOS IPA (unsigned)
+    needs: prepare
+    if: needs.prepare.outputs.mode != 'beta' || github.repository == 'ixbaicn/XenTerm' || github.event_name == 'workflow_dispatch'
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      XT_VERSION: ${{ needs.prepare.outputs.xt_version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-ios
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: 3.50.2
+          cache: true
+      - name: Resolve Flutter build name
+        id: appver
+        shell: bash
+        run: |
+          set -eu
+          V="$(sed -n '/^\[package\]/,/^\[/ s/^version = "\(.*\)"/\1/p' crates/xenterm/Cargo.toml | head -n 1)"
+          echo "name=$V" >> "$GITHUB_OUTPUT"
+      - name: Build the unsigned iOS device app
+        working-directory: apps/xenterm
+        env:
+          # `flutter build ios --no-codesign` still refuses a device build when
+          # the Xcode project has no DEVELOPMENT_TEAM, even though signing is
+          # disabled. Flutter forwards FLUTTER_XCODE_* variables to xcodebuild
+          # as build settings; a placeholder satisfies that check while
+          # CODE_SIGNING_ALLOWED=NO keeps the product unsigned.
+          FLUTTER_XCODE_DEVELOPMENT_TEAM: XENTRMDEMO
+        run: |
+          set -eu
+          flutter pub get
+          flutter build ios --release --no-codesign \
+            --build-name=${{ steps.appver.outputs.name }} \
+            --build-number=${{ github.run_number }}
+      - name: Verify the app links the bridge runtime
+        shell: bash
+        # iOS links the system libc++ (there is no libc++_shared.so to package);
+        # assert `-force_load` kept the bridge FFI symbols in the app and that
+        # nothing expects a bundled shared C++ runtime.
+        run: |
+          set -eu
+          APP=apps/xenterm/build/ios/iphoneos/Runner.app
+          [ -d "$APP" ] || { echo "error: missing $APP" >&2; exit 1; }
+          # Debug builds put app code in Runner.debug.dylib; release links it
+          # straight into Runner. Inspect whichever binary holds the code.
+          if [ -f "$APP/Runner.debug.dylib" ]; then
+            TARGET="$APP/Runner.debug.dylib"
+          else
+            TARGET="$APP/Runner"
+          fi
+          echo "inspecting $TARGET"
+          nm -gU "$TARGET" > /tmp/runner-symbols.txt
+          grep -q '_xenterm_check_update' /tmp/runner-symbols.txt || {
+            echo "error: bridge FFI symbols are missing from $TARGET" >&2
+            exit 1
+          }
+          echo "bridge FFI symbols: $(grep -cE ' _xenterm_[a-z_]+$' /tmp/runner-symbols.txt || true)"
+          otool -L "$TARGET" > /tmp/runner-dylibs.txt
+          cat /tmp/runner-dylibs.txt
+          if grep -q 'libc++_shared' /tmp/runner-dylibs.txt; then
+            echo "error: $TARGET references libc++_shared, which iOS does not ship" >&2
+            exit 1
+          fi
+          grep -q 'libc++' /tmp/runner-dylibs.txt || {
+            echo "error: $TARGET does not link the system libc++; expected libc++.1.dylib" >&2
+            exit 1
+          }
+      - name: Package the unsigned IPA
+        shell: bash
+        run: |
+          set -eu
+          cd apps/xenterm/build/ios/iphoneos
+          rm -rf Payload
+          mkdir Payload
+          cp -R Runner.app Payload/
+          ASSET="$PWD/xenterm-${VERSION}-ios-arm64-unsigned.ipa"
+          rm -f "$ASSET"
+          zip -qry "$ASSET" Payload
+          rm -rf Payload
+          ls -lh "$ASSET"
+      - name: Upload iOS IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: mobile-ios
+          path: apps/xenterm/build/ios/iphoneos/xenterm-*-ios-arm64-unsigned.ipa
+          if-no-files-found: error
+
   publish:
     name: Publish
-    needs: [prepare, build]
+    needs: [prepare, build, android, ios]
     if: needs.prepare.outputs.mode != 'dry-run'
     runs-on: ubuntu-latest
     steps:

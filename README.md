@@ -189,13 +189,17 @@ icon for distributions that want to register the application.
 | Windows 10 / 11 | x86_64 | MSI, portable zip |
 | macOS 11+ | Apple Silicon (aarch64), Intel (x86_64) | `.zip` with `XenTerm.app` |
 | Linux | x86_64 | `.tar.gz`, AUR `xenterm-bin` |
+| Android (preview) | arm64-v8a, armeabi-v7a, x86_64 | split APK (debug-signed, installs directly) |
+| iOS 15+ (preview) | arm64 | unsigned IPA (sign with your own Development Team) |
 
 iOS and Android run as a preview: they share the same Rust core and Flutter UI
 (SSH / Telnet / SFTP, session store, keys, known hosts, logs and monitoring), with
 a soft-keyboard input path and an Esc/Tab/Ctrl/arrow key bar, and long-press
 instead of right-click. Local shells, serial ports, WSL, one-click updates, MCP
-and WebDAV stay desktop-only. See [docs/mobile.md](docs/mobile.md) for the build
-steps, CI jobs and known limits.
+and WebDAV stay desktop-only. The release workflow attaches `xenterm-<version>-android-<abi>.apk`
+and `xenterm-<version>-ios-arm64-unsigned.ipa` to each GitHub Release. See
+[docs/mobile.md](docs/mobile.md) for the build steps, CI jobs, release assets and
+known limits.
 
 ## Getting started
 
