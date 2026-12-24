@@ -117,6 +117,11 @@ iOS 不需要随包携带 C++ 运行时：C++ 代码链接的是系统自带的 
 可直接安装；iOS IPA 需要用自己的证书/描述文件重签（如 Sideloadly、AltStore 或
 Xcode），或后续获得 Apple Developer 账号后由发布流水线签名。商店上架不在当前范围。
 
+Android 的 debug 签名由每个 CI runner 自动生成：同一构建的 `arm64-v8a`、`armeabi-v7a`、
+`x86_64` APK 共用同一把密钥，但**不同构建之间不保证签名一致**。因此新版预览 APK 可能
+无法覆盖安装旧版，需要先卸载旧版（应用本地数据会丢失）。如果希望预览通道支持原位
+升级，需要配置固定的私有 release keystore 签名，而不是依赖 debug keystore。
+
 ### CI
 
 `.github/workflows/ci.yml` 新增两个作业（与桌面并行）：
@@ -138,6 +143,7 @@ Xcode），或后续获得 Apple Developer 账号后由发布流水线签名。�
 - 终端缺少鼠标追踪场景（触屏不做 hover），但点击/拖动仍按网格上报给请求鼠标的 TUI。
 - 本地 Shell、串口、WSL、一键更新、MCP 服务、WebDAV 同步为桌面专属，移动端隐藏或
   显示“仅桌面可用”。
-- Android release 仍使用 debug 签名（模板默认）；发布前需要配置 keystore。
+- Android release 仍使用 debug 签名（模板默认，且每次 CI 构建的 debug keystore 不保证
+  相同）；发布到商店或需要跨构建原位升级前，需要配置固定的私有 release keystore。
 - iOS 未设置 App Group/钥匙串访问组，凭据保存在应用沙盒内的加密 profile 中；
   Release 提供的是未签名 IPA，安装前需要自行签名。
