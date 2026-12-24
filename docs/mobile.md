@@ -96,8 +96,14 @@ CI 的 `iOS build (simulator)` 作业只做模拟器 debug 构建验证；Releas
 
 iOS 不需要随包携带 C++ 运行时：C++ 代码链接的是系统自带的 libc++
 （`OTHER_LDFLAGS` 已加 `-lc++`），没有 `libc++_shared.so` 这一层；`Runner` 二进制
-只依赖系统 dylib。CI 的 iOS 作业会检查 `Runner` 确实链入了 bridge 符号
-（`_xenterm_check_update`）且没有引用 `libc++_shared`。
+只依赖系统 dylib。
+
+Release 构建会 strip/dead-strip 未被引用的全局符号，只靠 `-force_load` 时真机 Release
+的 `Runner` 里会找不到 FFI 入口（`DynamicLibrary.process()` 运行期失败）。因此
+`OTHER_LDFLAGS` 在 `-force_load` 之后还加了 `-Wl,-export_dynamic`，保留并导出全部
+force-loaded 符号。CI 的 `iOS build (simulator)` 与 Release 的 `iOS IPA (unsigned)`
+都会检查承载代码的二进制含 `_xenterm_check_update`、链接系统 `libc++` 且不引用
+`libc++_shared`。
 
 ### 发布（Releases）
 
