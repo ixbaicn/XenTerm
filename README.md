@@ -189,7 +189,7 @@ icon for distributions that want to register the application.
 | Windows 10 / 11 | x86_64 | MSI, portable zip |
 | macOS 11+ | Apple Silicon (aarch64), Intel (x86_64) | `.zip` with `XenTerm.app` |
 | Linux | x86_64 | `.tar.gz`, AUR `xenterm-bin` |
-| Android (preview) | arm64-v8a, armeabi-v7a, x86_64 | split APK (debug-signed, installs directly) |
+| Android (preview) | arm64-v8a, armeabi-v7a, x86_64 | split APK (debug-signed, installs directly; may need uninstall before upgrading) |
 | iOS 15+ (preview) | arm64 | unsigned IPA (sign with your own Development Team) |
 
 iOS and Android run as a preview: they share the same Rust core and Flutter UI

@@ -31,8 +31,10 @@ on:
         options: [beta, stable, dry-run]
         default: beta
 
+# Build jobs only read the repository and upload artifacts; only `publish`
+# needs a write token to create or replace the GitHub Release.
 permissions:
-  contents: write   # needed to create / update the GitHub Release
+  contents: read
 
 # Same ref: a newer run cancels the older one (rolling beta). Different tags
 # never cancel each other.
@@ -448,6 +450,8 @@ jobs:
     needs: [prepare, build, android, ios]
     if: needs.prepare.outputs.mode != 'dry-run'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write   # create / replace the GitHub Release and its tag
     steps:
       - name: Download all build artifacts
         uses: actions/download-artifact@v4
@@ -481,4 +485,4 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --prerelease \
             --title "Beta (${{ needs.prepare.outputs.xt_version }})" \
-            --notes "自动构建的预览版（beta），来自 commit ${SHORT_SHA}，版本 ${{ needs.prepare.outputs.xt_version }}。每次代码提交都会替换此预览版，始终只保留最新一个。"
+            --notes "自动构建的预览版（beta），来自 commit ${SHORT_SHA}，版本 ${{ needs.prepare.outputs.xt_version }}。每次代码提交都会替换此预览版，始终只保留最新一个。移动端预览包：Android split APK 使用每次构建自动生成的调试签名，不同构建之间可能无法原位升级，安装新版前需先卸载旧版（本地数据会丢失）；iOS IPA 未签名，安装前需自行签名。详见 docs/mobile.md。"
