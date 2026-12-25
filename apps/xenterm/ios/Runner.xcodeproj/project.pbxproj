@@ -405,6 +405,10 @@
 					"$(inherited)",
 					"-force_load",
 					"$(SRCROOT)/Frameworks/libxenterm_bridge.a",
+					/* Release builds strip/dead-strip unreferenced globals; Dart
+					   resolves the bridge through DynamicLibrary.process(), so the
+					   force-loaded FFI entry points must stay exported. */
+					"-Wl,-export_dynamic",
 					"-lc++",
 					"-framework",
 					Security,
@@ -600,6 +604,10 @@
 					"$(inherited)",
 					"-force_load",
 					"$(SRCROOT)/Frameworks/libxenterm_bridge.a",
+					/* Release builds strip/dead-strip unreferenced globals; Dart
+					   resolves the bridge through DynamicLibrary.process(), so the
+					   force-loaded FFI entry points must stay exported. */
+					"-Wl,-export_dynamic",
 					"-lc++",
 					"-framework",
 					Security,
@@ -636,6 +644,10 @@
 					"$(inherited)",
 					"-force_load",
 					"$(SRCROOT)/Frameworks/libxenterm_bridge.a",
+					/* Release builds strip/dead-strip unreferenced globals; Dart
+					   resolves the bridge through DynamicLibrary.process(), so the
+					   force-loaded FFI entry points must stay exported. */
+					"-Wl,-export_dynamic",
 					"-lc++",
 					"-framework",
 					Security,

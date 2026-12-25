@@ -52,6 +52,14 @@ Release 一起发布。
 桥接运行时后与桌面包一起挂到同一个 GitHub Release（稳定 tag 与滚动 `beta`）。签名与
 商店发布仍为手动流程，详见 [docs/mobile.md](mobile.md)。
 
+- Android 预览包使用 Flutter 模板的 debug 签名（runner 自动生成的 keystore）。同一
+  构建内三个 ABI 共用同一签名，但不同 CI 构建的 debug keystore 不保证相同，因此预览包
+  之间可能无法原位升级；安装新预览包前通常需要先卸载旧版，应用本地数据会随之丢失。
+  需要可原位升级的通道时，应改为私有 release keystore 签名（未包含在本仓库的公开
+  构建里）。
+- iOS 预览包未签名：没有 Apple Developer 账号时由用户自行签名（Sideloadly、AltStore、
+  Xcode 等）后安装；重新下载同一 IPA 不会补上签名。
+
 Windows 的 MSI 由 `packaging/windows/main.wxs` 定义、
 `apps/xenterm/tool/package_windows_installer.ps1` 生成（使用固定版本的 WiX Toolset 3.14.1，
 由 `scripts/install-wix.ps1` 安装）：按机器安装到系统声明的 `Program Files`，不写死盘符或
@@ -225,6 +233,16 @@ The mobile artifacts are built by the `Android APK` and `iOS IPA (unsigned)` job
 in `release.yml`, verified for the bridge runtime, and attached to the same
 GitHub Release as the desktop archives (stable tags and the rolling `beta`).
 Signing and store publishing stay manual; see [docs/mobile.md](mobile.md).
+
+- Android preview APKs use the Flutter template's debug signing (a keystore
+  generated on the runner). The three ABIs of one build share a signature, but
+  different CI builds are not guaranteed to use the same debug keystore, so a
+  newer preview may not install over an older one; uninstalling the old build
+  first can be required and drops local app data. An in-place-upgradable
+  channel needs a private release keystore (not part of this public build).
+- The iOS preview IPA is unsigned: without an Apple Developer account the user
+  signs it (Sideloadly, AltStore, Xcode, ...) before installing; re-downloading
+  the same IPA does not add a signature.
 
 The Windows MSI is defined by `packaging/windows/main.wxs` and built by
 `apps/xenterm/tool/package_windows_installer.ps1` with the pinned WiX Toolset

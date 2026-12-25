@@ -96,8 +96,14 @@ CI 的 `iOS build (simulator)` 作业只做模拟器 debug 构建验证；Releas
 
 iOS 不需要随包携带 C++ 运行时：C++ 代码链接的是系统自带的 libc++
 （`OTHER_LDFLAGS` 已加 `-lc++`），没有 `libc++_shared.so` 这一层；`Runner` 二进制
-只依赖系统 dylib。CI 的 iOS 作业会检查 `Runner` 确实链入了 bridge 符号
-（`_xenterm_check_update`）且没有引用 `libc++_shared`。
+只依赖系统 dylib。
+
+Release 构建会 strip/dead-strip 未被引用的全局符号，只靠 `-force_load` 时真机 Release
+的 `Runner` 里会找不到 FFI 入口（`DynamicLibrary.process()` 运行期失败）。因此
+`OTHER_LDFLAGS` 在 `-force_load` 之后还加了 `-Wl,-export_dynamic`，保留并导出全部
+force-loaded 符号。CI 的 `iOS build (simulator)` 与 Release 的 `iOS IPA (unsigned)`
+都会检查承载代码的二进制含 `_xenterm_check_update`、链接系统 `libc++` 且不引用
+`libc++_shared`。
 
 ### 发布（Releases）
 
@@ -116,6 +122,11 @@ iOS 不需要随包携带 C++ 运行时：C++ 代码链接的是系统自带的 
 移动端产物**未签名**（Android 用模板的 debug keystore，iOS 完全未签名）：Android APK
 可直接安装；iOS IPA 需要用自己的证书/描述文件重签（如 Sideloadly、AltStore 或
 Xcode），或后续获得 Apple Developer 账号后由发布流水线签名。商店上架不在当前范围。
+
+Android 的 debug 签名由每个 CI runner 自动生成：同一构建的 `arm64-v8a`、`armeabi-v7a`、
+`x86_64` APK 共用同一把密钥，但**不同构建之间不保证签名一致**。因此新版预览 APK 可能
+无法覆盖安装旧版，需要先卸载旧版（应用本地数据会丢失）。如果希望预览通道支持原位
+升级，需要配置固定的私有 release keystore 签名，而不是依赖 debug keystore。
 
 ### CI
 
@@ -138,6 +149,7 @@ Xcode），或后续获得 Apple Developer 账号后由发布流水线签名。�
 - 终端缺少鼠标追踪场景（触屏不做 hover），但点击/拖动仍按网格上报给请求鼠标的 TUI。
 - 本地 Shell、串口、WSL、一键更新、MCP 服务、WebDAV 同步为桌面专属，移动端隐藏或
   显示“仅桌面可用”。
-- Android release 仍使用 debug 签名（模板默认）；发布前需要配置 keystore。
+- Android release 仍使用 debug 签名（模板默认，且每次 CI 构建的 debug keystore 不保证
+  相同）；发布到商店或需要跨构建原位升级前，需要配置固定的私有 release keystore。
 - iOS 未设置 App Group/钥匙串访问组，凭据保存在应用沙盒内的加密 profile 中；
   Release 提供的是未签名 IPA，安装前需要自行签名。
